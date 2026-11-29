@@ -737,7 +737,7 @@ async fn handle_key_event(
                     .respond_approval(&req.request_id, decision)
                     .await;
                 state.pending_approval = None;
-                "Streaming...".clone_into(&mut state.status_hint);
+                state.status_hint.clear();
                 runtime
                     .herdr
                     .report_state(HerdrAgentState::Working, Some(session_id), None);
@@ -751,7 +751,7 @@ async fn handle_key_event(
                     )
                     .await;
                 state.pending_approval = None;
-                "Streaming...".clone_into(&mut state.status_hint);
+                state.status_hint.clear();
                 runtime
                     .herdr
                     .report_state(HerdrAgentState::Working, Some(session_id), None);
@@ -765,7 +765,7 @@ async fn handle_key_event(
                     )
                     .await;
                 state.pending_approval = None;
-                "Streaming...".clone_into(&mut state.status_hint);
+                state.status_hint.clear();
                 runtime
                     .herdr
                     .report_state(HerdrAgentState::Working, Some(session_id), None);
@@ -782,7 +782,7 @@ async fn handle_key_event(
                     )
                     .await;
                 state.pending_approval = None;
-                "Streaming...".clone_into(&mut state.status_hint);
+                state.status_hint.clear();
                 runtime
                     .herdr
                     .report_state(HerdrAgentState::Working, Some(session_id), None);
@@ -1138,7 +1138,7 @@ async fn submit_prompt_text(
     );
 
     state.streaming = true;
-    "Streaming...".clone_into(&mut state.status_hint);
+    state.status_hint.clear();
     runtime.assistant_buf.clear();
     runtime.turn_blocked_by_error = false;
     runtime
@@ -1848,15 +1848,6 @@ fn draw_ui(frame: &mut Frame<'_>, state: &AppState) {
     };
 
     // 1. Header Bar
-    let spinner_frames = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
-    let status_badge = if state.streaming {
-        format!(
-            " {} streaming ",
-            spinner_frames[state.spinner_tick % spinner_frames.len()]
-        )
-    } else {
-        " ● ready ".to_owned()
-    };
     let short_sid = &state.session_id[..8.min(state.session_id.len())];
     let header = Line::from(vec![
         Span::styled(
@@ -1887,14 +1878,9 @@ fn draw_ui(frame: &mut Frame<'_>, state: &AppState) {
             format!("sid:{short_sid}"),
             Style::default().fg(t.dim),
         ),
-        Span::raw("  "),
         Span::styled(
-            status_badge,
-            if state.streaming {
-                Style::default().fg(Color::Black).bg(t.warning)
-            } else {
-                Style::default().fg(t.success)
-            },
+            if state.streaming { "" } else { "   ● ready " },
+            Style::default().fg(t.success),
         ),
     ]);
     frame.render_widget(Paragraph::new(header), header_area);
@@ -2030,13 +2016,22 @@ fn draw_ui(frame: &mut Frame<'_>, state: &AppState) {
             state.pending_approval.is_none() && state.pending_dialog.is_none(),
         );
     } else if let Some(c_area) = composer_area {
+        let title = if state.streaming {
+            const FRAMES: [char; 10] = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
+            Span::raw(format!(
+                " {} Working ",
+                FRAMES[state.spinner_tick % FRAMES.len()]
+            ))
+        } else {
+            Span::raw(" Prompt (/help · /provider · /handoff · /extensions · /theme · @file) ")
+        };
         let composer = Paragraph::new(state.input.as_str())
             .style(Style::default().fg(t.text))
             .block(
                 Block::default()
                     .borders(Borders::ALL)
                     .border_style(Style::default().fg(t.border))
-                    .title(" Prompt (/help · /provider · /handoff · /extensions · /theme · @file) "),
+                    .title(title),
             );
         frame.render_widget(composer, c_area);
 
@@ -2079,14 +2074,15 @@ fn draw_ui(frame: &mut Frame<'_>, state: &AppState) {
     } else {
         "Enter send · / commands · @ file · PgUp/PgDn scroll · Ctrl+C stop/quit"
     };
-    let mut footer_spans = vec![
-        Span::styled(
+    let mut footer_spans = Vec::new();
+    if !state.status_hint.is_empty() {
+        footer_spans.push(Span::styled(
             format!(" {} ", state.status_hint),
             Style::default().fg(t.muted),
-        ),
-        Span::raw("  │  "),
-        Span::styled(key_hints, Style::default().fg(t.dim)),
-    ];
+        ));
+        footer_spans.push(Span::raw("  │  "));
+    }
+    footer_spans.push(Span::styled(key_hints, Style::default().fg(t.dim)));
     for badge in state.status_badges.values() {
         footer_spans.push(Span::raw("  │  "));
         footer_spans.push(Span::styled(badge.clone(), Style::default().fg(t.accent)));
@@ -3298,6 +3294,27 @@ mod pi_menu_ux_tests {
             .await
             .expect("key char");
         }
+    }
+
+    #[tokio::test]
+    async fn active_turn_shows_working_only_in_prompt_border() {
+        let (_, _, store, id, mut state, mut runtime) = make_test_harness(vec![]);
+        submit_prompt_text(
+            "hello",
+            "hello",
+            Path::new("."),
+            &store,
+            &id,
+            &mut state,
+            &mut runtime,
+        )
+        .await;
+        let lines = render_to_lines(&state, 120, 20);
+        let screen = lines.join("\n");
+        assert!(lines.iter().any(|line| line.starts_with("┌ ⠋ Working ─")));
+        assert_eq!(screen.matches("Working").count(), 1);
+        assert!(!screen.to_lowercase().contains("streaming"));
+        assert!(lines.last().unwrap().starts_with("Enter send"));
     }
 
     #[tokio::test]
