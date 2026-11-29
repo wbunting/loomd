@@ -16,7 +16,7 @@ use tokio::sync::{Mutex, RwLock, mpsc, oneshot};
 use crate::process::{shutdown_child, spawn_line_process};
 
 type CodexPendingMap =
-    Arc<Mutex<HashMap<u64, oneshot::Sender<std::result::Result<Value, String>>>>>;
+    Arc<Mutex<Option<HashMap<u64, oneshot::Sender<std::result::Result<Value, String>>>>>>;
 
 /// Native `OpenAI` Codex CLI `app-server` stdio JSON-RPC driver.
 #[derive(Debug, Default)]
@@ -39,7 +39,15 @@ impl CodexSession {
     async fn rpc_call(&self, method: &str, params: Value) -> Result<Value> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = oneshot::channel();
-        self.pending_rpc.lock().await.insert(id, tx);
+        self.pending_rpc
+            .lock()
+            .await
+            .as_mut()
+            .ok_or_else(|| CoreError::ProcessExited {
+                provider: self.provider_name.clone(),
+                detail: "stdout closed".into(),
+            })?
+            .insert(id, tx);
 
         let payload = json!({
             "jsonrpc": "2.0",
@@ -103,9 +111,7 @@ impl ProviderDriver for CodexDriver {
         )?;
 
         let (events_tx, events_rx) = mpsc::unbounded_channel();
-        let pending_rpc: Arc<
-            Mutex<HashMap<u64, oneshot::Sender<std::result::Result<Value, String>>>>,
-        > = Arc::new(Mutex::new(HashMap::new()));
+        let pending_rpc: CodexPendingMap = Arc::new(Mutex::new(Some(HashMap::new())));
         let pending_approvals: Arc<Mutex<HashMap<String, Value>>> =
             Arc::new(Mutex::new(HashMap::new()));
         let active_turn_id = Arc::new(RwLock::new(None));
@@ -133,7 +139,11 @@ impl ProviderDriver for CodexDriver {
 
                 if has_id && !has_method {
                     if let Some(id) = msg.get("id").and_then(Value::as_u64)
-                        && let Some(tx) = reader_rpc.lock().await.remove(&id)
+                        && let Some(tx) = reader_rpc
+                            .lock()
+                            .await
+                            .as_mut()
+                            .and_then(|pending| pending.remove(&id))
                     {
                         if let Some(err) = msg.get("error") {
                             let err_msg = err
@@ -170,10 +180,8 @@ impl ProviderDriver for CodexDriver {
                 }
             }
 
-            let mut pending = reader_rpc.lock().await;
-            for (_, tx) in pending.drain() {
-                let _ = tx.send(Err("codex app-server closed stdout".to_owned()));
-            }
+            // Atomically close the table: fail pending requests and reject new ones after EOF.
+            reader_rpc.lock().await.take();
         });
 
         let session = Arc::new(CodexSession {

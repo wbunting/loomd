@@ -30,7 +30,7 @@ use loomd_core::{
     SessionStartOptions, SessionStore, SlashCommandInfo, StopReason, ToolCallStatus, UiDialogKind,
     UiDialogResponse, UiWidgetPlacement,
 };
-use loomd_drivers::check_providers_health;
+use loomd_drivers::{StartedSession, check_providers_health, start_selected};
 use loomd_pi_compat::{
     BridgeAction, ExpandedInput, PiCompatRegistry, PiExtensionBridge, extension_tier_counts,
 };
@@ -77,7 +77,7 @@ struct ActiveRuntime {
     bridge: Option<Arc<PiExtensionBridge>>,
     bridge_rx: Option<mpsc::UnboundedReceiver<BridgeAction>>,
     provider_commands: Vec<SlashCommandInfo>,
-    driver_kind: DriverKind,
+    driver_kind: Option<DriverKind>,
 }
 
 fn spawn_model_prefetch(driver: Arc<dyn DriverSession>) -> oneshot::Receiver<Vec<ModelInfo>> {
@@ -137,25 +137,20 @@ pub async fn run_tui(
         };
 
     let pi_compat = PiCompatRegistry::load(&config.pi_compat, &opts.cwd);
-    let provider_cfg = config.provider(&initial_provider)?.clone();
-    let mut start_opts = SessionStartOptions::new(
+    let start_opts = SessionStartOptions::new(
         initial_provider.clone(),
         opts.cwd.clone(),
         opts.approval,
-        initial_model.clone().or_else(|| provider_cfg.model.clone()),
+        initial_model.clone(),
         resume_native_id,
     );
-    let bridge_pair = pi_compat
-        .prepare_session(&config.pi_compat, provider_cfg.driver, &mut start_opts)
-        .await;
-    let (bridge, bridge_rx) = match bridge_pair {
-        Some((b, rx)) => (Some(b), Some(rx)),
-        None => (None, None),
-    };
-
-    let (driver, events_rx) = factory
-        .start(&initial_provider, &provider_cfg, start_opts)
-        .await?;
+    let StartedSession {
+        driver,
+        events: events_rx,
+        bridge,
+        bridge_events: bridge_rx,
+        kind: driver_kind,
+    } = start_selected(&config, &factory, &pi_compat, start_opts).await?;
     let provider_commands = driver.list_commands().await.unwrap_or_default();
     if let Some(ref b) = bridge {
         b.notify_event("session_start", serde_json::json!({})).await;
@@ -246,7 +241,11 @@ pub async fn run_tui(
         driver,
         events_rx,
         models_rx,
-        pending_handoff: None,
+        pending_handoff: if resumed_existing && initial_provider == "auto" {
+            Some(store.build_handoff_context(&session_record.id, 16_000)?)
+        } else {
+            None
+        },
         assistant_buf: String::new(),
         herdr,
         turn_blocked_by_error: false,
@@ -254,7 +253,7 @@ pub async fn run_tui(
         bridge,
         bridge_rx,
         provider_commands,
-        driver_kind: provider_cfg.driver,
+        driver_kind,
     };
 
     // Enter terminal raw mode with RAII guard so terminal always restores cleanly.
@@ -1337,29 +1336,24 @@ async fn handle_slash_command(
         }
         SlashCommand::Resume(Some(id_prefix)) => match store.get_session(&id_prefix)? {
             Some(rec) => {
-                let provider_cfg = config.provider(&rec.provider)?.clone();
-                if let Some(ref b) = runtime.bridge {
-                    b.shutdown().await;
-                }
-                let _ = runtime.driver.close().await;
-                let mut start_opts = SessionStartOptions::new(
+                let start_opts = SessionStartOptions::new(
                     rec.provider.clone(),
                     cwd.to_path_buf(),
                     state.approval,
                     rec.model.clone(),
                     rec.native_session_id.clone(),
                 );
-                let bridge_pair = runtime
-                    .pi_compat
-                    .prepare_session(&config.pi_compat, provider_cfg.driver, &mut start_opts)
-                    .await;
-                let (new_bridge, new_bridge_rx) = match bridge_pair {
-                    Some((b, rx)) => (Some(b), Some(rx)),
-                    None => (None, None),
-                };
-                let (new_driver, new_rx) = factory
-                    .start(&rec.provider, &provider_cfg, start_opts)
-                    .await?;
+                let StartedSession {
+                    driver: new_driver,
+                    events: new_rx,
+                    bridge: new_bridge,
+                    bridge_events: new_bridge_rx,
+                    kind,
+                } = start_selected(config, factory, &runtime.pi_compat, start_opts).await?;
+                if let Some(ref b) = runtime.bridge {
+                    b.shutdown().await;
+                }
+                let _ = runtime.driver.close().await;
                 let new_commands = new_driver.list_commands().await.unwrap_or_default();
                 if let Some(ref b) = new_bridge {
                     b.notify_event("session_start", serde_json::json!({})).await;
@@ -1393,8 +1387,12 @@ async fn handle_slash_command(
                 runtime.bridge = new_bridge;
                 runtime.bridge_rx = new_bridge_rx;
                 runtime.provider_commands = new_commands;
-                runtime.driver_kind = provider_cfg.driver;
-                runtime.pending_handoff = None;
+                runtime.driver_kind = kind;
+                runtime.pending_handoff = if rec.provider == "auto" {
+                    Some(store.build_handoff_context(session_id, 16_000)?)
+                } else {
+                    None
+                };
                 runtime.turn_blocked_by_error = false;
                 state.streaming = false;
                 state.pending_approval = None;
@@ -1499,7 +1497,7 @@ async fn handle_slash_command(
                 for w in &b.warnings {
                     lines.push(format!("  [warn] {w}"));
                 }
-            } else if runtime.driver_kind == DriverKind::PiRpc
+            } else if runtime.driver_kind == Some(DriverKind::PiRpc)
                 && !runtime.provider_commands.is_empty()
             {
                 let cmds: Vec<String> = runtime
@@ -1535,7 +1533,7 @@ async fn handle_slash_command(
             }
         }
         SlashCommand::Custom { name, args } => {
-            let is_native_pi_cmd = runtime.driver_kind == DriverKind::PiRpc
+            let is_native_pi_cmd = runtime.driver_kind == Some(DriverKind::PiRpc)
                 && (runtime
                     .provider_commands
                     .iter()
@@ -1586,7 +1584,7 @@ async fn handle_slash_command(
                 if let Err(err) = bridge.run_command(&name, &args).await {
                     state.push_system(format!("Command '/{name}' failed: {err}"), true);
                 }
-            } else if runtime.driver_kind == DriverKind::PiRpc {
+            } else if runtime.driver_kind == Some(DriverKind::PiRpc) {
                 submit_prompt_text(raw_input, raw_input, cwd, store, session_id, state, runtime)
                     .await;
             } else {
@@ -1613,33 +1611,30 @@ async fn switch_provider(
     with_handoff: bool,
     start_source: &str,
 ) -> Result<()> {
-    let provider_cfg = config.provider(target)?.clone();
     let handoff_ctx = if with_handoff {
         Some(store.build_handoff_context(session_id, 16_000)?)
     } else {
         None
     };
 
+    let start_opts = SessionStartOptions::new(
+        target.to_owned(),
+        cwd.to_path_buf(),
+        state.approval,
+        None,
+        None,
+    );
+    let StartedSession {
+        driver: new_driver,
+        events: new_rx,
+        bridge: new_bridge,
+        bridge_events: new_bridge_rx,
+        kind,
+    } = start_selected(config, factory, &runtime.pi_compat, start_opts).await?;
     if let Some(ref b) = runtime.bridge {
         b.shutdown().await;
     }
     let _ = runtime.driver.close().await;
-    let mut start_opts = SessionStartOptions::new(
-        target.to_owned(),
-        cwd.to_path_buf(),
-        state.approval,
-        provider_cfg.model.clone(),
-        None,
-    );
-    let bridge_pair = runtime
-        .pi_compat
-        .prepare_session(&config.pi_compat, provider_cfg.driver, &mut start_opts)
-        .await;
-    let (new_bridge, new_bridge_rx) = match bridge_pair {
-        Some((b, rx)) => (Some(b), Some(rx)),
-        None => (None, None),
-    };
-    let (new_driver, new_rx) = factory.start(target, &provider_cfg, start_opts).await?;
     let new_commands = new_driver.list_commands().await.unwrap_or_default();
     if let Some(ref b) = new_bridge {
         b.notify_event("session_start", serde_json::json!({})).await;
@@ -1683,7 +1678,7 @@ async fn switch_provider(
     runtime.bridge = new_bridge;
     runtime.bridge_rx = new_bridge_rx;
     runtime.provider_commands = new_commands;
-    runtime.driver_kind = provider_cfg.driver;
+    runtime.driver_kind = kind;
     runtime.pending_handoff = handoff_ctx;
     runtime.assistant_buf.clear();
     runtime.turn_blocked_by_error = false;
@@ -2850,7 +2845,7 @@ mod herdr_tui_tests {
             bridge: None,
             bridge_rx: None,
             provider_commands: Vec::new(),
-            driver_kind: DriverKind::PiRpc,
+            driver_kind: Some(DriverKind::PiRpc),
         };
 
         // 1. Submit prompt via Enter
@@ -3032,7 +3027,7 @@ mod herdr_tui_tests {
             bridge: None,
             bridge_rx: None,
             provider_commands: Vec::new(),
-            driver_kind: DriverKind::ClaudeStreamJson,
+            driver_kind: Some(DriverKind::ClaudeStreamJson),
         };
 
         // Non-blocking warning must NOT emit blocked
@@ -3256,7 +3251,7 @@ mod pi_menu_ux_tests {
             bridge: None,
             bridge_rx: None,
             provider_commands: Vec::new(),
-            driver_kind: DriverKind::PiRpc,
+            driver_kind: Some(DriverKind::PiRpc),
         };
         (config, factory, store, session_id, state, runtime)
     }

@@ -40,6 +40,8 @@ pub struct SessionStartOptions {
     pub approval: ApprovalMode,
     pub model: Option<String>,
     pub resume_native_id: Option<String>,
+    /// Ranked candidates must not silently substitute another model.
+    pub require_model: bool,
     /// Additional system-level context (e.g. Pi Agent Skills catalog and tool guidelines)
     /// injected into the underlying harness when supported.
     pub system_context: Option<String>,
@@ -69,6 +71,7 @@ impl SessionStartOptions {
             approval,
             model,
             resume_native_id,
+            require_model: false,
             system_context: None,
             mcp_servers: Vec::new(),
             extra_pi_skills: Vec::new(),

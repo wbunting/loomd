@@ -22,7 +22,8 @@ use crate::process::{shutdown_child, spawn_line_process};
 #[derive(Debug, Default)]
 pub struct AcpDriver;
 
-type RpcPendingMap = Arc<Mutex<HashMap<u64, oneshot::Sender<std::result::Result<Value, String>>>>>;
+type RpcPendingMap =
+    Arc<Mutex<Option<HashMap<u64, oneshot::Sender<std::result::Result<Value, String>>>>>>;
 
 struct PendingApproval {
     rpc_id: Value,
@@ -48,7 +49,15 @@ impl AcpSession {
     async fn rpc_call(&self, method: &str, params: Value) -> Result<Value> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = oneshot::channel();
-        self.pending_rpc.lock().await.insert(id, tx);
+        self.pending_rpc
+            .lock()
+            .await
+            .as_mut()
+            .ok_or_else(|| CoreError::ProcessExited {
+                provider: self.provider_name.clone(),
+                detail: "stdout closed".into(),
+            })?
+            .insert(id, tx);
 
         let payload = json!({
             "jsonrpc": "2.0",
@@ -114,9 +123,7 @@ impl ProviderDriver for AcpDriver {
         )?;
 
         let (events_tx, events_rx) = mpsc::unbounded_channel();
-        let pending_rpc: Arc<
-            Mutex<HashMap<u64, oneshot::Sender<std::result::Result<Value, String>>>>,
-        > = Arc::new(Mutex::new(HashMap::new()));
+        let pending_rpc: RpcPendingMap = Arc::new(Mutex::new(Some(HashMap::new())));
         let pending_approvals: Arc<Mutex<HashMap<String, PendingApproval>>> =
             Arc::new(Mutex::new(HashMap::new()));
 
@@ -145,7 +152,11 @@ impl ProviderDriver for AcpDriver {
                 if has_id && !has_method {
                     // JSON-RPC response to one of our requests
                     if let Some(id) = msg.get("id").and_then(Value::as_u64)
-                        && let Some(tx) = reader_rpc.lock().await.remove(&id)
+                        && let Some(tx) = reader_rpc
+                            .lock()
+                            .await
+                            .as_mut()
+                            .and_then(|pending| pending.remove(&id))
                     {
                         if let Some(err) = msg.get("error") {
                             let err_msg = err
@@ -153,7 +164,11 @@ impl ProviderDriver for AcpDriver {
                                 .and_then(Value::as_str)
                                 .unwrap_or("ACP error")
                                 .to_owned();
-                            let _ = tx.send(Err(err_msg));
+                            let detail = err
+                                .get("data")
+                                .filter(|v| !v.is_null())
+                                .map_or(err_msg.clone(), |d| format!("{err_msg}: {d}"));
+                            let _ = tx.send(Err(detail));
                         } else {
                             let _ = tx.send(Ok(msg.get("result").cloned().unwrap_or(Value::Null)));
                         }
@@ -182,11 +197,14 @@ impl ProviderDriver for AcpDriver {
                 }
             }
 
+            // AcpSession keeps an events sender, so EOF alone cannot close the event receiver.
+            let _ = reader_events.send(RuntimeEvent::Error {
+                message: "ACP process closed stdout".into(),
+                fatal: true,
+            });
             // Fail any remaining in-flight RPCs on EOF.
-            let mut pending = reader_rpc.lock().await;
-            for (_, tx) in pending.drain() {
-                let _ = tx.send(Err("ACP process closed stdout".to_owned()));
-            }
+            // Atomically close the table: fail pending requests and reject new ones after EOF.
+            reader_rpc.lock().await.take();
         });
 
         let session = Arc::new(AcpSession {
@@ -290,7 +308,12 @@ impl ProviderDriver for AcpDriver {
         *session.available_models.write().await = models;
 
         if let Some(requested_model) = opts.model.as_deref() {
-            if let Err(err) = session.set_model(requested_model).await {
+            if detected_model.as_deref() != Some(requested_model)
+                && let Err(err) = session.set_model(requested_model).await
+            {
+                if opts.require_model {
+                    return Err(err);
+                }
                 tracing::debug!(provider = %opts.provider_name, %err, "ACP initial model switch skipped");
             }
         } else if let Some(model) = detected_model {
@@ -345,7 +368,15 @@ impl DriverSession for AcpSession {
 
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = oneshot::channel();
-        self.pending_rpc.lock().await.insert(id, tx);
+        self.pending_rpc
+            .lock()
+            .await
+            .as_mut()
+            .ok_or_else(|| CoreError::ProcessExited {
+                provider: self.provider_name.clone(),
+                detail: "stdout closed".into(),
+            })?
+            .insert(id, tx);
 
         let effective_prompt = match self.pending_system_context.lock().await.take() {
             Some(ctx) if !ctx.trim().is_empty() => {
@@ -380,6 +411,7 @@ impl DriverSession for AcpSession {
                         Some("cancelled") => StopReason::Cancelled,
                         Some("max_tokens") => StopReason::MaxTokens,
                         Some("refusal") => StopReason::Refusal,
+                        Some("error") => StopReason::Error,
                         Some("end_turn") | None => StopReason::EndTurn,
                         Some(other) => StopReason::Other(other.to_owned()),
                     };

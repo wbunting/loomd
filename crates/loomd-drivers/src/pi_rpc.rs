@@ -17,7 +17,7 @@ use tokio::sync::{Mutex, RwLock, mpsc, oneshot};
 use crate::process::{shutdown_child, spawn_line_process};
 
 type PiPendingMap =
-    Arc<Mutex<HashMap<String, oneshot::Sender<std::result::Result<Value, String>>>>>;
+    Arc<Mutex<Option<HashMap<String, oneshot::Sender<std::result::Result<Value, String>>>>>>;
 
 /// Native Pi Coding Agent JSONL RPC driver (`pi --mode rpc`).
 #[derive(Debug, Default)]
@@ -40,7 +40,15 @@ impl PiRpcSession {
             obj.insert("id".to_owned(), Value::String(id.clone()));
         }
         let (tx, rx) = oneshot::channel();
-        self.pending_rpc.lock().await.insert(id, tx);
+        self.pending_rpc
+            .lock()
+            .await
+            .as_mut()
+            .ok_or_else(|| CoreError::ProcessExited {
+                provider: self.provider_name.clone(),
+                detail: "stdout closed".into(),
+            })?
+            .insert(id, tx);
 
         self.stdin_tx
             .send(cmd.to_string())
@@ -109,9 +117,7 @@ impl ProviderDriver for PiRpcDriver {
         )?;
 
         let (events_tx, events_rx) = mpsc::unbounded_channel();
-        let pending_rpc: Arc<
-            Mutex<HashMap<String, oneshot::Sender<std::result::Result<Value, String>>>>,
-        > = Arc::new(Mutex::new(HashMap::new()));
+        let pending_rpc: PiPendingMap = Arc::new(Mutex::new(Some(HashMap::new())));
 
         let reader_rpc = Arc::clone(&pending_rpc);
         let reader_events = events_tx.clone();
@@ -136,7 +142,11 @@ impl ProviderDriver for PiRpcDriver {
                 match msg_type {
                     "response" => {
                         if let Some(id) = msg.get("id").and_then(Value::as_str)
-                            && let Some(tx) = reader_rpc.lock().await.remove(id)
+                            && let Some(tx) = reader_rpc
+                                .lock()
+                                .await
+                                .as_mut()
+                                .and_then(|pending| pending.remove(id))
                         {
                             let success =
                                 msg.get("success").and_then(Value::as_bool).unwrap_or(false);
@@ -246,8 +256,34 @@ impl ProviderDriver for PiRpcDriver {
                         }
                     }
                     "agent_end" => {
+                        let last = msg
+                            .get("messages")
+                            .and_then(Value::as_array)
+                            .and_then(|msgs| {
+                                msgs.iter().rev().find(|m| {
+                                    m.get("role").and_then(Value::as_str) == Some("assistant")
+                                })
+                            });
+                        let stop_reason = match last
+                            .and_then(|m| m.get("stopReason"))
+                            .and_then(Value::as_str)
+                        {
+                            Some("error") => {
+                                let message = last
+                                    .and_then(|m| m.get("errorMessage"))
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("Pi returned an error");
+                                let _ = reader_events.send(RuntimeEvent::Error {
+                                    message: message.into(),
+                                    fatal: false,
+                                });
+                                StopReason::Error
+                            }
+                            Some("aborted") => StopReason::Cancelled,
+                            _ => StopReason::EndTurn,
+                        };
                         let _ = reader_events.send(RuntimeEvent::TurnCompleted {
-                            stop_reason: StopReason::EndTurn,
+                            stop_reason,
                             usage: last_usage.take(),
                         });
                     }
@@ -257,10 +293,8 @@ impl ProviderDriver for PiRpcDriver {
                 }
             }
 
-            let mut pending = reader_rpc.lock().await;
-            for (_, tx) in pending.drain() {
-                let _ = tx.send(Err("pi process closed stdout".to_owned()));
-            }
+            // Atomically close the table: fail pending requests and reject new ones after EOF.
+            reader_rpc.lock().await.take();
         });
 
         let session = Arc::new(PiRpcSession {
@@ -274,12 +308,30 @@ impl ProviderDriver for PiRpcDriver {
         });
 
         // Query initial state (active model + session ID)
-        if let Ok(state) = session.rpc_command(json!({ "type": "get_state" })).await {
+        let state = session.rpc_command(json!({ "type": "get_state" })).await;
+        let state = if opts.require_model {
+            Some(state?)
+        } else {
+            state.ok()
+        };
+        if let Some(state) = state {
             if let Some(model_id) = state.pointer("/model/id").and_then(Value::as_str) {
                 let provider_prefix = state
                     .pointer("/model/provider")
                     .and_then(Value::as_str)
                     .map_or_else(|| model_id.to_owned(), |p| format!("{p}/{model_id}"));
+                if opts.require_model
+                    && opts.model.as_ref().is_some_and(|requested| {
+                        requested != model_id && requested != &provider_prefix
+                    })
+                {
+                    return Err(CoreError::Protocol {
+                        provider: opts.provider_name,
+                        message: format!(
+                            "Pi selected {provider_prefix} instead of the ranked model"
+                        ),
+                    });
+                }
                 *session.current_model.write().await = Some(provider_prefix);
             }
             if let Some(sid) = state
