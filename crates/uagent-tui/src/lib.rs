@@ -939,8 +939,12 @@ fn draw_ui(frame: &mut Frame<'_>, state: &AppState) {
         }
     }
 
-    let inner_height = chunks[1].height.saturating_sub(2) as usize;
-    let total_lines = lines.len();
+    let inner_width = usize::from(chunks[1].width.saturating_sub(2)).max(1);
+    let inner_height = usize::from(chunks[1].height.saturating_sub(2));
+    let total_lines: usize = lines
+        .iter()
+        .map(|l| l.width().max(1).div_ceil(inner_width))
+        .sum();
     let max_scroll = total_lines.saturating_sub(inner_height);
     let scroll_y = max_scroll.saturating_sub(usize::from(state.scroll_from_bottom));
 
