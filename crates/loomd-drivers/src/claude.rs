@@ -1,20 +1,27 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use loomd_core::{
     ApprovalDecision, ApprovalMode, ApprovalOption, ApprovalOptionKind, ApprovalRequest, CoreError,
-    DriverCapabilities, DriverSession, McpServerSpec, ProviderConfig, ProviderDriver,
+    DriverCapabilities, DriverSession, McpServerSpec, ModelInfo, ProviderConfig, ProviderDriver,
     RateLimitInfo, Result, RuntimeEvent, SessionStartOptions, StopReason, ToolCallStatus,
     UsageStats,
 };
 use serde_json::{Value, json};
 use tokio::io::AsyncBufReadExt;
 use tokio::process::Child;
-use tokio::sync::{Mutex, RwLock, mpsc};
+use tokio::sync::{Mutex, RwLock, mpsc, oneshot};
 
 use crate::process::{shutdown_child, spawn_line_process};
+
+const CLAUDE_CONTROL_TIMEOUT: Duration = Duration::from_secs(10);
+
+type ClaudePendingControlMap =
+    Arc<Mutex<HashMap<String, oneshot::Sender<std::result::Result<Value, String>>>>>;
 
 /// Native Anthropic Claude Code bidirectional `stream-json` driver.
 #[derive(Debug, Default)]
@@ -24,10 +31,59 @@ pub struct ClaudeSession {
     provider_name: String,
     session_id: Arc<RwLock<Option<String>>>,
     current_model: Arc<RwLock<Option<String>>>,
+    available_models: Arc<RwLock<Vec<ModelInfo>>>,
+    next_control_id: AtomicU64,
     stdin_tx: mpsc::UnboundedSender<String>,
+    pending_control: ClaudePendingControlMap,
     pending_tool_inputs: Arc<Mutex<HashMap<String, Value>>>,
     child: Arc<Mutex<Child>>,
     mcp_config_path: Option<PathBuf>,
+}
+
+impl ClaudeSession {
+    async fn control_request(&self, request: Value) -> Result<Value> {
+        let request_id = format!(
+            "ctrl-{}",
+            self.next_control_id.fetch_add(1, Ordering::Relaxed)
+        );
+        let (tx, rx) = oneshot::channel();
+        self.pending_control
+            .lock()
+            .await
+            .insert(request_id.clone(), tx);
+
+        let payload = json!({
+            "type": "control_request",
+            "request_id": request_id,
+            "request": request,
+        });
+        if self.stdin_tx.send(payload.to_string()).is_err() {
+            self.pending_control.lock().await.remove(&request_id);
+            return Err(CoreError::ProcessExited {
+                provider: self.provider_name.clone(),
+                detail: "stdin channel closed".to_owned(),
+            });
+        }
+
+        match tokio::time::timeout(CLAUDE_CONTROL_TIMEOUT, rx).await {
+            Ok(Ok(Ok(val))) => Ok(val),
+            Ok(Ok(Err(message))) => Err(CoreError::Protocol {
+                provider: self.provider_name.clone(),
+                message,
+            }),
+            Ok(Err(_)) => Err(CoreError::ProcessExited {
+                provider: self.provider_name.clone(),
+                detail: "claude exited before responding to control_request".to_owned(),
+            }),
+            Err(_) => {
+                self.pending_control.lock().await.remove(&request_id);
+                Err(CoreError::Protocol {
+                    provider: self.provider_name.clone(),
+                    message: "timed out waiting for claude control_response".to_owned(),
+                })
+            }
+        }
+    }
 }
 
 impl Drop for ClaudeSession {
@@ -100,11 +156,14 @@ impl ProviderDriver for ClaudeDriver {
         let (events_tx, events_rx) = mpsc::unbounded_channel();
         let session_id = Arc::new(RwLock::new(opts.resume_native_id.clone()));
         let current_model = Arc::new(RwLock::new(opts.model.clone()));
+        let available_models = Arc::new(RwLock::new(Vec::new()));
+        let pending_control: ClaudePendingControlMap = Arc::new(Mutex::new(HashMap::new()));
         let pending_tool_inputs: Arc<Mutex<HashMap<String, Value>>> =
             Arc::new(Mutex::new(HashMap::new()));
 
         let reader_sid = Arc::clone(&session_id);
         let reader_model = Arc::clone(&current_model);
+        let reader_control = Arc::clone(&pending_control);
         let reader_inputs = Arc::clone(&pending_tool_inputs);
         let reader_stdin = spawned.stdin_tx.clone();
         let reader_events = events_tx.clone();
@@ -285,6 +344,25 @@ impl ProviderDriver for ClaudeDriver {
                         )
                         .await;
                     }
+                    "control_response" => {
+                        if let Some(resp) = msg.get("response")
+                            && let Some(req_id) = resp.get("request_id").and_then(Value::as_str)
+                            && let Some(tx) = reader_control.lock().await.remove(req_id)
+                        {
+                            if resp.get("subtype").and_then(Value::as_str) == Some("success") {
+                                let _ =
+                                    tx.send(Ok(resp.get("response").cloned().unwrap_or(Value::Null)));
+                            } else {
+                                let err_msg = resp
+                                    .get("error")
+                                    .or_else(|| resp.get("message"))
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("Claude control request failed")
+                                    .to_owned();
+                                let _ = tx.send(Err(err_msg));
+                            }
+                        }
+                    }
                     "result" => {
                         saw_streamed_text = false;
                         let is_error = msg
@@ -329,17 +407,44 @@ impl ProviderDriver for ClaudeDriver {
                     _ => {}
                 }
             }
+
+            let mut pending = reader_control.lock().await;
+            for (_, tx) in pending.drain() {
+                let _ = tx.send(Err("claude process closed stdout".to_owned()));
+            }
         });
 
         let session = Arc::new(ClaudeSession {
-            provider_name: opts.provider_name,
+            provider_name: opts.provider_name.clone(),
             session_id,
             current_model,
+            available_models,
+            next_control_id: AtomicU64::new(1),
             stdin_tx: spawned.stdin_tx,
+            pending_control,
             pending_tool_inputs,
             child: spawned.child,
             mcp_config_path,
         });
+
+        // Query Claude Code's control-channel `initialize` metadata for available models & default model.
+        match session
+            .control_request(json!({ "subtype": "initialize" }))
+            .await
+        {
+            Ok(init_resp) => {
+                let (default_model, models) = extract_claude_models(&init_resp);
+                *session.available_models.write().await = models;
+                if opts.model.is_none()
+                    && let Some(model) = default_model
+                {
+                    *session.current_model.write().await = Some(model);
+                }
+            }
+            Err(err) => {
+                tracing::debug!(provider = %opts.provider_name, %err, "Claude initialize handshake skipped");
+            }
+        }
 
         Ok((session, events_rx))
     }
@@ -366,7 +471,7 @@ impl DriverSession for ClaudeSession {
             supports_approvals: true,
             supports_cancel: true,
             supports_session_resume: true,
-            supports_model_switch: false,
+            supports_model_switch: true,
         }
     }
 
@@ -441,22 +546,39 @@ impl DriverSession for ClaudeSession {
     }
 
     async fn set_model(&self, model: &str) -> Result<()> {
-        let payload = json!({
-            "type": "control_request",
-            "request_id": format!("model-{}", uuid::Uuid::new_v4()),
-            "request": {
+        let resp = self
+            .control_request(json!({
                 "subtype": "set_model",
                 "model": model
-            }
-        });
-        self.stdin_tx
-            .send(payload.to_string())
-            .map_err(|_| CoreError::ProcessExited {
-                provider: self.provider_name.clone(),
-                detail: "stdin channel closed".to_owned(),
-            })?;
-        *self.current_model.write().await = Some(model.to_owned());
+            }))
+            .await?;
+        let resolved = resp
+            .get("model")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(model);
+        *self.current_model.write().await = Some(resolved.to_owned());
         Ok(())
+    }
+
+    async fn list_models(&self) -> Result<Vec<ModelInfo>> {
+        let cached = self.available_models.read().await.clone();
+        if !cached.is_empty() {
+            return Ok(cached);
+        }
+
+        let init_resp = self
+            .control_request(json!({ "subtype": "initialize" }))
+            .await?;
+        let (default_model, models) = extract_claude_models(&init_resp);
+        *self.available_models.write().await = models.clone();
+        if self.current_model.read().await.is_none()
+            && let Some(model) = default_model
+        {
+            *self.current_model.write().await = Some(model);
+        }
+        Ok(models)
     }
 
     async fn close(&self) -> Result<()> {
@@ -577,4 +699,219 @@ fn write_claude_mcp_config(servers: &[McpServerSpec]) -> Result<PathBuf> {
     let payload = json!({ "mcpServers": map });
     std::fs::write(&path, payload.to_string())?;
     Ok(path)
+}
+
+fn extract_claude_models(init_resp: &Value) -> (Option<String>, Vec<ModelInfo>) {
+    let Some(arr) = init_resp.get("models").and_then(Value::as_array) else {
+        return (None, Vec::new());
+    };
+
+    let mut default_model: Option<String> = None;
+    let mut default_fallback: Option<ModelInfo> = None;
+    let mut models = Vec::new();
+    let mut seen_ids = HashSet::new();
+
+    for entry in arr {
+        let value = entry
+            .get("value")
+            .or_else(|| entry.get("id"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let resolved = entry
+            .get("resolvedModel")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+
+        let Some(id) = resolved.or(value) else {
+            continue;
+        };
+        let name = entry
+            .get("displayName")
+            .or_else(|| entry.get("name"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(id)
+            .to_owned();
+
+        if value == Some("default") {
+            if let Some(resolved_id) = resolved {
+                default_model = Some(resolved_id.to_owned());
+            }
+            default_fallback = Some(ModelInfo {
+                id: id.to_owned(),
+                name,
+                provider: Some("anthropic".to_owned()),
+            });
+            continue;
+        }
+
+        if seen_ids.insert(id.to_owned()) {
+            models.push(ModelInfo {
+                id: id.to_owned(),
+                name,
+                provider: Some("anthropic".to_owned()),
+            });
+        }
+    }
+
+    if let Some(fallback) = default_fallback
+        && (fallback.id != "default" || models.is_empty())
+        && seen_ids.insert(fallback.id.clone())
+    {
+        models.insert(0, fallback);
+    }
+
+    (default_model, models)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use loomd_core::DriverKind;
+
+    use super::*;
+
+    #[test]
+    fn extract_claude_models_resolves_default_and_deduplicates() {
+        let init = json!({
+            "models": [
+                {
+                    "value": "default",
+                    "resolvedModel": "claude-opus-5-5",
+                    "displayName": "Default (recommended)"
+                },
+                {
+                    "value": "opus",
+                    "resolvedModel": "claude-opus-5-5",
+                    "displayName": "Opus 5.5"
+                },
+                {
+                    "value": "sonnet",
+                    "resolvedModel": "claude-sonnet-5-5",
+                    "displayName": "Sonnet 5.5"
+                },
+                {
+                    "value": "claude-haiku-4-5-20251001",
+                    "displayName": "Haiku 4.5"
+                }
+            ]
+        });
+
+        let (default_model, models) = extract_claude_models(&init);
+        assert_eq!(default_model.as_deref(), Some("claude-opus-5-5"));
+        let pairs: Vec<(&str, &str)> = models
+            .iter()
+            .map(|m| (m.id.as_str(), m.name.as_str()))
+            .collect();
+        assert_eq!(
+            pairs,
+            vec![
+                ("claude-opus-5-5", "Opus 5.5"),
+                ("claude-sonnet-5-5", "Sonnet 5.5"),
+                ("claude-haiku-4-5-20251001", "Haiku 4.5"),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn claude_driver_initializes_catalog_and_switches_models() {
+        let script = r#"
+import json, sys
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    if msg.get("type") != "control_request":
+        continue
+    rid = msg["request_id"]
+    req = msg["request"]
+    sub = req.get("subtype")
+    if sub == "initialize":
+        resp = {
+            "type": "control_response",
+            "response": {
+                "subtype": "success",
+                "request_id": rid,
+                "response": {
+                    "models": [
+                        {"value": "default", "resolvedModel": "claude-opus-5-5", "displayName": "Default (recommended)"},
+                        {"value": "opus", "resolvedModel": "claude-opus-5-5", "displayName": "Opus 5.5"},
+                        {"value": "sonnet", "resolvedModel": "claude-sonnet-5-5", "displayName": "Sonnet 5.5"}
+                    ]
+                }
+            }
+        }
+    elif sub == "set_model":
+        target = req.get("model")
+        if target in ("sonnet", "claude-sonnet-5-5"):
+            resp = {
+                "type": "control_response",
+                "response": {
+                    "subtype": "success",
+                    "request_id": rid,
+                    "response": {"model": "claude-sonnet-5-5"}
+                }
+            }
+        else:
+            resp = {
+                "type": "control_response",
+                "response": {
+                    "subtype": "error",
+                    "request_id": rid,
+                    "error": f"Model '{target}' not found"
+                }
+            }
+    else:
+        continue
+    print(json.dumps(resp), flush=True)
+"#;
+        let cfg = ProviderConfig {
+            driver: DriverKind::ClaudeStreamJson,
+            command: vec![
+                "python3".to_owned(),
+                "-u".to_owned(),
+                "-c".to_owned(),
+                script.to_owned(),
+                "--".to_owned(),
+            ],
+            env: BTreeMap::new(),
+            model: None,
+            description: None,
+            enabled: Some(true),
+        };
+        let opts = SessionStartOptions::new(
+            "claude".to_owned(),
+            std::env::temp_dir(),
+            ApprovalMode::Ask,
+            None,
+            None,
+        );
+        let (session, _rx) = ClaudeDriver.start_session(&cfg, opts).await.unwrap();
+        assert!(session.capabilities().supports_model_switch);
+        assert_eq!(session.current_model().as_deref(), Some("claude-opus-5-5"));
+
+        let models = session.list_models().await.unwrap();
+        let ids: Vec<&str> = models.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(ids, vec!["claude-opus-5-5", "claude-sonnet-5-5"]);
+
+        session.set_model("sonnet").await.unwrap();
+        assert_eq!(
+            session.current_model().as_deref(),
+            Some("claude-sonnet-5-5")
+        );
+
+        let err = session.set_model("bogus").await.unwrap_err();
+        assert!(err.to_string().contains("not found"));
+        assert_eq!(
+            session.current_model().as_deref(),
+            Some("claude-sonnet-5-5")
+        );
+
+        let _ = session.close().await;
+    }
 }

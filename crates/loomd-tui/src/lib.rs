@@ -1308,17 +1308,21 @@ async fn handle_slash_command(
         }
         SlashCommand::Model(Some(model_id)) => match runtime.driver.set_model(&model_id).await {
             Ok(()) => {
-                state.model = Some(model_id.clone());
+                let effective_model = runtime
+                    .driver
+                    .current_model()
+                    .unwrap_or_else(|| model_id.clone());
+                state.model = Some(effective_model.clone());
                 let _ = store.update_session_runtime(
                     session_id,
                     &state.provider,
-                    Some(&model_id),
+                    Some(&effective_model),
                     None,
                 );
                 runtime
                     .herdr
                     .report_metadata(&state.provider, state.model.as_deref());
-                state.push_system(format!("Switched model to {model_id}"), false);
+                state.push_system(format!("Switched model to {effective_model}"), false);
             }
             Err(err) => state.push_system(format!("Model switch failed: {err}"), true),
         },
