@@ -3375,7 +3375,7 @@ mod pi_menu_ux_tests {
             &mut runtime,
         )
         .await;
-        let lines = render_to_lines(&state, 120, 20);
+        let lines = render_to_lines(&mut state, 120, 20);
         let screen = lines.join("\n");
         assert!(lines.iter().any(|line| line.starts_with("┌ ⠋ Working ─")));
         assert_eq!(screen.matches("Working").count(), 1);
