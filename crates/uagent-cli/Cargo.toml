@@ -1,0 +1,25 @@
+[package]
+name = "uagent-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "uagent"
+path = "src/main.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+uagent-acp-server.workspace = true
+uagent-core.workspace = true
+uagent-drivers.workspace = true
+uagent-tui.workspace = true

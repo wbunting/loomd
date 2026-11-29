@@ -1,0 +1,1039 @@
+//! Standards-compliant Agent Client Protocol (ACP) JSON-RPC 2.0 stdio server.
+//!
+//! Exposes any `uagent` provider (or a multi-provider router via ACP session modes
+//! and config options) over stdio so T3 Code, Zed, `JetBrains`, Toad, or any other
+//! ACP-compatible client can drive every wrapped CLI through one uniform target.
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use serde_json::{Value, json};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::sync::{Mutex, mpsc, oneshot};
+use uagent_core::{
+    ApprovalDecision, ApprovalMode, ApprovalOptionKind, ApprovalRequest, Config, DriverFactory,
+    DriverSession, Result, RuntimeEvent, SessionStartOptions, SessionStore, StopReason,
+    ToolCallStatus,
+};
+
+/// Configuration for running `uagent acp`.
+#[derive(Debug, Clone)]
+pub struct AcpServerOptions {
+    pub pinned_provider: Option<String>,
+    pub default_model: Option<String>,
+    pub approval: ApprovalMode,
+    pub cwd: PathBuf,
+    pub ephemeral: bool,
+}
+
+struct LiveAcpSession {
+    provider_name: String,
+    cwd: PathBuf,
+    approval: ApprovalMode,
+    model: Option<String>,
+    driver: Arc<dyn DriverSession>,
+    events_rx: Arc<Mutex<mpsc::UnboundedReceiver<RuntimeEvent>>>,
+    pending_handoff: Option<String>,
+}
+
+/// Run the ACP JSON-RPC 2.0 server reading from `stdin` and writing to `stdout`.
+pub async fn serve_stdio(
+    config: Config,
+    factory: Arc<dyn DriverFactory>,
+    opts: AcpServerOptions,
+) -> Result<()> {
+    serve_io(
+        tokio::io::stdin(),
+        tokio::io::stdout(),
+        config,
+        factory,
+        opts,
+    )
+    .await
+}
+
+/// Run the ACP JSON-RPC 2.0 server over any async byte streams (stdio, duplex pipes, sockets).
+pub async fn serve_io<R, W>(
+    reader: R,
+    mut writer: W,
+    config: Config,
+    factory: Arc<dyn DriverFactory>,
+    opts: AcpServerOptions,
+) -> Result<()>
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin + Send + 'static,
+{
+    let store = if opts.ephemeral {
+        Arc::new(Mutex::new(SessionStore::open_in_memory()?))
+    } else {
+        Arc::new(Mutex::new(SessionStore::open(&config.store_path())?))
+    };
+
+    let (out_tx, mut out_rx) = mpsc::unbounded_channel::<String>();
+    let writer_task = tokio::spawn(async move {
+        while let Some(mut line) = out_rx.recv().await {
+            if !line.ends_with('\n') {
+                line.push('\n');
+            }
+            if writer.write_all(line.as_bytes()).await.is_err() {
+                break;
+            }
+            if writer.flush().await.is_err() {
+                break;
+            }
+        }
+    });
+
+    let state = Arc::new(ServerState {
+        config,
+        factory,
+        store,
+        opts,
+        sessions: Mutex::new(HashMap::new()),
+        outbound_rpcs: Mutex::new(HashMap::new()),
+        next_client_req_id: AtomicU64::new(1),
+        out_tx,
+    });
+
+    let mut lines = BufReader::new(reader).lines();
+
+    while let Ok(Some(line)) = lines.next_line().await {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || !trimmed.starts_with('{') {
+            continue;
+        }
+        let Ok(msg) = serde_json::from_str::<Value>(trimmed) else {
+            continue;
+        };
+
+        let has_method = msg.get("method").and_then(Value::as_str).is_some();
+        let has_id = msg.get("id").is_some_and(|v| !v.is_null());
+
+        if has_id && !has_method {
+            // Client response to one of our server->client requests (e.g. session/request_permission)
+            if let Some(id) = msg.get("id").and_then(Value::as_u64)
+                && let Some(tx) = state.outbound_rpcs.lock().await.remove(&id)
+            {
+                let _ = tx.send(msg);
+            }
+            continue;
+        }
+
+        if let Some(method) = msg.get("method").and_then(Value::as_str) {
+            let params = msg.get("params").cloned().unwrap_or(Value::Null);
+            let id = if has_id { msg.get("id").cloned() } else { None };
+            let state_clone = Arc::clone(&state);
+            let method_owned = method.to_owned();
+            tokio::spawn(async move {
+                state_clone.handle_message(id, &method_owned, params).await;
+            });
+        }
+    }
+
+    // Close all active provider sessions cleanly on EOF.
+    {
+        let mut sessions = state.sessions.lock().await;
+        for (_, sess) in sessions.drain() {
+            let _ = sess.lock().await.driver.close().await;
+        }
+    }
+    drop(state);
+    let _ = writer_task.await;
+    Ok(())
+}
+
+struct ServerState {
+    config: Config,
+    factory: Arc<dyn DriverFactory>,
+    store: Arc<Mutex<SessionStore>>,
+    opts: AcpServerOptions,
+    sessions: Mutex<HashMap<String, Arc<Mutex<LiveAcpSession>>>>,
+    outbound_rpcs: Mutex<HashMap<u64, oneshot::Sender<Value>>>,
+    next_client_req_id: AtomicU64,
+    out_tx: mpsc::UnboundedSender<String>,
+}
+
+impl ServerState {
+    fn send_json(&self, val: &Value) {
+        let _ = self.out_tx.send(val.to_string());
+    }
+
+    fn send_result(&self, id: &Value, result: &Value) {
+        self.send_json(&json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "result": result
+        }));
+    }
+
+    fn send_error(&self, id: &Value, code: i64, message: impl Into<String>) {
+        self.send_json(&json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "error": {
+                "code": code,
+                "message": message.into()
+            }
+        }));
+    }
+
+    fn send_session_update(&self, session_id: &str, update: &Value) {
+        self.send_json(&json!({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": session_id,
+                "update": update
+            }
+        }));
+    }
+
+    async fn call_client(&self, method: &str, params: Value) -> Option<Value> {
+        let id = self.next_client_req_id.fetch_add(1, Ordering::Relaxed);
+        let (tx, rx) = oneshot::channel();
+        self.outbound_rpcs.lock().await.insert(id, tx);
+        self.send_json(&json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": method,
+            "params": params
+        }));
+        rx.await.ok()
+    }
+
+    async fn handle_message(&self, id: Option<Value>, method: &str, params: Value) {
+        match method {
+            "initialize" => {
+                if let Some(id) = id {
+                    let proto = params
+                        .get("protocolVersion")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(1);
+                    self.send_result(
+                        &id,
+                        &json!({
+                            "protocolVersion": proto,
+                            "agentInfo": {
+                                "name": "uagent",
+                                "title": "uagent Unified CLI Proxy",
+                                "version": env!("CARGO_PKG_VERSION")
+                            },
+                            "agentCapabilities": {
+                                "loadSession": true,
+                                "promptCapabilities": {
+                                    "image": false,
+                                    "audio": false,
+                                    "embeddedContext": true
+                                },
+                                "sessionCapabilities": {
+                                    "load": {},
+                                    "list": {},
+                                    "close": {}
+                                }
+                            },
+                            "authMethods": []
+                        }),
+                    );
+                }
+            }
+            "session/new" => {
+                if let Some(id) = id {
+                    self.handle_session_new(&id, &params).await;
+                }
+            }
+            "session/load" => {
+                if let Some(id) = id {
+                    self.handle_session_load(&id, &params).await;
+                }
+            }
+            "session/list" => {
+                if let Some(id) = id {
+                    let list = self
+                        .store
+                        .lock()
+                        .await
+                        .list_sessions(50)
+                        .unwrap_or_default();
+                    let sessions_json: Vec<Value> = list
+                        .into_iter()
+                        .map(|s| {
+                            json!({
+                                "sessionId": s.id,
+                                "cwd": s.cwd,
+                                "title": s.title,
+                                "updatedAt": s.updated_at.to_rfc3339()
+                            })
+                        })
+                        .collect();
+                    self.send_result(&id, &json!({ "sessions": sessions_json }));
+                }
+            }
+            "session/close" => {
+                if let Some(sid) = params.get("sessionId").and_then(Value::as_str)
+                    && let Some(sess) = self.sessions.lock().await.remove(sid)
+                {
+                    let _ = sess.lock().await.driver.close().await;
+                }
+                if let Some(id) = id {
+                    self.send_result(&id, &json!({}));
+                }
+            }
+            "session/set_mode" => {
+                if let Some(id) = id {
+                    self.handle_set_provider_or_mode(&id, &params).await;
+                }
+            }
+            "session/set_config_option" => {
+                if let Some(id) = id {
+                    self.handle_set_config_option(&id, &params).await;
+                }
+            }
+            "session/prompt" => {
+                if let Some(id) = id {
+                    self.handle_session_prompt(&id, &params).await;
+                }
+            }
+            "session/cancel" => {
+                if let Some(sid) = params.get("sessionId").and_then(Value::as_str)
+                    && let Some(sess) = self.sessions.lock().await.get(sid).cloned()
+                {
+                    let driver = Arc::clone(&sess.lock().await.driver);
+                    let _ = driver.interrupt().await;
+                }
+            }
+            other => {
+                if let Some(id) = id {
+                    self.send_error(&id, -32601, format!("method not found: {other}"));
+                }
+            }
+        }
+    }
+
+    async fn handle_session_new(&self, id: &Value, params: &Value) {
+        let cwd = params
+            .get("cwd")
+            .and_then(Value::as_str)
+            .map_or_else(|| self.opts.cwd.clone(), PathBuf::from);
+
+        let requested_provider = params
+            .pointer("/_meta/provider")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+            .or_else(|| self.opts.pinned_provider.clone())
+            .unwrap_or_else(|| self.config.defaults.provider.clone());
+
+        let requested_model = params
+            .pointer("/_meta/model")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+            .or_else(|| self.opts.default_model.clone());
+
+        let provider_cfg = match self.config.provider(&requested_provider) {
+            Ok(cfg) => cfg.clone(),
+            Err(err) => {
+                self.send_error(id, -32602, err.to_string());
+                return;
+            }
+        };
+
+        let start_opts = SessionStartOptions {
+            provider_name: requested_provider.clone(),
+            cwd: cwd.clone(),
+            approval: self.opts.approval,
+            model: requested_model
+                .clone()
+                .or_else(|| provider_cfg.model.clone()),
+            resume_native_id: None,
+        };
+
+        let (driver, events_rx) = match self
+            .factory
+            .start(&requested_provider, &provider_cfg, start_opts)
+            .await
+        {
+            Ok(pair) => pair,
+            Err(err) => {
+                self.send_error(id, -32000, err.to_string());
+                return;
+            }
+        };
+
+        let native_id = driver.native_session_id();
+        let active_model = driver.current_model().or(requested_model);
+
+        let record = match self.store.lock().await.create_session(
+            "ACP session",
+            &requested_provider,
+            active_model.as_deref(),
+            &cwd.to_string_lossy(),
+            native_id.as_deref(),
+        ) {
+            Ok(r) => r,
+            Err(err) => {
+                let _ = driver.close().await;
+                self.send_error(id, -32000, err.to_string());
+                return;
+            }
+        };
+
+        let models = driver.list_models().await.unwrap_or_default();
+        let response = self.build_session_metadata(
+            &record.id,
+            &requested_provider,
+            active_model.as_deref(),
+            self.opts.approval,
+            &models,
+        );
+
+        let live = Arc::new(Mutex::new(LiveAcpSession {
+            provider_name: requested_provider,
+            cwd,
+            approval: self.opts.approval,
+            model: active_model,
+            driver,
+            events_rx: Arc::new(Mutex::new(events_rx)),
+            pending_handoff: None,
+        }));
+        self.sessions.lock().await.insert(record.id, live);
+
+        self.send_result(id, &response);
+    }
+
+    async fn handle_session_load(&self, id: &Value, params: &Value) {
+        let Some(sid) = params.get("sessionId").and_then(Value::as_str) else {
+            self.send_error(id, -32602, "missing sessionId");
+            return;
+        };
+
+        if let Some(existing) = self.sessions.lock().await.get(sid).cloned() {
+            let guard = existing.lock().await;
+            let models = guard.driver.list_models().await.unwrap_or_default();
+            let meta = self.build_session_metadata(
+                sid,
+                &guard.provider_name,
+                guard.model.as_deref(),
+                guard.approval,
+                &models,
+            );
+            self.send_result(id, &meta);
+            return;
+        }
+
+        let record = match self.store.lock().await.get_session(sid) {
+            Ok(Some(rec)) => rec,
+            Ok(None) => {
+                self.send_error(id, -32002, format!("session not found: {sid}"));
+                return;
+            }
+            Err(err) => {
+                self.send_error(id, -32000, err.to_string());
+                return;
+            }
+        };
+
+        let provider_cfg = match self.config.provider(&record.provider) {
+            Ok(cfg) => cfg.clone(),
+            Err(err) => {
+                self.send_error(id, -32602, err.to_string());
+                return;
+            }
+        };
+
+        let cwd = params
+            .get("cwd")
+            .and_then(Value::as_str)
+            .map_or_else(|| PathBuf::from(&record.cwd), PathBuf::from);
+
+        let start_opts = SessionStartOptions {
+            provider_name: record.provider.clone(),
+            cwd: cwd.clone(),
+            approval: self.opts.approval,
+            model: record.model.clone(),
+            resume_native_id: record.native_session_id.clone(),
+        };
+
+        let (driver, events_rx) = match self
+            .factory
+            .start(&record.provider, &provider_cfg, start_opts)
+            .await
+        {
+            Ok(pair) => pair,
+            Err(err) => {
+                self.send_error(id, -32000, err.to_string());
+                return;
+            }
+        };
+
+        let models = driver.list_models().await.unwrap_or_default();
+        let meta = self.build_session_metadata(
+            &record.id,
+            &record.provider,
+            record.model.as_deref(),
+            self.opts.approval,
+            &models,
+        );
+
+        let live = Arc::new(Mutex::new(LiveAcpSession {
+            provider_name: record.provider,
+            cwd,
+            approval: self.opts.approval,
+            model: record.model,
+            driver,
+            events_rx: Arc::new(Mutex::new(events_rx)),
+            pending_handoff: None,
+        }));
+        self.sessions.lock().await.insert(record.id, live);
+
+        self.send_result(id, &meta);
+    }
+
+    async fn handle_set_provider_or_mode(&self, id: &Value, params: &Value) {
+        let Some(sid) = params.get("sessionId").and_then(Value::as_str) else {
+            self.send_error(id, -32602, "missing sessionId");
+            return;
+        };
+        let Some(mode_id) = params.get("modeId").and_then(Value::as_str) else {
+            self.send_error(id, -32602, "missing modeId");
+            return;
+        };
+        if let Err(msg) = self.switch_session_provider(sid, mode_id).await {
+            self.send_error(id, -32000, msg);
+            return;
+        }
+        self.send_session_update(
+            sid,
+            &json!({
+                "sessionUpdate": "current_mode_update",
+                "currentModeId": mode_id
+            }),
+        );
+        self.send_result(id, &json!({}));
+    }
+
+    async fn handle_set_config_option(&self, id: &Value, params: &Value) {
+        let Some(sid) = params.get("sessionId").and_then(Value::as_str) else {
+            self.send_error(id, -32602, "missing sessionId");
+            return;
+        };
+        let Some(config_id) = params.get("configId").and_then(Value::as_str) else {
+            self.send_error(id, -32602, "missing configId");
+            return;
+        };
+        let Some(value) = params.get("value").and_then(Value::as_str) else {
+            self.send_error(id, -32602, "missing value");
+            return;
+        };
+
+        let Some(sess_arc) = self.sessions.lock().await.get(sid).cloned() else {
+            self.send_error(id, -32002, format!("session not found: {sid}"));
+            return;
+        };
+
+        match config_id {
+            "provider" => {
+                if let Err(msg) = self.switch_session_provider(sid, value).await {
+                    self.send_error(id, -32000, msg);
+                    return;
+                }
+            }
+            "model" => {
+                let mut guard = sess_arc.lock().await;
+                if let Err(err) = guard.driver.set_model(value).await {
+                    self.send_error(id, -32000, err.to_string());
+                    return;
+                }
+                guard.model = Some(value.to_owned());
+            }
+            "approval" => match value.parse::<ApprovalMode>() {
+                Ok(mode) => {
+                    sess_arc.lock().await.approval = mode;
+                }
+                Err(err) => {
+                    self.send_error(id, -32602, err.to_string());
+                    return;
+                }
+            },
+            other => {
+                self.send_error(id, -32602, format!("unknown configId: {other}"));
+                return;
+            }
+        }
+
+        let guard = sess_arc.lock().await;
+        let models = guard.driver.list_models().await.unwrap_or_default();
+        let meta = self.build_session_metadata(
+            sid,
+            &guard.provider_name,
+            guard.model.as_deref(),
+            guard.approval,
+            &models,
+        );
+        self.send_result(
+            id,
+            &json!({
+                "configOptions": meta.get("configOptions").cloned().unwrap_or_else(|| json!([]))
+            }),
+        );
+    }
+
+    async fn switch_session_provider(
+        &self,
+        sid: &str,
+        target_provider: &str,
+    ) -> std::result::Result<(), String> {
+        let provider_cfg = self
+            .config
+            .provider(target_provider)
+            .map_err(|e| e.to_string())?
+            .clone();
+
+        let sess_arc = self
+            .sessions
+            .lock()
+            .await
+            .get(sid)
+            .cloned()
+            .ok_or_else(|| format!("session not found: {sid}"))?;
+
+        let (cwd, approval, old_driver) = {
+            let guard = sess_arc.lock().await;
+            if guard.provider_name == target_provider {
+                return Ok(());
+            }
+            (guard.cwd.clone(), guard.approval, Arc::clone(&guard.driver))
+        };
+
+        let handoff = self
+            .store
+            .lock()
+            .await
+            .build_handoff_context(sid, 16_000)
+            .ok();
+
+        let _ = old_driver.close().await;
+
+        let (new_driver, new_rx) = self
+            .factory
+            .start(
+                target_provider,
+                &provider_cfg,
+                SessionStartOptions {
+                    provider_name: target_provider.to_owned(),
+                    cwd,
+                    approval,
+                    model: provider_cfg.model.clone(),
+                    resume_native_id: None,
+                },
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+
+        let new_native_id = new_driver.native_session_id();
+        let new_model = new_driver.current_model();
+        let _ = self.store.lock().await.update_session_runtime(
+            sid,
+            target_provider,
+            new_model.as_deref(),
+            new_native_id.as_deref(),
+        );
+
+        let mut guard = sess_arc.lock().await;
+        target_provider.clone_into(&mut guard.provider_name);
+        guard.model = new_model;
+        guard.driver = new_driver;
+        guard.events_rx = Arc::new(Mutex::new(new_rx));
+        guard.pending_handoff = handoff;
+        Ok(())
+    }
+
+    async fn handle_session_prompt(&self, id: &Value, params: &Value) {
+        let Some(sid) = params.get("sessionId").and_then(Value::as_str) else {
+            self.send_error(id, -32602, "missing sessionId");
+            return;
+        };
+
+        let prompt_text = extract_prompt_text(params.get("prompt"));
+        if prompt_text.is_empty() {
+            self.send_error(id, -32602, "empty prompt");
+            return;
+        }
+
+        let Some(sess_arc) = self.sessions.lock().await.get(sid).cloned() else {
+            self.send_error(id, -32002, format!("session not found: {sid}"));
+            return;
+        };
+
+        let (driver, events_rx, provider_name, model, effective_prompt) = {
+            let mut guard = sess_arc.lock().await;
+            let effective = match guard.pending_handoff.take() {
+                Some(handoff) => format!("{handoff}\n\n{prompt_text}"),
+                None => prompt_text.clone(),
+            };
+            (
+                Arc::clone(&guard.driver),
+                Arc::clone(&guard.events_rx),
+                guard.provider_name.clone(),
+                guard.model.clone(),
+                effective,
+            )
+        };
+
+        let _ = self.store.lock().await.append_message(
+            sid,
+            "user",
+            &prompt_text,
+            &provider_name,
+            model.as_deref(),
+        );
+
+        if let Err(err) = driver.send_prompt(&effective_prompt).await {
+            self.send_error(id, -32000, err.to_string());
+            return;
+        }
+
+        let mut assistant_buf = String::new();
+        let mut stop_reason = StopReason::EndTurn;
+        let mut rx = events_rx.lock().await;
+
+        while let Some(event) = rx.recv().await {
+            match event {
+                RuntimeEvent::SessionStarted {
+                    native_session_id,
+                    model: started_model,
+                    ..
+                } => {
+                    let _ = self.store.lock().await.update_session_runtime(
+                        sid,
+                        &provider_name,
+                        started_model.as_deref(),
+                        native_session_id.as_deref(),
+                    );
+                }
+                RuntimeEvent::TextDelta { text } => {
+                    assistant_buf.push_str(&text);
+                    self.send_session_update(
+                        sid,
+                        &json!({
+                            "sessionUpdate": "agent_message_chunk",
+                            "content": { "type": "text", "text": text }
+                        }),
+                    );
+                }
+                RuntimeEvent::ThinkingDelta { text } => {
+                    self.send_session_update(
+                        sid,
+                        &json!({
+                            "sessionUpdate": "agent_thought_chunk",
+                            "content": { "type": "text", "text": text }
+                        }),
+                    );
+                }
+                RuntimeEvent::ToolCall {
+                    id: call_id,
+                    title,
+                    kind,
+                    status,
+                    input,
+                    output,
+                } => {
+                    let status_str = match status {
+                        ToolCallStatus::Pending => "pending",
+                        ToolCallStatus::InProgress => "in_progress",
+                        ToolCallStatus::Completed => "completed",
+                        ToolCallStatus::Failed => "failed",
+                    };
+                    let update_kind = if matches!(status, ToolCallStatus::Pending) {
+                        "tool_call"
+                    } else {
+                        "tool_call_update"
+                    };
+                    let mut obj = json!({
+                        "sessionUpdate": update_kind,
+                        "toolCallId": call_id,
+                        "title": title,
+                        "status": status_str
+                    });
+                    if let Some(map) = obj.as_object_mut() {
+                        if let Some(k) = kind {
+                            map.insert("kind".to_owned(), Value::String(k));
+                        }
+                        if let Some(inp) = input {
+                            map.insert("rawInput".to_owned(), inp);
+                        }
+                        if let Some(out) = output {
+                            map.insert("rawOutput".to_owned(), Value::String(out));
+                        }
+                    }
+                    self.send_session_update(sid, &obj);
+                }
+                RuntimeEvent::ApprovalRequested(req) => {
+                    let decision = self.forward_permission_to_client(sid, &req).await;
+                    let _ = driver.respond_approval(&req.request_id, decision).await;
+                }
+                RuntimeEvent::RateLimit(rl) => {
+                    let notice = format!(
+                        "Rate limit ({}): {}",
+                        rl.limit_type.as_deref().unwrap_or("quota"),
+                        rl.status
+                    );
+                    self.send_session_update(
+                        sid,
+                        &json!({
+                            "sessionUpdate": "agent_thought_chunk",
+                            "content": { "type": "text", "text": format!("[uagent] {notice}\n") }
+                        }),
+                    );
+                }
+                RuntimeEvent::Error { message, .. } => {
+                    self.send_session_update(
+                        sid,
+                        &json!({
+                            "sessionUpdate": "agent_message_chunk",
+                            "content": { "type": "text", "text": format!("\n[error] {message}\n") }
+                        }),
+                    );
+                }
+                RuntimeEvent::TurnCompleted {
+                    stop_reason: sr, ..
+                } => {
+                    stop_reason = sr;
+                    break;
+                }
+                RuntimeEvent::Usage(_)
+                | RuntimeEvent::Notice { .. }
+                | RuntimeEvent::ProviderExtension { .. } => {}
+            }
+        }
+
+        if !assistant_buf.is_empty() {
+            let _ = self.store.lock().await.append_message(
+                sid,
+                "assistant",
+                &assistant_buf,
+                &provider_name,
+                model.as_deref(),
+            );
+        }
+
+        let stop_str = match stop_reason {
+            StopReason::Cancelled => "cancelled",
+            StopReason::MaxTokens => "max_tokens",
+            StopReason::Refusal => "refusal",
+            StopReason::EndTurn | StopReason::Error => "end_turn",
+            StopReason::Other(ref s) => s.as_str(),
+        };
+        self.send_result(id, &json!({ "stopReason": stop_str }));
+    }
+
+    async fn forward_permission_to_client(
+        &self,
+        session_id: &str,
+        req: &ApprovalRequest,
+    ) -> ApprovalDecision {
+        let options_json: Vec<Value> = req
+            .options
+            .iter()
+            .map(|o| {
+                let kind = match o.kind {
+                    ApprovalOptionKind::AllowOnce => "allow_once",
+                    ApprovalOptionKind::AllowAlways => "allow_always",
+                    ApprovalOptionKind::RejectOnce => "reject_once",
+                    ApprovalOptionKind::RejectAlways => "reject_always",
+                };
+                json!({
+                    "optionId": o.id,
+                    "name": o.label,
+                    "kind": kind
+                })
+            })
+            .collect();
+
+        let params = json!({
+            "sessionId": session_id,
+            "toolCall": {
+                "toolCallId": req.request_id,
+                "title": req.title,
+                "kind": req.tool_name.clone().unwrap_or_else(|| "other".to_owned()),
+                "rawInput": req.raw_input.clone().unwrap_or(Value::Null)
+            },
+            "options": options_json
+        });
+
+        let Some(resp) = self.call_client("session/request_permission", params).await else {
+            return ApprovalDecision::Cancel;
+        };
+
+        let outcome = resp.pointer("/result/outcome");
+        match outcome
+            .and_then(|o| o.get("outcome"))
+            .and_then(Value::as_str)
+        {
+            Some("selected") => {
+                let selected_id = outcome
+                    .and_then(|o| o.get("optionId"))
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
+                let matched_kind = selected_id
+                    .as_deref()
+                    .and_then(|sid| req.options.iter().find(|o| o.id == sid).map(|o| o.kind));
+                match matched_kind {
+                    Some(ApprovalOptionKind::AllowAlways) => ApprovalDecision::AllowSession {
+                        option_id: selected_id,
+                    },
+                    Some(ApprovalOptionKind::RejectOnce | ApprovalOptionKind::RejectAlways) => {
+                        ApprovalDecision::Deny {
+                            option_id: selected_id,
+                            reason: Some("denied by ACP client".to_owned()),
+                        }
+                    }
+                    _ => ApprovalDecision::AllowOnce {
+                        option_id: selected_id,
+                    },
+                }
+            }
+            _ => ApprovalDecision::Cancel,
+        }
+    }
+
+    fn build_session_metadata(
+        &self,
+        session_id: &str,
+        current_provider: &str,
+        current_model: Option<&str>,
+        approval: ApprovalMode,
+        models: &[uagent_core::ModelInfo],
+    ) -> Value {
+        let available_modes: Vec<Value> = self
+            .config
+            .providers
+            .iter()
+            .filter(|(_, p)| p.is_enabled())
+            .map(|(name, p)| {
+                json!({
+                    "id": name,
+                    "name": name,
+                    "description": p.description.clone().unwrap_or_else(|| format!("{} driver", p.driver))
+                })
+            })
+            .collect();
+
+        let provider_options: Vec<Value> = self
+            .config
+            .providers
+            .iter()
+            .filter(|(_, p)| p.is_enabled())
+            .map(|(name, p)| {
+                json!({
+                    "value": name,
+                    "name": name,
+                    "description": p.description.clone().unwrap_or_else(|| p.driver.to_string())
+                })
+            })
+            .collect();
+
+        let mut config_options = vec![
+            json!({
+                "id": "provider",
+                "name": "Provider",
+                "category": "mode",
+                "type": "select",
+                "currentValue": current_provider,
+                "options": provider_options
+            }),
+            json!({
+                "id": "approval",
+                "name": "Approval Policy",
+                "type": "select",
+                "currentValue": approval.as_str(),
+                "options": [
+                    { "value": "ask", "name": "Ask before tools" },
+                    { "value": "auto-edit", "name": "Auto-approve edits" },
+                    { "value": "yolo", "name": "Auto-approve all" },
+                    { "value": "plan", "name": "Read-only plan mode" }
+                ]
+            }),
+        ];
+
+        if !models.is_empty() {
+            let model_opts: Vec<Value> = models
+                .iter()
+                .map(|m| json!({ "value": m.id, "name": m.name }))
+                .collect();
+            config_options.push(json!({
+                "id": "model",
+                "name": "Model",
+                "category": "model",
+                "type": "select",
+                "currentValue": current_model.unwrap_or_default(),
+                "options": model_opts
+            }));
+        }
+
+        json!({
+            "sessionId": session_id,
+            "modes": {
+                "currentModeId": current_provider,
+                "availableModes": available_modes
+            },
+            "configOptions": config_options
+        })
+    }
+}
+
+fn extract_prompt_text(prompt: Option<&Value>) -> String {
+    let Some(val) = prompt else {
+        return String::new();
+    };
+    if let Some(s) = val.as_str() {
+        return s.to_owned();
+    }
+    let Some(arr) = val.as_array() else {
+        return String::new();
+    };
+    let mut parts = Vec::new();
+    for block in arr {
+        match block.get("type").and_then(Value::as_str) {
+            Some("text") => {
+                if let Some(text) = block.get("text").and_then(Value::as_str) {
+                    parts.push(text.to_owned());
+                }
+            }
+            Some("resource") => {
+                if let Some(text) = block.pointer("/resource/text").and_then(Value::as_str) {
+                    let uri = block
+                        .pointer("/resource/uri")
+                        .and_then(Value::as_str)
+                        .unwrap_or("resource");
+                    parts.push(format!("[{uri}]\n{text}"));
+                }
+            }
+            Some("resource_link") => {
+                if let Some(uri) = block.get("uri").and_then(Value::as_str) {
+                    parts.push(format!("[resource: {uri}]"));
+                }
+            }
+            _ => {}
+        }
+    }
+    parts.join("\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extracts_standard_acp_prompt_blocks() {
+        let blocks = json!([
+            { "type": "text", "text": "Hello" },
+            { "type": "resource", "resource": { "uri": "file:///a.rs", "text": "fn main() {}" } }
+        ]);
+        let extracted = extract_prompt_text(Some(&blocks));
+        assert!(extracted.contains("Hello"));
+        assert!(extracted.contains("file:///a.rs"));
+        assert!(extracted.contains("fn main() {}"));
+    }
+}

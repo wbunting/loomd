@@ -1,0 +1,56 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/uagent-core",
+    "crates/uagent-drivers",
+    "crates/uagent-acp-server",
+    "crates/uagent-tui",
+    "crates/uagent-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+authors = ["Will Bunting"]
+description = "Unified Rust TUI, headless CLI, and ACP proxy wrapping native AI coding agent CLIs"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+module_name_repetitions = "allow"
+missing_errors_doc = "allow"
+missing_panics_doc = "allow"
+too_many_lines = "allow"
+struct_excessive_bools = "allow"
+cast_possible_truncation = "allow"
+cast_sign_loss = "allow"
+cast_precision_loss = "allow"
+
+[workspace.dependencies]
+anyhow = "1.0"
+async-trait = "0.1"
+chrono = { version = "0.4", features = ["serde"] }
+clap = { version = "4.5", features = ["derive", "env"] }
+crossterm = { version = "0.28", features = ["event-stream"] }
+dirs = "6.0"
+futures = "0.3"
+ratatui = "0.29"
+rusqlite = { version = "0.34", features = ["bundled"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+thiserror = "2.0"
+tokio = { version = "1.44", features = ["full"] }
+toml = "0.8"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+uuid = { version = "1.16", features = ["v4", "serde"] }
+which = "7.0"
+
+uagent-core = { path = "crates/uagent-core" }
+uagent-drivers = { path = "crates/uagent-drivers" }
+uagent-acp-server = { path = "crates/uagent-acp-server" }
+uagent-tui = { path = "crates/uagent-tui" }

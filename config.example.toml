@@ -1,0 +1,37 @@
+# uagent configuration (~/.config/uagent/config.toml)
+# Project overrides can be placed in .uagent.toml in any repository root.
+
+[defaults]
+provider = "pi"
+approval = "ask" # ask | auto-edit | yolo | plan
+# store = "~/.local/share/uagent/sessions.db"
+
+[providers.agy]
+driver = "acp"
+command = ["agy", "acp"]
+description = "Antigravity CLI via Agent Client Protocol"
+
+[providers.gemini]
+driver = "acp"
+command = ["gemini", "--acp"]
+description = "Google Gemini CLI via Agent Client Protocol"
+
+[providers.opencode]
+driver = "acp"
+command = ["opencode", "acp"]
+description = "OpenCode CLI via Agent Client Protocol"
+
+[providers.pi]
+driver = "pi-rpc"
+command = ["pi", "--mode", "rpc"]
+description = "Pi Coding Agent via JSONL RPC"
+
+[providers.claude]
+driver = "claude-stream-json"
+command = ["claude"]
+description = "Anthropic Claude Code via bidirectional stream-json"
+
+[providers.codex]
+driver = "codex-app-server"
+command = ["codex", "app-server"]
+description = "OpenAI Codex CLI via app-server JSON-RPC"

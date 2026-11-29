@@ -1,0 +1,602 @@
+use std::io::{IsTerminal, Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use anyhow::{Context, Result, bail};
+use clap::{Args, Parser, Subcommand, ValueEnum};
+use serde_json::json;
+use uagent_acp_server::{AcpServerOptions, serve_stdio};
+use uagent_core::{
+    ApprovalDecision, ApprovalMode, Config, DriverFactory, RuntimeEvent, SessionStartOptions,
+    SessionStore, StopReason,
+};
+use uagent_drivers::{DefaultDriverFactory, check_providers_health};
+use uagent_tui::{TuiLaunchOptions, run_tui};
+
+#[derive(Debug, Parser)]
+#[command(
+    name = "uagent",
+    version,
+    about = "Unified Rust TUI, headless CLI, and ACP proxy wrapping native AI coding agent CLIs"
+)]
+struct Cli {
+    /// Path to a custom TOML config file (defaults to ~/.config/uagent/config.toml).
+    #[arg(long, global = true, env = "UAGENT_CONFIG")]
+    config: Option<PathBuf>,
+
+    /// Working directory for the agent session.
+    #[arg(long, global = true)]
+    cwd: Option<PathBuf>,
+
+    /// Enable verbose debug logs on stderr.
+    #[arg(short, long, global = true)]
+    verbose: bool,
+
+    /// Provider to launch in default TUI mode.
+    #[arg(long)]
+    provider: Option<String>,
+
+    /// Model to request in default TUI mode.
+    #[arg(long)]
+    model: Option<String>,
+
+    /// Approval policy for default TUI mode (ask | auto-edit | yolo | plan).
+    #[arg(long)]
+    approval: Option<String>,
+
+    /// Resume a saved session ID (or prefix) in TUI mode.
+    #[arg(short = 'r', long)]
+    resume: Option<String>,
+
+    /// Continue the most recent session for this directory in TUI mode.
+    #[arg(short = 'c', long)]
+    r#continue: bool,
+
+    #[command(subcommand)]
+    command: Option<Commands>,
+}
+
+#[derive(Debug, Subcommand)]
+enum Commands {
+    /// Run a non-interactive headless prompt against any configured provider.
+    #[command(alias = "exec")]
+    Run(RunArgs),
+
+    /// Run a standards-compliant Agent Client Protocol (ACP) JSON-RPC 2.0 server over stdio.
+    Acp(AcpArgs),
+
+    /// List configured providers and verify local CLI installations.
+    Providers {
+        /// Output machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Inspect or manage persisted SQLite sessions.
+    Sessions(SessionsArgs),
+
+    /// Write a default TOML configuration file.
+    Init {
+        /// Print default TOML to stdout instead of writing to disk.
+        #[arg(long)]
+        stdout: bool,
+        /// Overwrite existing config file.
+        #[arg(long)]
+        force: bool,
+    },
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum OutputFormat {
+    Text,
+    Json,
+    StreamJson,
+}
+
+#[derive(Debug, Args)]
+struct RunArgs {
+    /// Prompt text (if omitted, reads from stdin).
+    #[arg(short, long)]
+    prompt: Option<String>,
+
+    /// Target provider name from config.toml.
+    #[arg(long)]
+    provider: Option<String>,
+
+    /// Model identifier override.
+    #[arg(long)]
+    model: Option<String>,
+
+    /// Approval policy: ask | auto-edit | yolo | plan.
+    #[arg(long)]
+    approval: Option<String>,
+
+    /// Shorthand for --approval yolo.
+    #[arg(long)]
+    yolo: bool,
+
+    /// Output format: text | json | stream-json (NDJSON canonical events).
+    #[arg(short, long, value_enum, default_value_t = OutputFormat::Text)]
+    format: OutputFormat,
+
+    /// Resume an existing uagent session by ID (or prefix).
+    #[arg(short = 'r', long)]
+    session: Option<String>,
+
+    /// Continue the most recent session for this directory.
+    #[arg(short = 'c', long)]
+    r#continue: bool,
+
+    /// Hand off the resumed/continued session's transcript into this target provider.
+    #[arg(long)]
+    handoff: Option<String>,
+
+    /// Do not persist this run to SQLite.
+    #[arg(long)]
+    no_session: bool,
+}
+
+#[derive(Debug, Args)]
+struct AcpArgs {
+    /// Pin the ACP server to a specific provider (otherwise defaults.provider is used and clients can switch via ACP modes).
+    #[arg(long)]
+    provider: Option<String>,
+
+    /// Default model override.
+    #[arg(long)]
+    model: Option<String>,
+
+    /// Approval policy: ask | auto-edit | yolo | plan.
+    #[arg(long)]
+    approval: Option<String>,
+
+    /// Use an in-memory session store instead of SQLite on disk.
+    #[arg(long)]
+    ephemeral: bool,
+}
+
+#[derive(Debug, Args)]
+struct SessionsArgs {
+    #[command(subcommand)]
+    action: Option<SessionAction>,
+
+    /// Output machine-readable JSON.
+    #[arg(long, global = true)]
+    json: bool,
+}
+
+#[derive(Debug, Subcommand)]
+enum SessionAction {
+    /// List recent sessions.
+    List {
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
+    },
+    /// Show messages in a session.
+    Show { id: String },
+    /// Print the synthesized cross-provider handoff context for a session.
+    Handoff { id: String },
+    /// Delete a session by ID.
+    Delete { id: String },
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    let cli = Cli::parse();
+    init_tracing(cli.verbose);
+
+    let cwd = match cli.cwd {
+        Some(dir) => dir,
+        None => std::env::current_dir().context("failed to determine current directory")?,
+    };
+
+    let config = Config::load(cli.config.as_deref(), Some(&cwd))?;
+    let factory: Arc<dyn DriverFactory> = Arc::new(DefaultDriverFactory::default());
+
+    match cli.command {
+        None => {
+            let provider = cli
+                .provider
+                .unwrap_or_else(|| config.defaults.provider.clone());
+            let model = cli.model.or_else(|| config.defaults.model.clone());
+            let approval = match cli.approval {
+                Some(raw) => raw.parse::<ApprovalMode>()?,
+                None => config.defaults.approval,
+            };
+            run_tui(
+                config,
+                factory,
+                TuiLaunchOptions {
+                    provider,
+                    model,
+                    approval,
+                    cwd,
+                    resume_session_id: cli.resume,
+                    continue_latest: cli.r#continue,
+                },
+            )
+            .await?;
+        }
+        Some(Commands::Run(args)) => {
+            run_headless(&config, &factory, &cwd, args).await?;
+        }
+        Some(Commands::Acp(args)) => {
+            let approval = match args.approval {
+                Some(raw) => raw.parse::<ApprovalMode>()?,
+                None => config.defaults.approval,
+            };
+            serve_stdio(
+                config,
+                factory,
+                AcpServerOptions {
+                    pinned_provider: args.provider,
+                    default_model: args.model,
+                    approval,
+                    cwd,
+                    ephemeral: args.ephemeral,
+                },
+            )
+            .await?;
+        }
+        Some(Commands::Providers { json: as_json }) => {
+            let list = check_providers_health(&config);
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&list)?);
+            } else {
+                println!(
+                    "{:<12} {:<18} {:<10} BINARY",
+                    "PROVIDER", "DRIVER", "STATUS"
+                );
+                for item in list {
+                    let status = if item.installed { "ready" } else { "missing" };
+                    let marker = if item.name == config.defaults.provider {
+                        "*"
+                    } else {
+                        " "
+                    };
+                    println!(
+                        "{marker}{:<11} {:<18} {:<10} {}",
+                        item.name,
+                        item.driver,
+                        status,
+                        item.resolved_path.unwrap_or(item.binary)
+                    );
+                }
+            }
+        }
+        Some(Commands::Sessions(args)) => {
+            handle_sessions(&config, args)?;
+        }
+        Some(Commands::Init { stdout, force }) => {
+            let rendered = config.render_default_toml();
+            if stdout {
+                print!("{rendered}");
+            } else {
+                let target = Config::default_config_path();
+                if target.exists() && !force {
+                    bail!(
+                        "config already exists at {} (pass --force to overwrite)",
+                        target.display()
+                    );
+                }
+                if let Some(parent) = target.parent() {
+                    std::fs::create_dir_all(parent)?;
+                }
+                std::fs::write(&target, rendered)?;
+                println!("Wrote default configuration to {}", target.display());
+            }
+        }
+    }
+
+    Ok(())
+}
+
+async fn run_headless(
+    config: &Config,
+    factory: &Arc<dyn DriverFactory>,
+    cwd: &Path,
+    args: RunArgs,
+) -> Result<()> {
+    let prompt = if let Some(p) = args.prompt {
+        p
+    } else {
+        if std::io::stdin().is_terminal() {
+            bail!("no prompt provided; pass -p \"...\" or pipe prompt text on stdin");
+        }
+        let mut buf = String::new();
+        std::io::stdin().read_to_string(&mut buf)?;
+        let trimmed = buf.trim().to_owned();
+        if trimmed.is_empty() {
+            bail!("stdin prompt was empty");
+        }
+        trimmed
+    };
+
+    let approval = if args.yolo {
+        ApprovalMode::Yolo
+    } else if let Some(raw) = args.approval {
+        raw.parse::<ApprovalMode>()?
+    } else {
+        config.defaults.approval
+    };
+
+    let store = if args.no_session {
+        SessionStore::open_in_memory()?
+    } else {
+        SessionStore::open(&config.store_path())?
+    };
+
+    let cwd_str = cwd.to_string_lossy().into_owned();
+    let existing = if let Some(ref sid) = args.session {
+        Some(
+            store
+                .get_session(sid)?
+                .with_context(|| format!("session not found: {sid}"))?,
+        )
+    } else if args.r#continue {
+        store.latest_session(Some(&cwd_str))?
+    } else {
+        None
+    };
+
+    let (session_id, target_provider, resume_native_id, handoff_prefix) = if let Some(rec) =
+        existing
+    {
+        let requested = args
+            .handoff
+            .clone()
+            .or(args.provider.clone())
+            .unwrap_or_else(|| rec.provider.clone());
+        if requested != rec.provider || args.handoff.is_some() {
+            let handoff = store.build_handoff_context(&rec.id, 16_000)?;
+            (rec.id, requested, None, Some(handoff))
+        } else {
+            (rec.id, rec.provider, rec.native_session_id, None)
+        }
+    } else {
+        let provider = args
+            .handoff
+            .or(args.provider)
+            .unwrap_or_else(|| config.defaults.provider.clone());
+        let title: String = prompt.chars().take(60).collect();
+        let rec = store.create_session(&title, &provider, args.model.as_deref(), &cwd_str, None)?;
+        (rec.id, provider, None, None)
+    };
+
+    let provider_cfg = config.provider(&target_provider)?;
+    let model = args
+        .model
+        .or_else(|| provider_cfg.model.clone())
+        .or_else(|| config.defaults.model.clone());
+
+    let (driver, mut events_rx) = factory
+        .start(
+            &target_provider,
+            provider_cfg,
+            SessionStartOptions {
+                provider_name: target_provider.clone(),
+                cwd: cwd.to_path_buf(),
+                approval,
+                model: model.clone(),
+                resume_native_id,
+            },
+        )
+        .await?;
+
+    let effective_prompt = match handoff_prefix {
+        Some(ctx) => format!("{ctx}\n\n{prompt}"),
+        None => prompt.clone(),
+    };
+
+    store.append_message(
+        &session_id,
+        "user",
+        &prompt,
+        &target_provider,
+        model.as_deref(),
+    )?;
+    driver.send_prompt(&effective_prompt).await?;
+
+    let mut full_text = String::new();
+    let mut thinking_text = String::new();
+    let mut final_usage = None;
+    let mut final_stop = StopReason::EndTurn;
+    let mut errors = Vec::new();
+    let mut rate_limits = Vec::new();
+    let mut tool_calls = Vec::new();
+
+    let mut stdout = std::io::stdout();
+
+    while let Some(event) = events_rx.recv().await {
+        if matches!(args.format, OutputFormat::StreamJson) {
+            writeln!(stdout, "{}", serde_json::to_string(&event)?)?;
+            stdout.flush()?;
+        }
+
+        match event {
+            RuntimeEvent::SessionStarted {
+                native_session_id,
+                model: started_model,
+                ..
+            } => {
+                let _ = store.update_session_runtime(
+                    &session_id,
+                    &target_provider,
+                    started_model.as_deref(),
+                    native_session_id.as_deref(),
+                );
+            }
+            RuntimeEvent::TextDelta { text } => {
+                full_text.push_str(&text);
+                if matches!(args.format, OutputFormat::Text) {
+                    write!(stdout, "{text}")?;
+                    stdout.flush()?;
+                }
+            }
+            RuntimeEvent::ThinkingDelta { text } => {
+                thinking_text.push_str(&text);
+            }
+            RuntimeEvent::ToolCall {
+                id,
+                title,
+                status,
+                output,
+                ..
+            } => {
+                tool_calls.push(json!({
+                    "id": id,
+                    "title": title,
+                    "status": status,
+                    "output": output
+                }));
+            }
+            RuntimeEvent::ApprovalRequested(req) => {
+                let decision = match approval {
+                    ApprovalMode::Yolo => ApprovalDecision::AllowOnce { option_id: None },
+                    _ => ApprovalDecision::Deny {
+                        option_id: None,
+                        reason: Some("headless non-interactive run without --yolo".to_owned()),
+                    },
+                };
+                let _ = driver.respond_approval(&req.request_id, decision).await;
+            }
+            RuntimeEvent::Usage(u) => {
+                final_usage = Some(u);
+            }
+            RuntimeEvent::RateLimit(rl) => {
+                rate_limits.push(rl);
+            }
+            RuntimeEvent::Error { message, .. } => {
+                errors.push(message);
+            }
+            RuntimeEvent::TurnCompleted { stop_reason, usage } => {
+                final_stop = stop_reason;
+                if usage.is_some() {
+                    final_usage = usage;
+                }
+                break;
+            }
+            RuntimeEvent::Notice { .. } | RuntimeEvent::ProviderExtension { .. } => {}
+        }
+    }
+
+    if !full_text.is_empty() {
+        let _ = store.append_message(
+            &session_id,
+            "assistant",
+            &full_text,
+            &target_provider,
+            driver.current_model().as_deref().or(model.as_deref()),
+        );
+    }
+
+    let final_native_id = driver.native_session_id();
+    let final_model = driver.current_model().or(model);
+    let _ = store.update_session_runtime(
+        &session_id,
+        &target_provider,
+        final_model.as_deref(),
+        final_native_id.as_deref(),
+    );
+
+    let _ = driver.close().await;
+
+    match args.format {
+        OutputFormat::Text => {
+            if !full_text.ends_with('\n') && !full_text.is_empty() {
+                println!();
+            }
+            if !errors.is_empty() {
+                for err in &errors {
+                    eprintln!("[uagent error] {err}");
+                }
+            }
+        }
+        OutputFormat::Json => {
+            let summary = json!({
+                "session_id": session_id,
+                "native_session_id": final_native_id,
+                "provider": target_provider,
+                "model": final_model,
+                "stop_reason": final_stop,
+                "text": full_text,
+                "thinking": if thinking_text.is_empty() { None } else { Some(thinking_text) },
+                "tool_calls": tool_calls,
+                "usage": final_usage,
+                "rate_limits": rate_limits,
+                "errors": errors,
+            });
+            println!("{}", serde_json::to_string_pretty(&summary)?);
+        }
+        OutputFormat::StreamJson => {}
+    }
+
+    Ok(())
+}
+
+fn handle_sessions(config: &Config, args: SessionsArgs) -> Result<()> {
+    let store = SessionStore::open(&config.store_path())?;
+    match args.action.unwrap_or(SessionAction::List { limit: 20 }) {
+        SessionAction::List { limit } => {
+            let sessions = store.list_sessions(limit)?;
+            if args.json {
+                println!("{}", serde_json::to_string_pretty(&sessions)?);
+            } else {
+                println!("{:<10} {:<12} {:<20} TITLE", "ID", "PROVIDER", "UPDATED");
+                for s in sessions {
+                    println!(
+                        "{:<10} {:<12} {:<20} {}",
+                        &s.id[..8.min(s.id.len())],
+                        s.provider,
+                        s.updated_at.format("%Y-%m-%d %H:%M"),
+                        s.title
+                    );
+                }
+            }
+        }
+        SessionAction::Show { id } => {
+            let sess = store
+                .get_session(&id)?
+                .with_context(|| format!("session not found: {id}"))?;
+            let msgs = store.get_messages(&sess.id)?;
+            if args.json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({ "session": sess, "messages": msgs }))?
+                );
+            } else {
+                println!("Session: {} ({})", sess.id, sess.provider);
+                for m in msgs {
+                    println!("\n[{} / {}]\n{}", m.role, m.provider, m.content);
+                }
+            }
+        }
+        SessionAction::Handoff { id } => {
+            let ctx = store.build_handoff_context(&id, 16_000)?;
+            println!("{ctx}");
+        }
+        SessionAction::Delete { id } => {
+            let sess = store
+                .get_session(&id)?
+                .with_context(|| format!("session not found: {id}"))?;
+            store.delete_session(&sess.id)?;
+            println!("Deleted session {}", sess.id);
+        }
+    }
+    Ok(())
+}
+
+fn init_tracing(verbose: bool) {
+    let filter = if verbose {
+        "uagent=debug,uagent_core=debug,uagent_drivers=debug,uagent_acp_server=debug"
+    } else {
+        "warn"
+    };
+    let _ = tracing_subscriber::fmt()
+        .with_writer(std::io::stderr)
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new(filter)),
+        )
+        .try_init();
+}

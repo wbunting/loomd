@@ -1,0 +1,842 @@
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use async_trait::async_trait;
+use serde_json::{Value, json};
+use tokio::io::AsyncBufReadExt;
+use tokio::process::Child;
+use tokio::sync::{Mutex, RwLock, mpsc, oneshot};
+use uagent_core::{
+    ApprovalDecision, ApprovalMode, ApprovalOption, ApprovalOptionKind, ApprovalRequest, CoreError,
+    DriverCapabilities, DriverSession, ModelInfo, ProviderConfig, ProviderDriver, Result,
+    RuntimeEvent, SessionStartOptions, StopReason, ToolCallStatus,
+};
+
+use crate::process::{shutdown_child, spawn_line_process};
+
+/// Standards-compliant Agent Client Protocol (ACP) JSON-RPC 2.0 client driver.
+///
+/// Works out of the box with `agy acp`, `gemini --acp`, `opencode acp`, `agent acp` (Cursor),
+/// `uagent acp`, and any future ACP-compliant coding agent CLI.
+#[derive(Debug, Default)]
+pub struct AcpDriver;
+
+type RpcPendingMap = Arc<Mutex<HashMap<u64, oneshot::Sender<std::result::Result<Value, String>>>>>;
+
+struct PendingApproval {
+    rpc_id: Value,
+    options: Vec<ApprovalOption>,
+}
+
+pub struct AcpSession {
+    provider_name: String,
+    session_id: RwLock<Option<String>>,
+    current_model: RwLock<Option<String>>,
+    available_models: RwLock<Vec<ModelInfo>>,
+    model_config_id: RwLock<Option<String>>,
+    next_id: AtomicU64,
+    stdin_tx: mpsc::UnboundedSender<String>,
+    pending_rpc: RpcPendingMap,
+    pending_approvals: Arc<Mutex<HashMap<String, PendingApproval>>>,
+    events_tx: mpsc::UnboundedSender<RuntimeEvent>,
+    child: Arc<Mutex<Child>>,
+}
+
+impl AcpSession {
+    async fn rpc_call(&self, method: &str, params: Value) -> Result<Value> {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let (tx, rx) = oneshot::channel();
+        self.pending_rpc.lock().await.insert(id, tx);
+
+        let payload = json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": method,
+            "params": params,
+        });
+        self.stdin_tx
+            .send(payload.to_string())
+            .map_err(|_| CoreError::ProcessExited {
+                provider: self.provider_name.clone(),
+                detail: "stdin channel closed".to_owned(),
+            })?;
+
+        let response = rx.await.map_err(|_| CoreError::ProcessExited {
+            provider: self.provider_name.clone(),
+            detail: format!("process closed before responding to {method}"),
+        })?;
+
+        response.map_err(|message| CoreError::Protocol {
+            provider: self.provider_name.clone(),
+            message,
+        })
+    }
+
+    fn rpc_notify(&self, method: &str, params: &Value) -> Result<()> {
+        let payload = json!({
+            "jsonrpc": "2.0",
+            "method": method,
+            "params": params,
+        });
+        self.stdin_tx
+            .send(payload.to_string())
+            .map_err(|_| CoreError::ProcessExited {
+                provider: self.provider_name.clone(),
+                detail: "stdin channel closed".to_owned(),
+            })
+    }
+}
+
+#[async_trait]
+impl ProviderDriver for AcpDriver {
+    async fn start_session(
+        &self,
+        provider_cfg: &ProviderConfig,
+        opts: SessionStartOptions,
+    ) -> Result<(
+        Arc<dyn DriverSession>,
+        mpsc::UnboundedReceiver<RuntimeEvent>,
+    )> {
+        let program = provider_cfg
+            .command
+            .first()
+            .ok_or_else(|| CoreError::Config("ACP provider command is empty".to_owned()))?;
+        let args = &provider_cfg.command[1..];
+
+        let spawned = spawn_line_process(
+            &opts.provider_name,
+            program,
+            args,
+            &opts.cwd,
+            &provider_cfg.env,
+        )?;
+
+        let (events_tx, events_rx) = mpsc::unbounded_channel();
+        let pending_rpc: Arc<
+            Mutex<HashMap<u64, oneshot::Sender<std::result::Result<Value, String>>>>,
+        > = Arc::new(Mutex::new(HashMap::new()));
+        let pending_approvals: Arc<Mutex<HashMap<String, PendingApproval>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+
+        let reader_rpc = Arc::clone(&pending_rpc);
+        let reader_approvals = Arc::clone(&pending_approvals);
+        let reader_events = events_tx.clone();
+        let reader_stdin = spawned.stdin_tx.clone();
+        let reader_provider = opts.provider_name.clone();
+        let approval_mode = opts.approval;
+
+        tokio::spawn(async move {
+            let mut lines = spawned.stdout.lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                let trimmed = line.trim();
+                if trimmed.is_empty() || !trimmed.starts_with('{') {
+                    continue;
+                }
+                let Ok(msg) = serde_json::from_str::<Value>(trimmed) else {
+                    tracing::debug!(provider = %reader_provider, line = %trimmed, "non-JSON ACP line");
+                    continue;
+                };
+
+                let has_method = msg.get("method").and_then(Value::as_str).is_some();
+                let has_id = msg.get("id").is_some_and(|v| !v.is_null());
+
+                if has_id && !has_method {
+                    // JSON-RPC response to one of our requests
+                    if let Some(id) = msg.get("id").and_then(Value::as_u64)
+                        && let Some(tx) = reader_rpc.lock().await.remove(&id)
+                    {
+                        if let Some(err) = msg.get("error") {
+                            let err_msg = err
+                                .get("message")
+                                .and_then(Value::as_str)
+                                .unwrap_or("ACP error")
+                                .to_owned();
+                            let _ = tx.send(Err(err_msg));
+                        } else {
+                            let _ = tx.send(Ok(msg.get("result").cloned().unwrap_or(Value::Null)));
+                        }
+                    }
+                    continue;
+                }
+
+                if let Some(method) = msg.get("method").and_then(Value::as_str) {
+                    let params = msg.get("params").cloned().unwrap_or(Value::Null);
+                    if has_id {
+                        let rpc_id = msg.get("id").cloned().unwrap_or(Value::Null);
+                        handle_acp_server_request(
+                            &reader_provider,
+                            approval_mode,
+                            rpc_id,
+                            method,
+                            &params,
+                            &reader_stdin,
+                            &reader_approvals,
+                            &reader_events,
+                        )
+                        .await;
+                    } else {
+                        handle_acp_notification(&reader_provider, method, &params, &reader_events);
+                    }
+                }
+            }
+
+            // Fail any remaining in-flight RPCs on EOF.
+            let mut pending = reader_rpc.lock().await;
+            for (_, tx) in pending.drain() {
+                let _ = tx.send(Err("ACP process closed stdout".to_owned()));
+            }
+        });
+
+        let session = Arc::new(AcpSession {
+            provider_name: opts.provider_name.clone(),
+            session_id: RwLock::new(None),
+            current_model: RwLock::new(opts.model.clone()),
+            available_models: RwLock::new(Vec::new()),
+            model_config_id: RwLock::new(None),
+            next_id: AtomicU64::new(1),
+            stdin_tx: spawned.stdin_tx,
+            pending_rpc,
+            pending_approvals,
+            events_tx: events_tx.clone(),
+            child: spawned.child,
+        });
+
+        // 1. ACP `initialize` handshake
+        let init_result = session
+            .rpc_call(
+                "initialize",
+                json!({
+                    "protocolVersion": 1,
+                    "clientCapabilities": {},
+                    "clientInfo": {
+                        "name": "uagent",
+                        "version": env!("CARGO_PKG_VERSION")
+                    }
+                }),
+            )
+            .await?;
+
+        let supports_load = init_result
+            .pointer("/agentCapabilities/loadSession")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+
+        let cwd_str = opts.cwd.to_string_lossy().into_owned();
+
+        // 2. Resume via `session/load` if requested & supported, else `session/new`
+        let session_result = if let Some(ref resume_id) = opts.resume_native_id
+            && supports_load
+        {
+            match session
+                .rpc_call(
+                    "session/load",
+                    json!({
+                        "sessionId": resume_id,
+                        "cwd": cwd_str,
+                        "mcpServers": []
+                    }),
+                )
+                .await
+            {
+                Ok(mut val) => {
+                    if val.get("sessionId").is_none()
+                        && let Some(obj) = val.as_object_mut()
+                    {
+                        obj.insert("sessionId".to_owned(), Value::String(resume_id.clone()));
+                    }
+                    val
+                }
+                Err(_) => {
+                    session
+                        .rpc_call(
+                            "session/new",
+                            json!({
+                                "cwd": cwd_str,
+                                "mcpServers": []
+                            }),
+                        )
+                        .await?
+                }
+            }
+        } else {
+            session
+                .rpc_call(
+                    "session/new",
+                    json!({
+                        "cwd": cwd_str,
+                        "mcpServers": []
+                    }),
+                )
+                .await?
+        };
+
+        let sid = session_result
+            .get("sessionId")
+            .and_then(Value::as_str)
+            .ok_or_else(|| CoreError::Protocol {
+                provider: opts.provider_name.clone(),
+                message: format!("ACP session/new response missing sessionId: {session_result}"),
+            })?
+            .to_owned();
+        *session.session_id.write().await = Some(sid.clone());
+
+        // Extract standard ACP configOptions (model selector) & models metadata
+        let (detected_model, model_cfg_id, models) = extract_acp_models(&session_result);
+        *session.model_config_id.write().await = model_cfg_id;
+        *session.available_models.write().await = models;
+
+        if let Some(requested_model) = opts.model.as_deref() {
+            if let Err(err) = session.set_model(requested_model).await {
+                tracing::debug!(provider = %opts.provider_name, %err, "ACP initial model switch skipped");
+            }
+        } else if let Some(model) = detected_model {
+            *session.current_model.write().await = Some(model);
+        }
+
+        let _ = events_tx.send(RuntimeEvent::SessionStarted {
+            provider: opts.provider_name,
+            native_session_id: Some(sid),
+            model: session.current_model.read().await.clone(),
+        });
+
+        Ok((session, events_rx))
+    }
+}
+
+#[async_trait]
+impl DriverSession for AcpSession {
+    fn provider_name(&self) -> &str {
+        &self.provider_name
+    }
+
+    fn native_session_id(&self) -> Option<String> {
+        self.session_id.try_read().ok().and_then(|g| g.clone())
+    }
+
+    fn current_model(&self) -> Option<String> {
+        self.current_model.try_read().ok().and_then(|g| g.clone())
+    }
+
+    fn capabilities(&self) -> DriverCapabilities {
+        DriverCapabilities {
+            supports_streaming: true,
+            supports_thinking: true,
+            supports_approvals: true,
+            supports_cancel: true,
+            supports_session_resume: true,
+            supports_model_switch: true,
+        }
+    }
+
+    async fn send_prompt(&self, prompt: &str) -> Result<()> {
+        let sid = self
+            .session_id
+            .read()
+            .await
+            .clone()
+            .ok_or_else(|| CoreError::Protocol {
+                provider: self.provider_name.clone(),
+                message: "ACP session not initialized".to_owned(),
+            })?;
+
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let (tx, rx) = oneshot::channel();
+        self.pending_rpc.lock().await.insert(id, tx);
+
+        let payload = json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": "session/prompt",
+            "params": {
+                "sessionId": sid,
+                "prompt": [
+                    { "type": "text", "text": prompt }
+                ]
+            }
+        });
+        self.stdin_tx
+            .send(payload.to_string())
+            .map_err(|_| CoreError::ProcessExited {
+                provider: self.provider_name.clone(),
+                detail: "stdin channel closed".to_owned(),
+            })?;
+
+        let events_tx = self.events_tx.clone();
+        tokio::spawn(async move {
+            match rx.await {
+                Ok(Ok(result)) => {
+                    let stop = match result.get("stopReason").and_then(Value::as_str) {
+                        Some("cancelled") => StopReason::Cancelled,
+                        Some("max_tokens") => StopReason::MaxTokens,
+                        Some("refusal") => StopReason::Refusal,
+                        Some("end_turn") | None => StopReason::EndTurn,
+                        Some(other) => StopReason::Other(other.to_owned()),
+                    };
+                    let _ = events_tx.send(RuntimeEvent::TurnCompleted {
+                        stop_reason: stop,
+                        usage: None,
+                    });
+                }
+                Ok(Err(message)) => {
+                    let _ = events_tx.send(RuntimeEvent::Error {
+                        message,
+                        fatal: false,
+                    });
+                    let _ = events_tx.send(RuntimeEvent::TurnCompleted {
+                        stop_reason: StopReason::Error,
+                        usage: None,
+                    });
+                }
+                Err(_) => {
+                    let _ = events_tx.send(RuntimeEvent::Error {
+                        message: "ACP process exited during turn".to_owned(),
+                        fatal: true,
+                    });
+                    let _ = events_tx.send(RuntimeEvent::TurnCompleted {
+                        stop_reason: StopReason::Error,
+                        usage: None,
+                    });
+                }
+            }
+        });
+
+        Ok(())
+    }
+
+    async fn interrupt(&self) -> Result<()> {
+        if let Some(sid) = self.session_id.read().await.clone() {
+            self.rpc_notify("session/cancel", &json!({ "sessionId": sid }))?;
+        }
+        Ok(())
+    }
+
+    async fn respond_approval(&self, request_id: &str, decision: ApprovalDecision) -> Result<()> {
+        let pending = self
+            .pending_approvals
+            .lock()
+            .await
+            .remove(request_id)
+            .ok_or_else(|| CoreError::Protocol {
+                provider: self.provider_name.clone(),
+                message: format!("unknown ACP approval request '{request_id}'"),
+            })?;
+
+        let outcome = decision_to_acp_outcome(&pending.options, &decision);
+        let resp = json!({
+            "jsonrpc": "2.0",
+            "id": pending.rpc_id,
+            "result": { "outcome": outcome }
+        });
+        self.stdin_tx
+            .send(resp.to_string())
+            .map_err(|_| CoreError::ProcessExited {
+                provider: self.provider_name.clone(),
+                detail: "stdin channel closed".to_owned(),
+            })
+    }
+
+    async fn set_model(&self, model: &str) -> Result<()> {
+        let sid = self
+            .session_id
+            .read()
+            .await
+            .clone()
+            .ok_or_else(|| CoreError::Protocol {
+                provider: self.provider_name.clone(),
+                message: "ACP session not initialized".to_owned(),
+            })?;
+
+        let cfg_id = self
+            .model_config_id
+            .read()
+            .await
+            .clone()
+            .unwrap_or_else(|| "model".to_owned());
+
+        let res = self
+            .rpc_call(
+                "session/set_config_option",
+                json!({
+                    "sessionId": sid,
+                    "configId": cfg_id,
+                    "value": model
+                }),
+            )
+            .await;
+
+        if res.is_err() {
+            // Fallback to older ACP `session/set_model` if `set_config_option` is unsupported.
+            self.rpc_call(
+                "session/set_model",
+                json!({
+                    "sessionId": sid,
+                    "modelId": model
+                }),
+            )
+            .await?;
+        }
+
+        *self.current_model.write().await = Some(model.to_owned());
+        Ok(())
+    }
+
+    async fn list_models(&self) -> Result<Vec<ModelInfo>> {
+        Ok(self.available_models.read().await.clone())
+    }
+
+    async fn close(&self) -> Result<()> {
+        shutdown_child(&self.child).await;
+        Ok(())
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_acp_server_request(
+    provider: &str,
+    approval_mode: ApprovalMode,
+    rpc_id: Value,
+    method: &str,
+    params: &Value,
+    stdin_tx: &mpsc::UnboundedSender<String>,
+    pending_approvals: &Arc<Mutex<HashMap<String, PendingApproval>>>,
+    events_tx: &mpsc::UnboundedSender<RuntimeEvent>,
+) {
+    if method == "session/request_permission" {
+        let title = params
+            .pointer("/toolCall/title")
+            .and_then(Value::as_str)
+            .or_else(|| params.pointer("/toolCall/kind").and_then(Value::as_str))
+            .unwrap_or("Tool permission")
+            .to_owned();
+        let tool_kind = params
+            .pointer("/toolCall/kind")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        let raw_input = params.pointer("/toolCall/rawInput").cloned();
+
+        let options = parse_acp_options(params.get("options"));
+
+        // Auto-resolve when approval policy dictates.
+        let auto_decision = match approval_mode {
+            ApprovalMode::Yolo => Some(ApprovalDecision::AllowOnce { option_id: None }),
+            ApprovalMode::Plan => Some(ApprovalDecision::Deny {
+                option_id: None,
+                reason: Some("denied by plan mode".to_owned()),
+            }),
+            ApprovalMode::AutoEdit if is_edit_or_read_kind(tool_kind.as_deref()) => {
+                Some(ApprovalDecision::AllowOnce { option_id: None })
+            }
+            ApprovalMode::Ask | ApprovalMode::AutoEdit => None,
+        };
+
+        if let Some(decision) = auto_decision {
+            let outcome = decision_to_acp_outcome(&options, &decision);
+            let resp = json!({
+                "jsonrpc": "2.0",
+                "id": rpc_id,
+                "result": { "outcome": outcome }
+            });
+            let _ = stdin_tx.send(resp.to_string());
+            return;
+        }
+
+        let request_id = format!("acp-req-{}", uuid::Uuid::new_v4());
+        pending_approvals.lock().await.insert(
+            request_id.clone(),
+            PendingApproval {
+                rpc_id,
+                options: options.clone(),
+            },
+        );
+        let _ = events_tx.send(RuntimeEvent::ApprovalRequested(ApprovalRequest {
+            request_id,
+            title,
+            tool_name: tool_kind,
+            detail: raw_input.as_ref().map(Value::to_string),
+            raw_input,
+            options,
+        }));
+    } else {
+        // Unsupported client capability RPC (e.g. fs/read_text_file when clientCapabilities={}):
+        let resp = json!({
+            "jsonrpc": "2.0",
+            "id": rpc_id,
+            "error": {
+                "code": -32601,
+                "message": format!("uagent client does not implement '{method}'")
+            }
+        });
+        let _ = stdin_tx.send(resp.to_string());
+        tracing::debug!(provider = %provider, %method, "replied -32601 to unsupported ACP server request");
+    }
+}
+
+fn handle_acp_notification(
+    provider: &str,
+    method: &str,
+    params: &Value,
+    events_tx: &mpsc::UnboundedSender<RuntimeEvent>,
+) {
+    if method != "session/update" {
+        return;
+    }
+    let Some(update) = params.get("update") else {
+        return;
+    };
+    let kind = update
+        .get("sessionUpdate")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+
+    match kind {
+        "agent_message_chunk" => {
+            if let Some(text) = update.pointer("/content/text").and_then(Value::as_str)
+                && !text.is_empty()
+            {
+                let _ = events_tx.send(RuntimeEvent::TextDelta {
+                    text: text.to_owned(),
+                });
+            }
+        }
+        "agent_thought_chunk" => {
+            if let Some(text) = update.pointer("/content/text").and_then(Value::as_str)
+                && !text.is_empty()
+            {
+                let _ = events_tx.send(RuntimeEvent::ThinkingDelta {
+                    text: text.to_owned(),
+                });
+            }
+        }
+        "tool_call" | "tool_call_update" => {
+            let id = update
+                .get("toolCallId")
+                .and_then(Value::as_str)
+                .unwrap_or("tool")
+                .to_owned();
+            let title = update
+                .get("title")
+                .and_then(Value::as_str)
+                .or_else(|| update.get("kind").and_then(Value::as_str))
+                .unwrap_or("tool_call")
+                .to_owned();
+            let tool_kind = update
+                .get("kind")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            let status = match update.get("status").and_then(Value::as_str) {
+                Some("in_progress") => ToolCallStatus::InProgress,
+                Some("completed") => ToolCallStatus::Completed,
+                Some("failed") => ToolCallStatus::Failed,
+                _ => ToolCallStatus::Pending,
+            };
+            let input = update.get("rawInput").cloned();
+            let output = update
+                .get("rawOutput")
+                .map(|v| match v {
+                    Value::String(s) => s.clone(),
+                    other => other.to_string(),
+                })
+                .or_else(|| extract_tool_content_text(update.get("content")));
+            let _ = events_tx.send(RuntimeEvent::ToolCall {
+                id,
+                title,
+                kind: tool_kind,
+                status,
+                input,
+                output,
+            });
+        }
+        other => {
+            let _ = events_tx.send(RuntimeEvent::ProviderExtension {
+                provider: provider.to_owned(),
+                event_type: other.to_owned(),
+                payload: update.clone(),
+            });
+        }
+    }
+}
+
+fn extract_tool_content_text(content: Option<&Value>) -> Option<String> {
+    let arr = content?.as_array()?;
+    let mut parts = Vec::new();
+    for item in arr {
+        if let Some(text) = item.pointer("/content/text").and_then(Value::as_str) {
+            parts.push(text.to_owned());
+        } else if let Some(text) = item.get("text").and_then(Value::as_str) {
+            parts.push(text.to_owned());
+        }
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join("\n"))
+    }
+}
+
+fn parse_acp_options(val: Option<&Value>) -> Vec<ApprovalOption> {
+    let Some(arr) = val.and_then(Value::as_array) else {
+        return vec![
+            ApprovalOption {
+                id: "allow_once".to_owned(),
+                label: "Allow once".to_owned(),
+                kind: ApprovalOptionKind::AllowOnce,
+            },
+            ApprovalOption {
+                id: "reject_once".to_owned(),
+                label: "Deny".to_owned(),
+                kind: ApprovalOptionKind::RejectOnce,
+            },
+        ];
+    };
+    arr.iter()
+        .filter_map(|item| {
+            let id = item.get("optionId").and_then(Value::as_str)?.to_owned();
+            let label = item
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or(&id)
+                .to_owned();
+            let kind = match item.get("kind").and_then(Value::as_str) {
+                Some("allow_always") => ApprovalOptionKind::AllowAlways,
+                Some("reject_once") => ApprovalOptionKind::RejectOnce,
+                Some("reject_always") => ApprovalOptionKind::RejectAlways,
+                _ => ApprovalOptionKind::AllowOnce,
+            };
+            Some(ApprovalOption { id, label, kind })
+        })
+        .collect()
+}
+
+fn decision_to_acp_outcome(options: &[ApprovalOption], decision: &ApprovalDecision) -> Value {
+    match decision {
+        ApprovalDecision::Cancel => json!({ "outcome": "cancelled" }),
+        ApprovalDecision::AllowOnce { option_id } => {
+            let id = option_id.clone().or_else(|| {
+                options
+                    .iter()
+                    .find(|o| o.kind == ApprovalOptionKind::AllowOnce)
+                    .or_else(|| {
+                        options
+                            .iter()
+                            .find(|o| o.kind == ApprovalOptionKind::AllowAlways)
+                    })
+                    .map(|o| o.id.clone())
+            });
+            match id {
+                Some(option_id) => json!({ "outcome": "selected", "optionId": option_id }),
+                None => json!({ "outcome": "cancelled" }),
+            }
+        }
+        ApprovalDecision::AllowSession { option_id } => {
+            let id = option_id.clone().or_else(|| {
+                options
+                    .iter()
+                    .find(|o| o.kind == ApprovalOptionKind::AllowAlways)
+                    .or_else(|| {
+                        options
+                            .iter()
+                            .find(|o| o.kind == ApprovalOptionKind::AllowOnce)
+                    })
+                    .map(|o| o.id.clone())
+            });
+            match id {
+                Some(option_id) => json!({ "outcome": "selected", "optionId": option_id }),
+                None => json!({ "outcome": "cancelled" }),
+            }
+        }
+        ApprovalDecision::Deny { option_id, .. } => {
+            let id = option_id.clone().or_else(|| {
+                options
+                    .iter()
+                    .find(|o| o.kind == ApprovalOptionKind::RejectOnce)
+                    .or_else(|| {
+                        options
+                            .iter()
+                            .find(|o| o.kind == ApprovalOptionKind::RejectAlways)
+                    })
+                    .map(|o| o.id.clone())
+            });
+            match id {
+                Some(option_id) => json!({ "outcome": "selected", "optionId": option_id }),
+                None => json!({ "outcome": "cancelled" }),
+            }
+        }
+    }
+}
+
+fn is_edit_or_read_kind(kind: Option<&str>) -> bool {
+    matches!(
+        kind.map(str::to_ascii_lowercase).as_deref(),
+        Some("read" | "edit" | "write" | "search" | "fetch" | "think")
+    )
+}
+
+fn extract_acp_models(session_result: &Value) -> (Option<String>, Option<String>, Vec<ModelInfo>) {
+    let mut current = None;
+    let mut config_id = None;
+    let mut models = Vec::new();
+
+    if let Some(opts) = session_result
+        .get("configOptions")
+        .and_then(Value::as_array)
+    {
+        for opt in opts {
+            let is_model = opt.get("category").and_then(Value::as_str) == Some("model")
+                || opt.get("id").and_then(Value::as_str) == Some("model");
+            if is_model {
+                config_id = opt.get("id").and_then(Value::as_str).map(str::to_owned);
+                current = opt
+                    .get("currentValue")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
+                if let Some(entries) = opt.get("options").and_then(Value::as_array) {
+                    for entry in entries {
+                        if let Some(val) = entry.get("value").and_then(Value::as_str) {
+                            let name = entry
+                                .get("name")
+                                .and_then(Value::as_str)
+                                .unwrap_or(val)
+                                .to_owned();
+                            models.push(ModelInfo {
+                                id: val.to_owned(),
+                                name,
+                                provider: None,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if current.is_none() {
+        current = session_result
+            .pointer("/models/currentModelId")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+    }
+
+    if models.is_empty()
+        && let Some(arr) = session_result
+            .pointer("/models/availableModels")
+            .and_then(Value::as_array)
+    {
+        for entry in arr {
+            if let Some(id) = entry.get("modelId").and_then(Value::as_str) {
+                let name = entry
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .unwrap_or(id)
+                    .to_owned();
+                models.push(ModelInfo {
+                    id: id.to_owned(),
+                    name,
+                    provider: None,
+                });
+            }
+        }
+    }
+
+    (current, config_id, models)
+}
