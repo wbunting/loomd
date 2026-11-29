@@ -435,8 +435,23 @@ impl DriverSession for PiRpcSession {
         {
             obj.insert("provider".to_owned(), Value::String(provider.to_owned()));
         }
-        let _ = self.rpc_command(cmd).await?;
-        *self.current_model.write().await = Some(model.to_owned());
+        let data = self.rpc_command(cmd).await?;
+        let resolved = data
+            .get("id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map_or_else(
+                || model.to_owned(),
+                |id| {
+                    data.get("provider")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|p| !p.is_empty())
+                        .map_or_else(|| id.to_owned(), |p| format!("{p}/{id}"))
+                },
+            );
+        *self.current_model.write().await = Some(resolved);
         Ok(())
     }
 
@@ -447,8 +462,18 @@ impl DriverSession for PiRpcSession {
         let mut out = Vec::new();
         if let Some(arr) = data.get("models").and_then(Value::as_array) {
             for m in arr {
-                if let Some(id) = m.get("id").and_then(Value::as_str) {
-                    let provider = m.get("provider").and_then(Value::as_str).map(str::to_owned);
+                if let Some(id) = m
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    let provider = m
+                        .get("provider")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned);
                     let full_id = match &provider {
                         Some(p) => format!("{p}/{id}"),
                         None => id.to_owned(),
@@ -456,6 +481,8 @@ impl DriverSession for PiRpcSession {
                     let name = m
                         .get("name")
                         .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
                         .unwrap_or(&full_id)
                         .to_owned();
                     out.push(ModelInfo {

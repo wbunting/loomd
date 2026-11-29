@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -32,9 +32,9 @@ struct PendingApproval {
 pub struct AcpSession {
     provider_name: String,
     session_id: RwLock<Option<String>>,
-    current_model: RwLock<Option<String>>,
-    available_models: RwLock<Vec<ModelInfo>>,
-    model_config_id: RwLock<Option<String>>,
+    current_model: Arc<RwLock<Option<String>>>,
+    available_models: Arc<RwLock<Vec<ModelInfo>>>,
+    model_config_id: Arc<RwLock<Option<String>>>,
     pending_system_context: Mutex<Option<String>>,
     next_id: AtomicU64,
     stdin_tx: mpsc::UnboundedSender<String>,
@@ -119,9 +119,15 @@ impl ProviderDriver for AcpDriver {
         > = Arc::new(Mutex::new(HashMap::new()));
         let pending_approvals: Arc<Mutex<HashMap<String, PendingApproval>>> =
             Arc::new(Mutex::new(HashMap::new()));
+        let current_model = Arc::new(RwLock::new(opts.model.clone()));
+        let available_models = Arc::new(RwLock::new(Vec::new()));
+        let model_config_id = Arc::new(RwLock::new(None));
 
         let reader_rpc = Arc::clone(&pending_rpc);
         let reader_approvals = Arc::clone(&pending_approvals);
+        let reader_model = Arc::clone(&current_model);
+        let reader_models = Arc::clone(&available_models);
+        let reader_model_cfg_id = Arc::clone(&model_config_id);
         let reader_events = events_tx.clone();
         let reader_stdin = spawned.stdin_tx.clone();
         let reader_provider = opts.provider_name.clone();
@@ -177,7 +183,16 @@ impl ProviderDriver for AcpDriver {
                         )
                         .await;
                     } else {
-                        handle_acp_notification(&reader_provider, method, &params, &reader_events);
+                        handle_acp_notification(
+                            &reader_provider,
+                            method,
+                            &params,
+                            &reader_model,
+                            &reader_models,
+                            &reader_model_cfg_id,
+                            &reader_events,
+                        )
+                        .await;
                     }
                 }
             }
@@ -192,9 +207,9 @@ impl ProviderDriver for AcpDriver {
         let session = Arc::new(AcpSession {
             provider_name: opts.provider_name.clone(),
             session_id: RwLock::new(None),
-            current_model: RwLock::new(opts.model.clone()),
-            available_models: RwLock::new(Vec::new()),
-            model_config_id: RwLock::new(None),
+            current_model,
+            available_models,
+            model_config_id,
             pending_system_context: Mutex::new(opts.system_context.clone()),
             next_id: AtomicU64::new(1),
             stdin_tx: spawned.stdin_tx,
@@ -286,12 +301,19 @@ impl ProviderDriver for AcpDriver {
 
         // Extract standard ACP configOptions (model selector) & models metadata
         let (detected_model, model_cfg_id, models) = extract_acp_models(&session_result);
-        *session.model_config_id.write().await = model_cfg_id;
-        *session.available_models.write().await = models;
+        if model_cfg_id.is_some() {
+            *session.model_config_id.write().await = model_cfg_id;
+        }
+        if !models.is_empty() {
+            *session.available_models.write().await = models;
+        }
 
         if let Some(requested_model) = opts.model.as_deref() {
             if let Err(err) = session.set_model(requested_model).await {
                 tracing::debug!(provider = %opts.provider_name, %err, "ACP initial model switch skipped");
+                if let Some(model) = detected_model {
+                    *session.current_model.write().await = Some(model);
+                }
             }
         } else if let Some(model) = detected_model {
             *session.current_model.write().await = Some(model);
@@ -475,7 +497,17 @@ impl DriverSession for AcpSession {
             )
             .await;
 
-        if res.is_err() {
+        if let Ok(val) = res {
+            let (detected_model, detected_cfg_id, models) = extract_acp_models(&val);
+            if let Some(id) = detected_cfg_id {
+                *self.model_config_id.write().await = Some(id);
+            }
+            if !models.is_empty() {
+                *self.available_models.write().await = models;
+            }
+            *self.current_model.write().await =
+                Some(detected_model.unwrap_or_else(|| model.to_owned()));
+        } else {
             // Fallback to older ACP `session/set_model` if `set_config_option` is unsupported.
             self.rpc_call(
                 "session/set_model",
@@ -485,9 +517,8 @@ impl DriverSession for AcpSession {
                 }),
             )
             .await?;
+            *self.current_model.write().await = Some(model.to_owned());
         }
-
-        *self.current_model.write().await = Some(model.to_owned());
         Ok(())
     }
 
@@ -582,10 +613,13 @@ async fn handle_acp_server_request(
     }
 }
 
-fn handle_acp_notification(
+async fn handle_acp_notification(
     provider: &str,
     method: &str,
     params: &Value,
+    current_model: &Arc<RwLock<Option<String>>>,
+    available_models: &Arc<RwLock<Vec<ModelInfo>>>,
+    model_config_id: &Arc<RwLock<Option<String>>>,
     events_tx: &mpsc::UnboundedSender<RuntimeEvent>,
 ) {
     if method != "session/update" {
@@ -600,6 +634,18 @@ fn handle_acp_notification(
         .unwrap_or_default();
 
     match kind {
+        "config_option_update" => {
+            let (detected_model, detected_cfg_id, models) = extract_acp_models(update);
+            if let Some(id) = detected_cfg_id {
+                *model_config_id.write().await = Some(id);
+            }
+            if !models.is_empty() {
+                *available_models.write().await = models;
+            }
+            if let Some(model) = detected_model {
+                *current_model.write().await = Some(model);
+            }
+        }
         "agent_message_chunk" => {
             if let Some(text) = update.pointer("/content/text").and_then(Value::as_str)
                 && !text.is_empty()
@@ -805,6 +851,7 @@ fn extract_acp_models(session_result: &Value) -> (Option<String>, Option<String>
     let mut current = None;
     let mut config_id = None;
     let mut models = Vec::new();
+    let mut seen_ids = HashSet::new();
 
     if let Some(opts) = session_result
         .get("configOptions")
@@ -818,22 +865,11 @@ fn extract_acp_models(session_result: &Value) -> (Option<String>, Option<String>
                 current = opt
                     .get("currentValue")
                     .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
                     .map(str::to_owned);
                 if let Some(entries) = opt.get("options").and_then(Value::as_array) {
-                    for entry in entries {
-                        if let Some(val) = entry.get("value").and_then(Value::as_str) {
-                            let name = entry
-                                .get("name")
-                                .and_then(Value::as_str)
-                                .unwrap_or(val)
-                                .to_owned();
-                            models.push(ModelInfo {
-                                id: val.to_owned(),
-                                name,
-                                provider: None,
-                            });
-                        }
-                    }
+                    collect_acp_select_options(entries, None, &mut seen_ids, &mut models);
                 }
             }
         }
@@ -843,6 +879,8 @@ fn extract_acp_models(session_result: &Value) -> (Option<String>, Option<String>
         current = session_result
             .pointer("/models/currentModelId")
             .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
             .map(str::to_owned);
     }
 
@@ -852,20 +890,217 @@ fn extract_acp_models(session_result: &Value) -> (Option<String>, Option<String>
             .and_then(Value::as_array)
     {
         for entry in arr {
-            if let Some(id) = entry.get("modelId").and_then(Value::as_str) {
+            if let Some(id) = entry
+                .get("modelId")
+                .or_else(|| entry.get("value"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
                 let name = entry
                     .get("name")
                     .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
                     .unwrap_or(id)
                     .to_owned();
-                models.push(ModelInfo {
-                    id: id.to_owned(),
-                    name,
-                    provider: None,
-                });
+                if seen_ids.insert(id.to_owned()) {
+                    models.push(ModelInfo {
+                        id: id.to_owned(),
+                        name,
+                        provider: None,
+                    });
+                }
             }
         }
     }
 
     (current, config_id, models)
+}
+
+fn collect_acp_select_options(
+    entries: &[Value],
+    group_provider: Option<&str>,
+    seen_ids: &mut HashSet<String>,
+    models: &mut Vec<ModelInfo>,
+) {
+    for entry in entries {
+        if let Some(nested) = entry.get("options").and_then(Value::as_array) {
+            let group = entry
+                .get("group")
+                .or_else(|| entry.get("name"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            collect_acp_select_options(nested, group.or(group_provider), seen_ids, models);
+            continue;
+        }
+
+        let Some(val) = entry
+            .get("value")
+            .or_else(|| entry.get("modelId"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let name = entry
+            .get("name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(val)
+            .to_owned();
+        if seen_ids.insert(val.to_owned()) {
+            models.push(ModelInfo {
+                id: val.to_owned(),
+                name,
+                provider: group_provider.map(str::to_owned),
+            });
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use loomd_core::DriverKind;
+
+    use super::*;
+
+    #[test]
+    fn extract_acp_models_supports_grouped_config_options() {
+        let session_result = json!({
+            "sessionId": "s-1",
+            "configOptions": [
+                {
+                    "id": "model",
+                    "category": "model",
+                    "type": "select",
+                    "currentValue": "anthropic/claude-opus-5-5",
+                    "options": [
+                        {
+                            "group": "anthropic",
+                            "name": "Anthropic",
+                            "options": [
+                                { "value": "anthropic/claude-opus-5-5", "name": "Claude Opus 5.5" },
+                                { "value": "anthropic/claude-sonnet-5-5", "name": "Claude Sonnet 5.5" }
+                            ]
+                        },
+                        {
+                            "group": "openai",
+                            "name": "OpenAI",
+                            "options": [
+                                { "value": "openai/gpt-6.2-sol", "name": "GPT-6.2-Sol" }
+                            ]
+                        }
+                    ]
+                }
+            ]
+        });
+
+        let (current, cfg_id, models) = extract_acp_models(&session_result);
+        assert_eq!(current.as_deref(), Some("anthropic/claude-opus-5-5"));
+        assert_eq!(cfg_id.as_deref(), Some("model"));
+        assert_eq!(models.len(), 3);
+        assert_eq!(models[0].provider.as_deref(), Some("anthropic"));
+        assert_eq!(models[2].id, "openai/gpt-6.2-sol");
+        assert_eq!(models[2].provider.as_deref(), Some("openai"));
+    }
+
+    #[tokio::test]
+    async fn acp_driver_applies_config_option_updates_and_set_model() {
+        let script = r#"
+import json, sys
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    mid = msg.get("id")
+    method = msg.get("method")
+    params = msg.get("params") or {}
+    if method == "initialize":
+        print(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"protocolVersion": 1, "agentCapabilities": {}}}), flush=True)
+    elif method == "session/new":
+        print(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"sessionId": "acp-1"}}), flush=True)
+        print(json.dumps({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": "acp-1",
+                "update": {
+                    "sessionUpdate": "config_option_update",
+                    "configOptions": [{
+                        "id": "model",
+                        "category": "model",
+                        "type": "select",
+                        "currentValue": "model-a",
+                        "options": [
+                            {"value": "model-a", "name": "Model A"},
+                            {"value": "model-b", "name": "Model B"}
+                        ]
+                    }]
+                }
+            }
+        }), flush=True)
+    elif method == "session/set_config_option":
+        val = params.get("value")
+        print(json.dumps({
+            "jsonrpc": "2.0",
+            "id": mid,
+            "result": {
+                "configOptions": [{
+                    "id": "model",
+                    "category": "model",
+                    "type": "select",
+                    "currentValue": val,
+                    "options": [
+                        {"value": "model-a", "name": "Model A"},
+                        {"value": "model-b", "name": "Model B"}
+                    ]
+                }]
+            }
+        }), flush=True)
+"#;
+        let cfg = ProviderConfig {
+            driver: DriverKind::Acp,
+            command: vec![
+                "python3".to_owned(),
+                "-u".to_owned(),
+                "-c".to_owned(),
+                script.to_owned(),
+            ],
+            env: BTreeMap::new(),
+            model: None,
+            description: None,
+            enabled: Some(true),
+        };
+        let opts = SessionStartOptions::new(
+            "fake-acp".to_owned(),
+            std::env::temp_dir(),
+            ApprovalMode::Ask,
+            None,
+            None,
+        );
+        let (session, _rx) = AcpDriver.start_session(&cfg, opts).await.unwrap();
+
+        // Wait briefly for the async config_option_update notification to be processed.
+        let mut models = Vec::new();
+        for _ in 0..20 {
+            models = session.list_models().await.unwrap();
+            if !models.is_empty() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        assert_eq!(models.len(), 2);
+        assert_eq!(session.current_model().as_deref(), Some("model-a"));
+
+        session.set_model("model-b").await.unwrap();
+        assert_eq!(session.current_model().as_deref(), Some("model-b"));
+        let _ = session.close().await;
+    }
 }
