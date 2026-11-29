@@ -12,8 +12,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crossterm::event::{
-    DisableMouseCapture, EnableMouseCapture, Event, EventStream, KeyCode, KeyEvent, KeyModifiers,
-    MouseEventKind,
+    DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture, Event,
+    EventStream, KeyCode, KeyEvent, KeyModifiers, MouseEventKind,
 };
 use crossterm::execute;
 use crossterm::terminal::{
@@ -260,7 +260,12 @@ pub async fn run_tui(
     // Enter terminal raw mode with RAII guard so terminal always restores cleanly.
     enable_raw_mode()?;
     let mut stdout = io::stdout();
-    execute!(stdout, EnterAlternateScreen, EnableMouseCapture)?;
+    execute!(
+        stdout,
+        EnterAlternateScreen,
+        EnableMouseCapture,
+        EnableBracketedPaste
+    )?;
     let backend = CrosstermBackend::new(stdout);
     let mut terminal = Terminal::new(backend)?;
 
@@ -285,7 +290,8 @@ pub async fn run_tui(
     let _ = execute!(
         terminal.backend_mut(),
         LeaveAlternateScreen,
-        DisableMouseCapture
+        DisableMouseCapture,
+        DisableBracketedPaste
     );
     let _ = terminal.show_cursor();
 
@@ -402,6 +408,9 @@ async fn tui_event_loop(
                         ).await? {
                             break;
                         }
+                    }
+                    Some(Ok(Event::Paste(text))) => {
+                        handle_paste_event(&text, cwd, store, state);
                     }
                     Some(Ok(Event::Mouse(mouse))) => match mouse.kind {
                         MouseEventKind::ScrollUp => {
@@ -608,6 +617,43 @@ fn handle_runtime_event(
         }
         RuntimeEvent::ProviderExtension { .. } => {}
     }
+}
+
+fn sanitize_single_line_paste(text: &str) -> String {
+    let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+    let trimmed = normalized.trim_end_matches('\n');
+    let mut out = String::with_capacity(trimmed.len());
+    for ch in trimmed.chars() {
+        if ch == '\n' || ch == '\t' {
+            out.push(' ');
+        } else if !ch.is_control() {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+fn handle_paste_event(text: &str, cwd: &Path, store: &SessionStore, state: &mut AppState) {
+    if state.pending_approval.is_some() {
+        return;
+    }
+    if let Some(dlg) = state.pending_dialog.as_mut() {
+        if matches!(dlg.request.kind, UiDialogKind::Input | UiDialogKind::Editor) {
+            let cleaned = sanitize_single_line_paste(text);
+            dlg.text_input.push_str(&cleaned);
+        }
+        return;
+    }
+    let cleaned = sanitize_single_line_paste(text);
+    if cleaned.is_empty() {
+        return;
+    }
+    if let Some(picker) = state.picker.as_mut() {
+        picker.insert_str(&cleaned);
+        return;
+    }
+    state.insert_str(&cleaned);
+    state.refresh_autocomplete(cwd, store);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3138,6 +3184,7 @@ mod pi_menu_ux_tests {
         provider: String,
         model: Mutex<Option<String>>,
         models: Vec<ModelInfo>,
+        sent_prompts: Arc<Mutex<Vec<String>>>,
     }
 
     #[async_trait]
@@ -3158,7 +3205,8 @@ mod pi_menu_ux_tests {
             DriverCapabilities::default()
         }
 
-        async fn send_prompt(&self, _prompt: &str) -> Result<()> {
+        async fn send_prompt(&self, prompt: &str) -> Result<()> {
+            self.sent_prompts.lock().await.push(prompt.to_owned());
             Ok(())
         }
 
@@ -3207,6 +3255,7 @@ mod pi_menu_ux_tests {
                     provider: provider_name.to_owned(),
                     model: Mutex::new(opts.model),
                     models: Vec::new(),
+                    sent_prompts: Arc::new(Mutex::new(Vec::new())),
                 }),
                 rx,
             ))
@@ -3245,6 +3294,7 @@ mod pi_menu_ux_tests {
                 provider: "pi".to_owned(),
                 model: Mutex::new(Some("ai-router/gpt-6.1-sol".to_owned())),
                 models,
+                sent_prompts: Arc::new(Mutex::new(Vec::new())),
             }),
             events_rx: rx,
             models_rx: None,
@@ -3585,5 +3635,135 @@ mod pi_menu_ux_tests {
         .await
         .expect("esc cancel picker");
         assert!(state.picker.is_none());
+    }
+
+    #[tokio::test]
+    async fn pasted_or_typed_image_path_submits_as_prompt_never_as_command() {
+        let img_path = "/home/will/dl/screenshots/screenshot-2026-11-29_22-19-35-856666.png";
+        for driver_kind in [DriverKind::ClaudeStreamJson, DriverKind::PiRpc] {
+            let (config, factory, store, mut sid, mut state, mut runtime) =
+                make_test_harness(Vec::new());
+            let sent = Arc::new(Mutex::new(Vec::new()));
+            runtime.driver = Arc::new(ModelStubSession {
+                provider: "test".to_owned(),
+                model: Mutex::new(None),
+                models: Vec::new(),
+                sent_prompts: Arc::clone(&sent),
+            });
+            runtime.driver_kind = driver_kind;
+
+            // 1. Bracketed paste with trailing newline inserts path cleanly without submitting or opening slash menu.
+            handle_paste_event(
+                &format!("{img_path}\n"),
+                Path::new("/tmp"),
+                &store,
+                &mut state,
+            );
+            assert_eq!(state.input, img_path);
+            assert!(!state.streaming);
+            assert!(!state.autocomplete.is_visible());
+
+            // Pressing Enter submits the image path as a prompt, NOT an unknown slash command.
+            handle_key_event(
+                KeyEvent::from(KeyCode::Enter),
+                &config,
+                &factory,
+                &store,
+                Path::new("/tmp"),
+                &mut sid,
+                &mut state,
+                &mut runtime,
+            )
+            .await
+            .expect("submit pasted image path");
+
+            assert!(state.streaming);
+            assert_eq!(sent.lock().await.as_slice(), &[img_path.to_owned()]);
+            assert!(
+                !state.items.iter().any(|item| matches!(
+                    item,
+                    TranscriptItem::System { text, is_error: true } if text.contains("Unknown command")
+                )),
+                "image path must never emit Unknown command error (driver={driver_kind:?})"
+            );
+
+            // 2. Typing a single-segment root image path + prompt text also submits as a prompt.
+            state.streaming = false;
+            type_str(
+                "/screenshot.png explain this",
+                &config,
+                &factory,
+                &store,
+                Path::new("/tmp"),
+                &mut sid,
+                &mut state,
+                &mut runtime,
+            )
+            .await;
+            assert!(!state.autocomplete.is_visible());
+            handle_key_event(
+                KeyEvent::from(KeyCode::Enter),
+                &config,
+                &factory,
+                &store,
+                Path::new("/tmp"),
+                &mut sid,
+                &mut state,
+                &mut runtime,
+            )
+            .await
+            .expect("submit typed image path");
+
+            assert!(state.streaming);
+            assert_eq!(
+                sent.lock().await.last().map(String::as_str),
+                Some("/screenshot.png explain this")
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn genuine_unknown_slash_command_still_reports_error_on_non_pi_drivers() {
+        let (config, factory, store, mut sid, mut state, mut runtime) =
+            make_test_harness(Vec::new());
+        let sent = Arc::new(Mutex::new(Vec::new()));
+        runtime.driver = Arc::new(ModelStubSession {
+            provider: "claude".to_owned(),
+            model: Mutex::new(None),
+            models: Vec::new(),
+            sent_prompts: Arc::clone(&sent),
+        });
+        runtime.driver_kind = DriverKind::ClaudeStreamJson;
+
+        type_str(
+            "/notarealcommand",
+            &config,
+            &factory,
+            &store,
+            Path::new("/tmp"),
+            &mut sid,
+            &mut state,
+            &mut runtime,
+        )
+        .await;
+        handle_key_event(
+            KeyEvent::from(KeyCode::Enter),
+            &config,
+            &factory,
+            &store,
+            Path::new("/tmp"),
+            &mut sid,
+            &mut state,
+            &mut runtime,
+        )
+        .await
+        .expect("submit unknown command");
+
+        assert!(!state.streaming);
+        assert!(sent.lock().await.is_empty());
+        assert!(state.items.iter().any(|item| matches!(
+            item,
+            TranscriptItem::System { text, is_error: true } if text.contains("Unknown command '/notarealcommand'")
+        )));
     }
 }

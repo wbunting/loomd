@@ -76,6 +76,94 @@ pub enum SlashCommand {
     },
 }
 
+/// Returns `true` when `token` matches a built-in `loomd` slash command name or alias.
+#[must_use]
+fn is_builtin_slash_command(token: &str) -> bool {
+    matches!(
+        token.to_ascii_lowercase().as_str(),
+        "help"
+            | "?"
+            | "providers"
+            | "list"
+            | "provider"
+            | "switch"
+            | "use"
+            | "handoff"
+            | "transfer"
+            | "model"
+            | "models"
+            | "approval"
+            | "mode"
+            | "sessions"
+            | "history"
+            | "resume"
+            | "load"
+            | "theme"
+            | "themes"
+            | "extensions"
+            | "ext"
+            | "skills"
+            | "prompts"
+            | "clear"
+            | "new"
+            | "quit"
+            | "exit"
+            | "q"
+    )
+}
+
+/// Returns `true` when `token` ends with a common image file extension (case-insensitive).
+#[must_use]
+fn has_image_extension(token: &str) -> bool {
+    let cleaned = token.trim_end_matches(|c: char| {
+        matches!(c, ',' | '.' | ';' | ':' | ')' | ']' | '}' | '"' | '\'')
+    });
+    let Some((_, ext)) = cleaned.rsplit_once('.') else {
+        return false;
+    };
+    matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "png"
+            | "jpg"
+            | "jpeg"
+            | "gif"
+            | "webp"
+            | "bmp"
+            | "svg"
+            | "tif"
+            | "tiff"
+            | "ico"
+            | "heic"
+            | "heif"
+            | "avif"
+            | "jxl"
+            | "ppm"
+            | "pgm"
+            | "pbm"
+    )
+}
+
+/// Returns `true` when the leading token after `/` looks like a filesystem or image path
+/// (e.g. `/home/will/dl/screenshots/shot.png`, `/tmp/foo.txt`, `/screenshot.png`, `//comment`)
+/// rather than a slash command name.
+#[must_use]
+pub fn looks_like_slash_path(token_after_slash: &str) -> bool {
+    if token_after_slash.is_empty() {
+        return false;
+    }
+    if token_after_slash.contains('/') || token_after_slash.contains('\\') {
+        return true;
+    }
+    if has_image_extension(token_after_slash) {
+        return true;
+    }
+    if is_builtin_slash_command(token_after_slash) {
+        return false;
+    }
+    let candidate = format!("/{token_after_slash}");
+    Path::new(&candidate).is_file()
+}
+
 /// Parse `/command args` from user input.
 #[must_use]
 pub fn parse_slash_command(input: &str) -> Option<SlashCommand> {
@@ -85,7 +173,7 @@ pub fn parse_slash_command(input: &str) -> Option<SlashCommand> {
         Some((c, a)) => (c, a.trim()),
         None => (rest, ""),
     };
-    if raw_cmd.is_empty() {
+    if raw_cmd.is_empty() || looks_like_slash_path(raw_cmd) {
         return None;
     }
     let cmd = raw_cmd.to_ascii_lowercase();
@@ -231,6 +319,15 @@ impl AppState {
     pub fn insert_char(&mut self, c: char) {
         self.input.insert(self.cursor, c);
         self.cursor += c.len_utf8();
+        self.autocomplete.on_input_changed(&self.input);
+    }
+
+    pub fn insert_str(&mut self, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        self.input.insert_str(self.cursor, text);
+        self.cursor += text.len();
         self.autocomplete.on_input_changed(&self.input);
     }
 
@@ -560,6 +657,32 @@ mod tests {
             })
         );
         assert_eq!(parse_slash_command("hello"), None);
+    }
+
+    #[test]
+    fn image_and_file_paths_do_not_parse_as_slash_commands() {
+        assert_eq!(
+            parse_slash_command("/home/will/dl/screenshots/screenshot-2026-11-29_22-19-35-856666.png"),
+            None
+        );
+        assert_eq!(
+            parse_slash_command(
+                "/home/will/dl/screenshots/screenshot-2026-11-29_22-19-35-856666.png what is this?"
+            ),
+            None
+        );
+        assert_eq!(
+            parse_slash_command("/home/will/my screenshots/diagram.webp"),
+            None
+        );
+        assert_eq!(
+            parse_slash_command(r"/home/will/my\ screenshots/diagram.png"),
+            None
+        );
+        assert_eq!(parse_slash_command("/screenshot.png"), None);
+        assert_eq!(parse_slash_command("/PHOTO.JPEG describe this"), None);
+        assert_eq!(parse_slash_command("/etc/hosts"), None);
+        assert_eq!(parse_slash_command("// not a command"), None);
     }
 
     #[test]
