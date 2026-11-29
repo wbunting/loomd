@@ -1275,6 +1275,7 @@ dependencies = [
  "thiserror",
  "tokio",
  "toml",
+ "tracing",
  "uuid",
 ]
 
@@ -1296,13 +1297,16 @@ dependencies = [
 name = "uagent-tui"
 version = "0.1.0"
 dependencies = [
+ "async-trait",
  "crossterm",
  "futures",
  "ratatui",
+ "serde_json",
  "tokio",
  "tracing",
  "uagent-core",
  "uagent-drivers",
+ "uuid",
 ]
 
 [[package]]

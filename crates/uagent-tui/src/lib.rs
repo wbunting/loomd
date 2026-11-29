@@ -24,9 +24,14 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, Paragraph, Wrap};
 use ratatui::{Frame, Terminal};
 use tokio::sync::mpsc;
+use uagent_core::herdr::{
+    format_approval_message, format_error_message, format_rate_limit_message,
+    is_blocking_rate_limit, is_rate_limit_error_message,
+};
 use uagent_core::{
     ApprovalDecision, ApprovalMode, ApprovalOptionKind, Config, DriverFactory, DriverSession,
-    Result, RuntimeEvent, SessionStartOptions, SessionStore, ToolCallStatus,
+    HerdrAgentState, HerdrReporter, Result, RuntimeEvent, SessionStartOptions, SessionStore,
+    StopReason, ToolCallStatus,
 };
 use uagent_drivers::check_providers_health;
 
@@ -49,6 +54,8 @@ struct ActiveRuntime {
     events_rx: mpsc::UnboundedReceiver<RuntimeEvent>,
     pending_handoff: Option<String>,
     assistant_buf: String,
+    herdr: HerdrReporter,
+    turn_blocked_by_error: bool,
 }
 
 /// Run the interactive Ratatui TUI until the user exits.
@@ -60,7 +67,7 @@ pub async fn run_tui(
     let store = SessionStore::open(&config.store_path())?;
 
     // Resolve initial session (resume, continue, or create fresh)
-    let (mut session_record, initial_provider, initial_model, resume_native_id) =
+    let (mut session_record, initial_provider, initial_model, resume_native_id, resumed_existing) =
         if let Some(ref sid) = opts.resume_session_id {
             let rec = store
                 .get_session(sid)?
@@ -68,14 +75,14 @@ pub async fn run_tui(
             let p = rec.provider.clone();
             let m = opts.model.clone().or_else(|| rec.model.clone());
             let n = rec.native_session_id.clone();
-            (rec, p, m, n)
+            (rec, p, m, n, true)
         } else if opts.continue_latest {
             let cwd_str = opts.cwd.to_string_lossy().into_owned();
             if let Some(rec) = store.latest_session(Some(&cwd_str))? {
                 let p = rec.provider.clone();
                 let m = opts.model.clone().or_else(|| rec.model.clone());
                 let n = rec.native_session_id.clone();
-                (rec, p, m, n)
+                (rec, p, m, n, true)
             } else {
                 let rec = store.create_session(
                     "TUI session",
@@ -84,7 +91,7 @@ pub async fn run_tui(
                     &cwd_str,
                     None,
                 )?;
-                (rec, opts.provider.clone(), opts.model.clone(), None)
+                (rec, opts.provider.clone(), opts.model.clone(), None, false)
             }
         } else {
             let cwd_str = opts.cwd.to_string_lossy().into_owned();
@@ -95,7 +102,7 @@ pub async fn run_tui(
                 &cwd_str,
                 None,
             )?;
-            (rec, opts.provider.clone(), opts.model.clone(), None)
+            (rec, opts.provider.clone(), opts.model.clone(), None, false)
         };
 
     let provider_cfg = config.provider(&initial_provider)?.clone();
@@ -146,11 +153,24 @@ pub async fn run_tui(
         );
     }
 
+    let herdr = HerdrReporter::from_env();
+    let start_source = if resumed_existing {
+        "resume"
+    } else {
+        "startup"
+    };
+    // Claim the pane with initial idle state first so Herdr accepts resume_argv on session reports.
+    herdr.report_state(HerdrAgentState::Idle, Some(&session_record.id), None);
+    herdr.report_session(&session_record.id, Some(start_source));
+    herdr.report_metadata(&state.provider, state.model.as_deref());
+
     let mut runtime = ActiveRuntime {
         driver,
         events_rx,
         pending_handoff: None,
         assistant_buf: String::new(),
+        herdr,
+        turn_blocked_by_error: false,
     };
 
     // Enter terminal raw mode with RAII guard so terminal always restores cleanly.
@@ -173,6 +193,7 @@ pub async fn run_tui(
     .await;
 
     let _ = runtime.driver.close().await;
+    runtime.herdr.release_and_shutdown().await;
     let _ = disable_raw_mode();
     let _ = execute!(
         terminal.backend_mut(),
@@ -211,9 +232,23 @@ async fn tui_event_loop(
                 if let Some(evt) = maybe_evt {
                     handle_runtime_event(evt, state, runtime, store, session_id);
                 } else {
+                    let was_streaming = state.streaming;
                     state.streaming = false;
                     "Provider exited (use /provider <name> to reconnect)"
                         .clone_into(&mut state.status_hint);
+                    if was_streaming {
+                        runtime.herdr.report_state(
+                            HerdrAgentState::Blocked,
+                            Some(session_id),
+                            Some("Provider exited unexpectedly"),
+                        );
+                    } else {
+                        runtime.herdr.report_state(
+                            HerdrAgentState::Idle,
+                            Some(session_id),
+                            None,
+                        );
+                    }
                 }
             }
             maybe_input = term_events.next() => {
@@ -267,6 +302,9 @@ fn handle_runtime_event(
         } => {
             if model.is_some() {
                 state.model.clone_from(&model);
+                runtime
+                    .herdr
+                    .report_metadata(&state.provider, state.model.as_deref());
             }
             let _ = store.update_session_runtime(
                 session_id,
@@ -301,9 +339,15 @@ fn handle_runtime_event(
             state.upsert_tool(&id, &title, status, preview);
         }
         RuntimeEvent::ApprovalRequested(req) => {
+            let herdr_msg = format_approval_message(&req);
             state.approval_selected = 0;
             state.pending_approval = Some(req);
             "Approval required".clone_into(&mut state.status_hint);
+            runtime.herdr.report_state(
+                HerdrAgentState::Blocked,
+                Some(session_id),
+                Some(&herdr_msg),
+            );
         }
         RuntimeEvent::Usage(usage_stats) => {
             state.last_usage = Some(usage_stats);
@@ -318,12 +362,30 @@ fn handle_runtime_event(
                 ),
                 true,
             );
+            if is_blocking_rate_limit(&rl) {
+                runtime.turn_blocked_by_error = true;
+                let herdr_msg = format_rate_limit_message(&rl);
+                runtime.herdr.report_state(
+                    HerdrAgentState::Blocked,
+                    Some(session_id),
+                    Some(&herdr_msg),
+                );
+            }
         }
         RuntimeEvent::Notice { message, .. } => {
             state.push_system(message, false);
         }
-        RuntimeEvent::Error { message, .. } => {
+        RuntimeEvent::Error { message, fatal } => {
             state.push_system(format!("Error: {message}"), true);
+            if fatal || is_rate_limit_error_message(&message) {
+                runtime.turn_blocked_by_error = true;
+                let herdr_msg = format_error_message(&message);
+                runtime.herdr.report_state(
+                    HerdrAgentState::Blocked,
+                    Some(session_id),
+                    Some(&herdr_msg),
+                );
+            }
         }
         RuntimeEvent::TurnCompleted { stop_reason, usage } => {
             state.streaming = false;
@@ -341,6 +403,13 @@ fn handle_runtime_event(
                 runtime.assistant_buf.clear();
             }
             state.status_hint = format!("Ready ({stop_reason:?})");
+            let keep_blocked = stop_reason == StopReason::Error && runtime.turn_blocked_by_error;
+            runtime.turn_blocked_by_error = false;
+            if !keep_blocked {
+                runtime
+                    .herdr
+                    .report_state(HerdrAgentState::Idle, Some(session_id), None);
+            }
         }
         RuntimeEvent::ProviderExtension { .. } => {}
     }
@@ -393,6 +462,9 @@ async fn handle_key_event(
                     .await;
                 state.pending_approval = None;
                 "Streaming...".clone_into(&mut state.status_hint);
+                runtime
+                    .herdr
+                    .report_state(HerdrAgentState::Working, Some(session_id), None);
             }
             KeyCode::Char('y' | 'Y') => {
                 let _ = runtime
@@ -403,6 +475,10 @@ async fn handle_key_event(
                     )
                     .await;
                 state.pending_approval = None;
+                "Streaming...".clone_into(&mut state.status_hint);
+                runtime
+                    .herdr
+                    .report_state(HerdrAgentState::Working, Some(session_id), None);
             }
             KeyCode::Char('a' | 'A') => {
                 let _ = runtime
@@ -413,6 +489,10 @@ async fn handle_key_event(
                     )
                     .await;
                 state.pending_approval = None;
+                "Streaming...".clone_into(&mut state.status_hint);
+                runtime
+                    .herdr
+                    .report_state(HerdrAgentState::Working, Some(session_id), None);
             }
             KeyCode::Char('n' | 'N') | KeyCode::Esc => {
                 let _ = runtime
@@ -426,6 +506,10 @@ async fn handle_key_event(
                     )
                     .await;
                 state.pending_approval = None;
+                "Streaming...".clone_into(&mut state.status_hint);
+                runtime
+                    .herdr
+                    .report_state(HerdrAgentState::Working, Some(session_id), None);
             }
             _ => {}
         }
@@ -500,10 +584,20 @@ async fn handle_key_event(
             state.streaming = true;
             "Streaming...".clone_into(&mut state.status_hint);
             runtime.assistant_buf.clear();
+            runtime.turn_blocked_by_error = false;
+            runtime
+                .herdr
+                .report_state(HerdrAgentState::Working, Some(session_id), None);
 
             if let Err(err) = runtime.driver.send_prompt(&effective).await {
                 state.streaming = false;
-                state.push_system(format!("Failed to send prompt: {err}"), true);
+                let err_msg = format!("Failed to send prompt: {err}");
+                runtime.herdr.report_state(
+                    HerdrAgentState::Blocked,
+                    Some(session_id),
+                    Some(&format_error_message(&err_msg)),
+                );
+                state.push_system(err_msg, true);
             }
         }
         KeyCode::Char(c)
@@ -551,7 +645,7 @@ async fn handle_slash_command(
         }
         SlashCommand::SwitchProvider(target) => {
             if let Err(err) = switch_provider(
-                config, factory, store, cwd, session_id, state, runtime, &target, false,
+                config, factory, store, cwd, session_id, state, runtime, &target, false, "switch",
             )
             .await
             {
@@ -560,7 +654,7 @@ async fn handle_slash_command(
         }
         SlashCommand::Handoff(target) => {
             if let Err(err) = switch_provider(
-                config, factory, store, cwd, session_id, state, runtime, &target, true,
+                config, factory, store, cwd, session_id, state, runtime, &target, true, "handoff",
             )
             .await
             {
@@ -603,6 +697,9 @@ async fn handle_slash_command(
                     Some(&model_id),
                     None,
                 );
+                runtime
+                    .herdr
+                    .report_metadata(&state.provider, state.model.as_deref());
                 state.push_system(format!("Switched model to {model_id}"), false);
             }
             Err(err) => state.push_system(format!("Model switch failed: {err}"), true),
@@ -676,6 +773,16 @@ async fn handle_slash_command(
                 runtime.driver = new_driver;
                 runtime.events_rx = new_rx;
                 runtime.pending_handoff = None;
+                runtime.turn_blocked_by_error = false;
+                state.streaming = false;
+                state.pending_approval = None;
+                runtime.herdr.report_session(session_id, Some("resume"));
+                runtime
+                    .herdr
+                    .report_metadata(&state.provider, state.model.as_deref());
+                runtime
+                    .herdr
+                    .report_state(HerdrAgentState::Idle, Some(session_id), None);
                 state.push_system(
                     format!("Resumed session {}", &rec.id[..8.min(rec.id.len())]),
                     false,
@@ -686,7 +793,7 @@ async fn handle_slash_command(
         SlashCommand::Clear => {
             let current = state.provider.clone();
             if let Err(err) = switch_provider(
-                config, factory, store, cwd, session_id, state, runtime, &current, false,
+                config, factory, store, cwd, session_id, state, runtime, &current, false, "new",
             )
             .await
             {
@@ -714,6 +821,7 @@ async fn switch_provider(
     runtime: &mut ActiveRuntime,
     target: &str,
     with_handoff: bool,
+    start_source: &str,
 ) -> Result<()> {
     let provider_cfg = config.provider(target)?.clone();
     let handoff_ctx = if with_handoff {
@@ -762,10 +870,19 @@ async fn switch_provider(
     target.clone_into(&mut state.provider);
     state.model = new_model;
     state.streaming = false;
+    state.pending_approval = None;
     runtime.driver = new_driver;
     runtime.events_rx = new_rx;
     runtime.pending_handoff = handoff_ctx;
     runtime.assistant_buf.clear();
+    runtime.turn_blocked_by_error = false;
+    runtime.herdr.report_session(session_id, Some(start_source));
+    runtime
+        .herdr
+        .report_metadata(&state.provider, state.model.as_deref());
+    runtime
+        .herdr
+        .report_state(HerdrAgentState::Idle, Some(session_id), None);
 
     if with_handoff {
         state.push_system(
@@ -1087,4 +1204,421 @@ fn centered_rect(percent_x: u16, percent_y: u16, r: Rect) -> Rect {
             Constraint::Percentage((100 - percent_x) / 2),
         ])
         .split(vertical[1])[1]
+}
+
+#[cfg(all(test, unix))]
+mod herdr_tui_tests {
+    use super::*;
+    use async_trait::async_trait;
+    use serde_json::{Value, json};
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::UnixListener;
+    use uagent_core::{
+        ApprovalOption, ApprovalRequest, DriverCapabilities, HerdrConfig, ProviderConfig,
+        RateLimitInfo,
+    };
+
+    struct StubSession {
+        provider: String,
+        model: Option<String>,
+    }
+
+    #[async_trait]
+    impl DriverSession for StubSession {
+        fn provider_name(&self) -> &str {
+            &self.provider
+        }
+
+        fn native_session_id(&self) -> Option<String> {
+            Some(format!("native-{}", self.provider))
+        }
+
+        fn current_model(&self) -> Option<String> {
+            self.model.clone()
+        }
+
+        fn capabilities(&self) -> DriverCapabilities {
+            DriverCapabilities::default()
+        }
+
+        async fn send_prompt(&self, _prompt: &str) -> Result<()> {
+            Ok(())
+        }
+
+        async fn interrupt(&self) -> Result<()> {
+            Ok(())
+        }
+
+        async fn respond_approval(
+            &self,
+            _request_id: &str,
+            _decision: ApprovalDecision,
+        ) -> Result<()> {
+            Ok(())
+        }
+
+        async fn set_model(&self, _model: &str) -> Result<()> {
+            Ok(())
+        }
+
+        async fn close(&self) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    struct StubFactory;
+
+    #[async_trait]
+    impl DriverFactory for StubFactory {
+        async fn start(
+            &self,
+            provider_name: &str,
+            _provider_cfg: &ProviderConfig,
+            opts: SessionStartOptions,
+        ) -> Result<(
+            Arc<dyn DriverSession>,
+            mpsc::UnboundedReceiver<RuntimeEvent>,
+        )> {
+            let (_tx, rx) = mpsc::unbounded_channel();
+            Ok((
+                Arc::new(StubSession {
+                    provider: provider_name.to_owned(),
+                    model: opts.model.or_else(|| Some("stub-model".to_owned())),
+                }),
+                rx,
+            ))
+        }
+    }
+
+    fn spawn_mock_herdr_server(
+        sock_path: &Path,
+        expected: usize,
+    ) -> tokio::task::JoinHandle<Vec<Value>> {
+        let listener = UnixListener::bind(sock_path).expect("bind mock herdr socket");
+        tokio::spawn(async move {
+            let mut msgs = Vec::with_capacity(expected);
+            for _ in 0..expected {
+                let (stream, _) = listener.accept().await.expect("accept");
+                let (reader, mut writer) = stream.into_split();
+                let mut line = String::new();
+                let mut buf = BufReader::new(reader);
+                buf.read_line(&mut line).await.expect("read line");
+                let val: Value = serde_json::from_str(line.trim()).expect("valid json");
+                let id = val["id"].as_str().unwrap_or("").to_owned();
+                let resp = json!({ "id": id, "result": { "type": "ok" } });
+                writer
+                    .write_all(format!("{resp}\n").as_bytes())
+                    .await
+                    .expect("write ok");
+                msgs.push(val);
+            }
+            msgs
+        })
+    }
+
+    fn short_test_socket_path(prefix: &str) -> PathBuf {
+        let short = uuid::Uuid::new_v4().simple().to_string();
+        PathBuf::from("/tmp").join(format!("{prefix}-{}.sock", &short[..8]))
+    }
+
+    #[tokio::test]
+    async fn tui_reports_working_blocked_working_idle_and_session_switches() {
+        let sock_path = short_test_socket_path("ua-tui");
+        // Expected RPCs:
+        // 1. prompt submit -> working
+        // 2. approval requested -> blocked
+        // 3. approval answered ('y') -> working
+        // 4. turn completed -> idle
+        // 5. /provider codex -> report_session (switch)
+        // 6. /provider codex -> report_metadata
+        // 7. /provider codex -> idle
+        // 8. /handoff claude -> report_session (handoff)
+        // 9. /handoff claude -> report_metadata
+        // 10. /handoff claude -> idle
+        // 11. release_and_shutdown -> release_agent
+        let server = spawn_mock_herdr_server(&sock_path, 11);
+
+        let config = Config::default();
+        let factory: Arc<dyn DriverFactory> = Arc::new(StubFactory);
+        let store = SessionStore::open_in_memory().expect("in-memory store");
+        let rec = store
+            .create_session("Test", "pi", Some("stub-model"), "/tmp", None)
+            .expect("create session");
+        let mut session_id = rec.id.clone();
+
+        let (_tx, rx) = mpsc::unbounded_channel();
+        let mut state = AppState::new(
+            "pi".to_owned(),
+            Some("stub-model".to_owned()),
+            ApprovalMode::Ask,
+            session_id.clone(),
+        );
+        let mut runtime = ActiveRuntime {
+            driver: Arc::new(StubSession {
+                provider: "pi".to_owned(),
+                model: Some("stub-model".to_owned()),
+            }),
+            events_rx: rx,
+            pending_handoff: None,
+            assistant_buf: String::new(),
+            herdr: HerdrReporter::from_config(HerdrConfig::new(&sock_path, "w1:p9")),
+            turn_blocked_by_error: false,
+        };
+
+        // 1. Submit prompt via Enter
+        state.input = "hello world".to_owned();
+        state.cursor = state.input.len();
+        handle_key_event(
+            KeyEvent::from(KeyCode::Enter),
+            &config,
+            &factory,
+            &store,
+            Path::new("/tmp"),
+            &mut session_id,
+            &mut state,
+            &mut runtime,
+        )
+        .await
+        .expect("submit prompt");
+
+        // 2. ApprovalRequested opens -> blocked
+        handle_runtime_event(
+            RuntimeEvent::ApprovalRequested(ApprovalRequest {
+                request_id: "req-1".to_owned(),
+                title: "Run shell command".to_owned(),
+                tool_name: Some("bash".to_owned()),
+                detail: Some("ls -la".to_owned()),
+                raw_input: None,
+                options: vec![ApprovalOption {
+                    id: "allow".to_owned(),
+                    label: "Allow once".to_owned(),
+                    kind: ApprovalOptionKind::AllowOnce,
+                }],
+            }),
+            &mut state,
+            &mut runtime,
+            &store,
+            &session_id,
+        );
+
+        // 3. Approve with 'y' -> working
+        handle_key_event(
+            KeyEvent::from(KeyCode::Char('y')),
+            &config,
+            &factory,
+            &store,
+            Path::new("/tmp"),
+            &mut session_id,
+            &mut state,
+            &mut runtime,
+        )
+        .await
+        .expect("approve");
+
+        // 4. TurnCompleted -> idle
+        handle_runtime_event(
+            RuntimeEvent::TurnCompleted {
+                stop_reason: StopReason::EndTurn,
+                usage: None,
+            },
+            &mut state,
+            &mut runtime,
+            &store,
+            &session_id,
+        );
+
+        // 5-7. /provider codex -> new session reported
+        let original_sid = session_id.clone();
+        handle_slash_command(
+            SlashCommand::SwitchProvider("codex".to_owned()),
+            &config,
+            &factory,
+            &store,
+            Path::new("/tmp"),
+            &mut session_id,
+            &mut state,
+            &mut runtime,
+        )
+        .await
+        .expect("switch provider");
+        let switched_sid = session_id.clone();
+        assert_ne!(original_sid, switched_sid);
+
+        // 8-10. /handoff claude -> keeps switched_sid, updates session & metadata
+        handle_slash_command(
+            SlashCommand::Handoff("claude".to_owned()),
+            &config,
+            &factory,
+            &store,
+            Path::new("/tmp"),
+            &mut session_id,
+            &mut state,
+            &mut runtime,
+        )
+        .await
+        .expect("handoff");
+        assert_eq!(session_id, switched_sid);
+
+        // 11. Shutdown releases pane
+        runtime.herdr.release_and_shutdown().await;
+
+        let msgs = server.await.expect("server join");
+        assert_eq!(msgs.len(), 11);
+
+        assert_eq!(msgs[0]["method"], "pane.report_agent");
+        assert_eq!(msgs[0]["params"]["state"], "working");
+        assert_eq!(msgs[0]["params"]["agent_session_id"], original_sid);
+
+        assert_eq!(msgs[1]["method"], "pane.report_agent");
+        assert_eq!(msgs[1]["params"]["state"], "blocked");
+        assert!(
+            msgs[1]["params"]["message"]
+                .as_str()
+                .unwrap_or("")
+                .contains("Run shell command")
+        );
+
+        assert_eq!(msgs[2]["method"], "pane.report_agent");
+        assert_eq!(msgs[2]["params"]["state"], "working");
+
+        assert_eq!(msgs[3]["method"], "pane.report_agent");
+        assert_eq!(msgs[3]["params"]["state"], "idle");
+
+        assert_eq!(msgs[4]["method"], "pane.report_agent_session");
+        assert_eq!(msgs[4]["params"]["agent_session_id"], switched_sid);
+        assert_eq!(msgs[4]["params"]["session_start_source"], "switch");
+
+        assert_eq!(msgs[5]["method"], "pane.report_metadata");
+        assert_eq!(msgs[5]["params"]["display_agent"], "uagent (codex)");
+
+        assert_eq!(msgs[6]["method"], "pane.report_agent");
+        assert_eq!(msgs[6]["params"]["state"], "idle");
+
+        assert_eq!(msgs[7]["method"], "pane.report_agent_session");
+        assert_eq!(msgs[7]["params"]["agent_session_id"], switched_sid);
+        assert_eq!(msgs[7]["params"]["session_start_source"], "handoff");
+
+        assert_eq!(msgs[8]["method"], "pane.report_metadata");
+        assert_eq!(msgs[8]["params"]["display_agent"], "uagent (claude)");
+
+        assert_eq!(msgs[9]["method"], "pane.report_agent");
+        assert_eq!(msgs[9]["params"]["state"], "idle");
+
+        assert_eq!(msgs[10]["method"], "pane.release_agent");
+
+        let _ = std::fs::remove_file(&sock_path);
+    }
+
+    #[tokio::test]
+    async fn fatal_and_rate_limit_errors_report_blocked_and_survive_error_turn_completion() {
+        let sock_path = short_test_socket_path("ua-err");
+        // Expected RPCs:
+        // 1. blocking rate limit -> blocked
+        // 2. fatal error -> blocked (TurnCompleted(Error) immediately after must NOT overwrite with idle)
+        // 3. normal TurnCompleted(EndTurn) -> idle
+        // 4. release_agent
+        let server = spawn_mock_herdr_server(&sock_path, 4);
+
+        let store = SessionStore::open_in_memory().expect("in-memory store");
+        let rec = store
+            .create_session("Test", "claude", None, "/tmp", None)
+            .expect("create session");
+        let (_tx, rx) = mpsc::unbounded_channel();
+        let mut state = AppState::new("claude".to_owned(), None, ApprovalMode::Ask, rec.id.clone());
+        let mut runtime = ActiveRuntime {
+            driver: Arc::new(StubSession {
+                provider: "claude".to_owned(),
+                model: None,
+            }),
+            events_rx: rx,
+            pending_handoff: None,
+            assistant_buf: String::new(),
+            herdr: HerdrReporter::from_config(HerdrConfig::new(&sock_path, "w1:p2")),
+            turn_blocked_by_error: false,
+        };
+
+        // Non-blocking warning must NOT emit blocked
+        handle_runtime_event(
+            RuntimeEvent::RateLimit(RateLimitInfo {
+                status: "allowed_warning".to_owned(),
+                limit_type: Some("five_hour".to_owned()),
+                resets_at: None,
+                message: None,
+            }),
+            &mut state,
+            &mut runtime,
+            &store,
+            &rec.id,
+        );
+
+        // 1. Blocking rate limit -> blocked
+        handle_runtime_event(
+            RuntimeEvent::RateLimit(RateLimitInfo {
+                status: "rejected".to_owned(),
+                limit_type: Some("five_hour".to_owned()),
+                resets_at: None,
+                message: Some("limit reached".to_owned()),
+            }),
+            &mut state,
+            &mut runtime,
+            &store,
+            &rec.id,
+        );
+
+        // 2. Fatal error -> blocked, followed by TurnCompleted(Error) which stays blocked
+        handle_runtime_event(
+            RuntimeEvent::Error {
+                message: "ACP process exited during turn".to_owned(),
+                fatal: true,
+            },
+            &mut state,
+            &mut runtime,
+            &store,
+            &rec.id,
+        );
+        handle_runtime_event(
+            RuntimeEvent::TurnCompleted {
+                stop_reason: StopReason::Error,
+                usage: None,
+            },
+            &mut state,
+            &mut runtime,
+            &store,
+            &rec.id,
+        );
+
+        // 3. Subsequent normal completion -> idle
+        handle_runtime_event(
+            RuntimeEvent::TurnCompleted {
+                stop_reason: StopReason::EndTurn,
+                usage: None,
+            },
+            &mut state,
+            &mut runtime,
+            &store,
+            &rec.id,
+        );
+
+        // 4. Release
+        runtime.herdr.release_and_shutdown().await;
+
+        let msgs = server.await.expect("server join");
+        assert_eq!(msgs.len(), 4);
+        assert_eq!(msgs[0]["params"]["state"], "blocked");
+        assert!(
+            msgs[0]["params"]["message"]
+                .as_str()
+                .unwrap_or("")
+                .contains("Rate limit")
+        );
+        assert_eq!(msgs[1]["params"]["state"], "blocked");
+        assert_eq!(
+            msgs[1]["params"]["message"],
+            "ACP process exited during turn"
+        );
+        assert_eq!(msgs[2]["params"]["state"], "idle");
+        assert_eq!(msgs[3]["method"], "pane.release_agent");
+
+        let _ = std::fs::remove_file(&sock_path);
+    }
 }

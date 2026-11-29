@@ -12,7 +12,7 @@
 
 ## Architecture
 
-- `crates/uagent-core` — XDG TOML config layering (`~/.config/uagent/config.toml` + `.uagent.toml`), canonical `RuntimeEvent` schema, `ProviderDriver` / `DriverSession` traits, SQLite `SessionStore`, and cross-provider `/handoff` synthesis.
+- `crates/uagent-core` — XDG TOML config layering (`~/.config/uagent/config.toml` + `.uagent.toml`), canonical `RuntimeEvent` schema, `ProviderDriver` / `DriverSession` traits, SQLite `SessionStore`, cross-provider `/handoff` synthesis, and native Herdr Unix-socket pane reporting (`herdr`).
 - `crates/uagent-drivers` — Four native protocol drivers:
   - `acp`: Agent Client Protocol JSON-RPC 2.0 (`agy acp`, `gemini --acp`, `opencode acp`, `uagent acp`, …)
   - `pi-rpc`: Pi JSONL RPC (`pi --mode rpc`)
@@ -31,4 +31,32 @@ cargo build --release
 ./target/release/uagent run -p "Reply with PONG" --provider codex --format stream-json
 ./target/release/uagent acp
 ./target/release/uagent
+```
+
+## Herdr Integration
+
+When `uagent` runs interactively inside a [Herdr](https://herdr.dev) terminal pane (`HERDR_ENV=1`, `HERDR_SOCKET_PATH`, and `HERDR_PANE_ID`), it automatically activates native pane-state reporting over Herdr's Unix domain socket (and is a zero-cost no-op outside Herdr):
+
+- **Lifecycle states (`pane.report_agent`)**:
+  - `idle` on startup and whenever a turn completes (`TurnCompleted`)
+  - `working` when a prompt starts or resumes after answering an approval prompt
+  - `blocked` when `ApprovalRequested` opens or on fatal / blocking rate-limit errors
+- **Session tracking & restart restore (`pane.report_agent_session`)**:
+  - Reports the `uagent` SQLite session ID and `resume_argv = ["uagent", "--resume", "<session_id>"]` on startup, `/resume`, `/provider`, `/handoff`, and `/clear`.
+  - Install `uagent` on your `PATH` (e.g. `cargo install --path crates/uagent-cli`) so Herdr's `session.resume_agents_on_restore` can relaunch `uagent --resume <id>` after server restarts.
+- **Provider/model sidebar metadata (`pane.report_metadata`)**:
+  - Updates `display_agent` (e.g. `uagent (pi)`) plus `$provider` / `$model` pane tokens live across `/provider`, `/handoff`, `/model`, and `/resume`.
+- **Clean handoff & exit (`pane.release_agent`)**:
+  - Releases pane authority cleanly on TUI exit.
+- **Child-process isolation**:
+  - Scrubs inherited `HERDR_*` variables from wrapped CLI subprocesses (`pi`, `claude`, `codex`, `opencode`, …) so their own Herdr hooks/plugins cannot fight `uagent` for the same pane.
+
+### Useful commands
+
+```bash
+# Check whether uagent sees an active Herdr pane and reachable socket
+uagent herdr status
+
+# Print an optional ~/.config/herdr/config.toml [[keys.command]] launcher snippet
+uagent herdr config-snippet
 ```

@@ -17,6 +17,10 @@ pub struct SpawnedProcess {
 
 /// Spawn a subprocess with piped stdin/stdout/stderr, `kill_on_drop(true)`,
 /// dedicated stdin writer task, and background stderr logger.
+///
+/// Conflicting `HERDR_*` pane variables are scrubbed from the child environment
+/// before applying explicit provider `env` overrides so wrapped CLIs (`pi`,
+/// `claude`, `codex`, `opencode`, …) never fight `uagent` for the same Herdr pane.
 pub fn spawn_line_process(
     provider_name: &str,
     program: &str,
@@ -31,6 +35,8 @@ pub fn spawn_line_process(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
+
+    uagent_core::herdr::scrub_herdr_env(&mut cmd);
 
     for (k, v) in env {
         cmd.env(k, v);
@@ -94,4 +100,63 @@ pub async fn shutdown_child(child: &Arc<Mutex<Child>>) {
     let mut guard = child.lock().await;
     let _ = guard.start_kill();
     let _ = tokio::time::timeout(std::time::Duration::from_secs(2), guard.wait()).await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn scrub_herdr_env_removes_herdr_pane_variables_from_child() {
+        let mut cmd = Command::new("sh");
+        cmd.arg("-c")
+            .arg(
+                r#"printf 'ENV=%s|SOCK=%s|PANE=%s|TAB=%s|WS=%s|SESS=%s|BIN=%s|KEEP=%s' \
+                "$HERDR_ENV" "$HERDR_SOCKET_PATH" "$HERDR_PANE_ID" "$HERDR_TAB_ID" \
+                "$HERDR_WORKSPACE_ID" "$HERDR_SESSION" "$HERDR_BIN_PATH" "$UAGENT_KEEP""#,
+            )
+            .env("HERDR_ENV", "1")
+            .env("HERDR_SOCKET_PATH", "/tmp/herdr.sock")
+            .env("HERDR_PANE_ID", "w1:p1")
+            .env("HERDR_TAB_ID", "w1:t1")
+            .env("HERDR_WORKSPACE_ID", "w1")
+            .env("HERDR_SESSION", "default")
+            .env("HERDR_BIN_PATH", "/usr/bin/herdr")
+            .env("UAGENT_KEEP", "yes");
+
+        uagent_core::herdr::scrub_herdr_env(&mut cmd);
+
+        let output = cmd.output().await.expect("run sh");
+        assert!(output.status.success());
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert_eq!(stdout, "ENV=|SOCK=|PANE=|TAB=|WS=|SESS=|BIN=|KEEP=yes");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn spawn_line_process_allows_explicit_provider_env_after_scrub() {
+        let mut env = BTreeMap::new();
+        env.insert("UAGENT_EXPLICIT".to_owned(), "ok".to_owned());
+        let mut spawned = spawn_line_process(
+            "test",
+            "sh",
+            &[
+                "-c".to_owned(),
+                r#"echo "ENV=${HERDR_ENV:-unset} EXPLICIT=${UAGENT_EXPLICIT:-unset}""#.to_owned(),
+            ],
+            Path::new("/tmp"),
+            &env,
+        )
+        .expect("spawn sh");
+
+        let mut line = String::new();
+        spawned
+            .stdout
+            .read_line(&mut line)
+            .await
+            .expect("read line");
+        assert_eq!(line.trim(), "ENV=unset EXPLICIT=ok");
+        shutdown_child(&spawned.child).await;
+    }
 }

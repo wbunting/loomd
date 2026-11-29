@@ -75,6 +75,9 @@ enum Commands {
     /// Inspect or manage persisted SQLite sessions.
     Sessions(SessionsArgs),
 
+    /// Inspect Herdr pane integration status or print launcher config snippets.
+    Herdr(HerdrArgs),
+
     /// Write a default TOML configuration file.
     Init {
         /// Print default TOML to stdout instead of writing to disk.
@@ -180,6 +183,24 @@ enum SessionAction {
     Delete { id: String },
 }
 
+#[derive(Debug, Args)]
+struct HerdrArgs {
+    #[command(subcommand)]
+    action: Option<HerdrAction>,
+
+    /// Output machine-readable JSON (for `status`).
+    #[arg(long, global = true)]
+    json: bool,
+}
+
+#[derive(Debug, Subcommand)]
+enum HerdrAction {
+    /// Inspect Herdr environment variables and probe the local Herdr socket.
+    Status,
+    /// Print an optional `~/.config/herdr/config.toml` launcher snippet for `uagent`.
+    ConfigSnippet,
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
@@ -266,6 +287,9 @@ async fn main() -> Result<()> {
         }
         Some(Commands::Sessions(args)) => {
             handle_sessions(&config, args)?;
+        }
+        Some(Commands::Herdr(args)) => {
+            handle_herdr(args).await?;
         }
         Some(Commands::Init { stdout, force }) => {
             let rendered = config.render_default_toml();
@@ -581,6 +605,70 @@ fn handle_sessions(config: &Config, args: SessionsArgs) -> Result<()> {
                 .with_context(|| format!("session not found: {id}"))?;
             store.delete_session(&sess.id)?;
             println!("Deleted session {}", sess.id);
+        }
+    }
+    Ok(())
+}
+
+async fn handle_herdr(args: HerdrArgs) -> Result<()> {
+    match args.action.unwrap_or(HerdrAction::Status) {
+        HerdrAction::Status => {
+            let detected = uagent_core::HerdrConfig::from_env();
+            let (active, reachable, error) = match &detected {
+                Some(cfg) => {
+                    match uagent_core::herdr::probe_socket(&cfg.socket_path, cfg.timeout).await {
+                        Ok(()) => (true, true, None),
+                        Err(err) => (true, false, Some(err.to_string())),
+                    }
+                }
+                None => (false, false, None),
+            };
+
+            if args.json {
+                let payload = json!({
+                    "active": active,
+                    "socket_reachable": reachable,
+                    "pane_id": detected.as_ref().map(|c| &c.pane_id),
+                    "socket_path": detected.as_ref().map(|c| c.socket_path.display().to_string()),
+                    "source": uagent_core::herdr::HERDR_SOURCE,
+                    "agent": uagent_core::herdr::HERDR_AGENT,
+                    "error": error,
+                });
+                println!("{}", serde_json::to_string_pretty(&payload)?);
+            } else if let Some(cfg) = detected {
+                println!("Herdr integration: active");
+                println!("  pane_id: {}", cfg.pane_id);
+                println!("  socket:  {}", cfg.socket_path.display());
+                println!("  source:  {}", cfg.source);
+                println!("  agent:   {}", cfg.agent);
+                if reachable {
+                    println!("  status:  reachable");
+                } else {
+                    println!(
+                        "  status:  unreachable ({})",
+                        error.as_deref().unwrap_or("unknown error")
+                    );
+                }
+            } else {
+                println!("Herdr integration: inactive (no-op outside a Herdr pane)");
+                println!("  Requires HERDR_ENV=1, HERDR_SOCKET_PATH, and HERDR_PANE_ID.");
+            }
+        }
+        HerdrAction::ConfigSnippet => {
+            print!(
+                r#"# Optional ~/.config/herdr/config.toml launcher binding for uagent
+#
+# Pane state reporting (working/blocked/idle), session resume metadata, and
+# provider display labels activate automatically whenever uagent runs inside a
+# Herdr pane — no Herdr config changes are required.
+#
+# To launch uagent on demand in a Herdr pane with a keybinding, add:
+[[keys.command]]
+key = "prefix+u"
+type = "pane"
+command = "uagent"
+"#
+            );
         }
     }
     Ok(())

@@ -15,3 +15,8 @@ tokio.workspace = true
 tracing.workspace = true
 uagent-core.workspace = true
 uagent-drivers.workspace = true
+
+[dev-dependencies]
+async-trait.workspace = true
+serde_json.workspace = true
+uuid.workspace = true
