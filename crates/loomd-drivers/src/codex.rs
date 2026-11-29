@@ -5,8 +5,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use async_trait::async_trait;
 use loomd_core::{
     ApprovalDecision, ApprovalMode, ApprovalOption, ApprovalOptionKind, ApprovalRequest, CoreError,
-    DriverCapabilities, DriverSession, ProviderConfig, ProviderDriver, Result, RuntimeEvent,
-    SessionStartOptions, StopReason, ToolCallStatus,
+    DriverCapabilities, DriverSession, McpServerSpec, ProviderConfig, ProviderDriver, Result,
+    RuntimeEvent, SessionStartOptions, StopReason, ToolCallStatus,
 };
 use serde_json::{Value, json};
 use tokio::io::AsyncBufReadExt;
@@ -27,6 +27,7 @@ pub struct CodexSession {
     thread_id: RwLock<Option<String>>,
     active_turn_id: Arc<RwLock<Option<String>>>,
     current_model: RwLock<Option<String>>,
+    pending_system_context: Mutex<Option<String>>,
     next_id: AtomicU64,
     stdin_tx: mpsc::UnboundedSender<String>,
     pending_rpc: CodexPendingMap,
@@ -81,6 +82,16 @@ impl ProviderDriver for CodexDriver {
         let mut args = provider_cfg.command[1..].to_vec();
         if args.is_empty() {
             args.push("app-server".to_owned());
+        }
+        // Inject stdio MCP servers via Codex's `-c mcp_servers.<name>=...` config override.
+        let mut mcp_prefix_args = Vec::new();
+        for srv in &opts.mcp_servers {
+            mcp_prefix_args.push("-c".to_owned());
+            mcp_prefix_args.push(format_codex_mcp_override(srv));
+        }
+        if !mcp_prefix_args.is_empty() {
+            mcp_prefix_args.extend(args);
+            args = mcp_prefix_args;
         }
 
         let spawned = spawn_line_process(
@@ -170,6 +181,7 @@ impl ProviderDriver for CodexDriver {
             thread_id: RwLock::new(None),
             active_turn_id,
             current_model: RwLock::new(opts.model.clone()),
+            pending_system_context: Mutex::new(opts.system_context.clone()),
             next_id: AtomicU64::new(1),
             stdin_tx: spawned.stdin_tx,
             pending_rpc,
@@ -282,9 +294,16 @@ impl DriverSession for CodexSession {
                 message: "codex thread not initialized".to_owned(),
             })?;
 
+        let effective_prompt = match self.pending_system_context.lock().await.take() {
+            Some(ctx) if !ctx.trim().is_empty() => {
+                format!("<loomd_context>\n{ctx}\n</loomd_context>\n\n{prompt}")
+            }
+            _ => prompt.to_owned(),
+        };
+
         let mut params = json!({
             "threadId": tid,
-            "input": [{ "type": "text", "text": prompt }]
+            "input": [{ "type": "text", "text": effective_prompt }]
         });
         if let Some(model) = self.current_model.read().await.clone()
             && let Some(obj) = params.as_object_mut()
@@ -525,4 +544,42 @@ async fn handle_codex_notification(
         }
         _ => {}
     }
+}
+
+fn format_codex_mcp_override(srv: &McpServerSpec) -> String {
+    let safe_name: String = srv
+        .name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let args_toml: Vec<String> = srv.args.iter().map(|a| toml_quote(a)).collect();
+    let env_toml: Vec<String> = srv
+        .env
+        .iter()
+        .map(|(k, v)| format!("{}={}", toml_quote(k), toml_quote(v)))
+        .collect();
+    let mut fields = vec![
+        format!("command={}", toml_quote(&srv.command)),
+        format!("args=[{}]", args_toml.join(",")),
+    ];
+    if !env_toml.is_empty() {
+        fields.push(format!("env={{{}}}", env_toml.join(",")));
+    }
+    format!("mcp_servers.{safe_name}={{{}}}", fields.join(","))
+}
+
+fn toml_quote(s: &str) -> String {
+    let escaped = s
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('\n', "\\n")
+        .replace('\r', "\\r")
+        .replace('\t', "\\t");
+    format!("\"{escaped}\"")
 }

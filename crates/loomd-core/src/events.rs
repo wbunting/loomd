@@ -127,6 +127,59 @@ pub struct ProviderHealth {
     pub description: Option<String>,
 }
 
+/// Placement hint for an extension UI widget in the terminal frontend.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UiWidgetPlacement {
+    #[default]
+    AboveEditor,
+    BelowEditor,
+}
+
+/// Interactive dialog type requested by Pi RPC or a bridged Pi extension.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UiDialogKind {
+    Confirm,
+    Select,
+    Input,
+    Editor,
+}
+
+/// Interactive UI dialog request emitted by Pi RPC or a bridged Pi extension.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UiDialogRequest {
+    pub request_id: String,
+    pub kind: UiDialogKind,
+    pub title: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub options: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub placeholder: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub prefill: Option<String>,
+}
+
+/// User response to a `UiDialogRequest`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "response", rename_all = "snake_case")]
+pub enum UiDialogResponse {
+    Confirmed { confirmed: bool },
+    Value { value: String },
+    Cancelled,
+}
+
+/// Slash command advertised by a provider (e.g. Pi RPC `get_commands`) or extension bridge.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SlashCommandInfo {
+    pub name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    pub source: String,
+}
+
 /// Canonical streaming event emitted by all `ProviderDriver` implementations.
 ///
 /// Serializes as clean NDJSON (`{"type":"text_delta","text":"..."}`) for headless
@@ -165,6 +218,29 @@ pub enum RuntimeEvent {
         level: String,
         message: String,
     },
+    /// Status badge set or cleared by Pi RPC or a bridged Pi extension (`ctx.ui.setStatus`).
+    UiStatus {
+        key: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        text: Option<String>,
+    },
+    /// Text widget block set or cleared above/below the composer (`ctx.ui.setWidget`).
+    UiWidget {
+        key: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        lines: Option<Vec<String>>,
+        placement: UiWidgetPlacement,
+    },
+    /// Terminal title update (`ctx.ui.setTitle`).
+    UiTitle {
+        title: String,
+    },
+    /// Prefill text into the interactive editor (`ctx.ui.setEditorText`).
+    SetEditorText {
+        text: String,
+    },
+    /// Interactive UI dialog (`select`, `input`, `editor`, or non-approval `confirm`).
+    UiDialogRequested(UiDialogRequest),
     TurnCompleted {
         stop_reason: StopReason,
         #[serde(skip_serializing_if = "Option::is_none")]

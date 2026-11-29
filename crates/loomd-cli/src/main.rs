@@ -7,9 +7,12 @@ use clap::{Args, Parser, Subcommand, ValueEnum};
 use loomd_acp_server::{AcpServerOptions, serve_stdio};
 use loomd_core::{
     ApprovalDecision, ApprovalMode, Config, DriverFactory, RuntimeEvent, SessionStartOptions,
-    SessionStore, StopReason,
+    SessionStore, StopReason, UiDialogResponse,
 };
 use loomd_drivers::{DefaultDriverFactory, check_providers_health};
+use loomd_pi_compat::{
+    ExpandedInput, PiCompatRegistry, extension_tier_counts, run_mcp_bridge_stdio,
+};
 use loomd_tui::{TuiLaunchOptions, run_tui};
 use serde_json::json;
 
@@ -77,6 +80,25 @@ enum Commands {
 
     /// Inspect Herdr pane integration status or print launcher config snippets.
     Herdr(HerdrArgs),
+
+    /// Inspect discovered Pi packages, skills, prompt templates, themes, and extensions.
+    #[command(alias = "ext")]
+    Extensions {
+        /// Output machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Internal stdio MCP proxy bridging Pi extension tools to non-Pi harnesses.
+    #[command(hide = true)]
+    McpBridge {
+        /// Loopback HTTP URL of the active Pi bridge MCP endpoint.
+        #[arg(long, env = "LOOMD_MCP_BRIDGE_URL")]
+        url: String,
+        /// Per-session bearer token for the loopback MCP endpoint.
+        #[arg(long, env = "LOOMD_MCP_BRIDGE_TOKEN")]
+        token: String,
+    },
 
     /// Write a default TOML configuration file.
     Init {
@@ -291,6 +313,12 @@ async fn main() -> Result<()> {
         Some(Commands::Herdr(args)) => {
             handle_herdr(args).await?;
         }
+        Some(Commands::Extensions { json: as_json }) => {
+            handle_extensions(&config, &cwd, as_json)?;
+        }
+        Some(Commands::McpBridge { url, token }) => {
+            run_mcp_bridge_stdio(&url, &token).await?;
+        }
         Some(Commands::Init { stdout, force }) => {
             let rendered = config.render_default_toml();
             if stdout {
@@ -387,30 +415,53 @@ async fn run_headless(
         (rec.id, provider, None, None)
     };
 
+    let pi_compat = PiCompatRegistry::load(&config.pi_compat, cwd);
     let provider_cfg = config.provider(&target_provider)?;
     let model = args
         .model
         .or_else(|| provider_cfg.model.clone())
         .or_else(|| config.defaults.model.clone());
 
+    let mut start_opts = SessionStartOptions::new(
+        target_provider.clone(),
+        cwd.to_path_buf(),
+        approval,
+        model.clone(),
+        resume_native_id,
+    );
+    let bridge = pi_compat
+        .prepare_session(&config.pi_compat, provider_cfg.driver, &mut start_opts)
+        .await
+        .map(|(b, _rx)| b);
+
     let (driver, mut events_rx) = factory
-        .start(
-            &target_provider,
-            provider_cfg,
-            SessionStartOptions {
-                provider_name: target_provider.clone(),
-                cwd: cwd.to_path_buf(),
-                approval,
-                model: model.clone(),
-                resume_native_id,
-            },
-        )
+        .start(&target_provider, provider_cfg, start_opts)
         .await?;
 
-    let effective_prompt = match handoff_prefix {
-        Some(ctx) => format!("{ctx}\n\n{prompt}"),
+    let mut expanded_prompt = match pi_compat.expand_slash_input(&prompt) {
+        Some(
+            ExpandedInput::Skill { expanded, .. }
+            | ExpandedInput::PromptTemplate { expanded, .. },
+        ) => expanded,
         None => prompt.clone(),
     };
+    let mut bridge_ctx = None;
+    if let Some(ref b) = bridge
+        && let Ok(res) = b.before_prompt(&expanded_prompt).await
+    {
+        expanded_prompt = res.prompt;
+        bridge_ctx = res.injected_context;
+    }
+
+    let mut sections = Vec::new();
+    if let Some(ctx) = handoff_prefix {
+        sections.push(ctx);
+    }
+    if let Some(ctx) = bridge_ctx {
+        sections.push(format!("<pi_extension_context>\n{ctx}\n</pi_extension_context>"));
+    }
+    sections.push(expanded_prompt);
+    let effective_prompt = sections.join("\n\n");
 
     store.append_message(
         &session_id,
@@ -500,7 +551,17 @@ async fn run_headless(
                 }
                 break;
             }
-            RuntimeEvent::Notice { .. } | RuntimeEvent::ProviderExtension { .. } => {}
+            RuntimeEvent::UiDialogRequested(dlg) => {
+                let _ = driver
+                    .respond_ui_dialog(&dlg.request_id, UiDialogResponse::Cancelled)
+                    .await;
+            }
+            RuntimeEvent::Notice { .. }
+            | RuntimeEvent::UiStatus { .. }
+            | RuntimeEvent::UiWidget { .. }
+            | RuntimeEvent::UiTitle { .. }
+            | RuntimeEvent::SetEditorText { .. }
+            | RuntimeEvent::ProviderExtension { .. } => {}
         }
     }
 
@@ -523,6 +584,9 @@ async fn run_headless(
         final_native_id.as_deref(),
     );
 
+    if let Some(ref b) = bridge {
+        b.shutdown().await;
+    }
     let _ = driver.close().await;
 
     match args.format {
@@ -669,6 +733,105 @@ type = "pane"
 command = "loomd"
 "#
             );
+        }
+    }
+    Ok(())
+}
+
+fn handle_extensions(config: &Config, cwd: &Path, as_json: bool) -> Result<()> {
+    let reg = PiCompatRegistry::load(&config.pi_compat, cwd);
+    let bridgeable: Vec<String> = reg
+        .bridgeable_extensions(&config.pi_compat)
+        .into_iter()
+        .map(|e| e.name.clone())
+        .collect();
+    let active_theme = reg
+        .resolve_theme(&config.tui.theme)
+        .map_or_else(|| "default".to_owned(), |t| t.name.clone());
+
+    if as_json {
+        let payload = json!({
+            "enabled": config.pi_compat.enabled,
+            "ts_bridge_mode": config.pi_compat.ts_bridge,
+            "mcp_tool_bridge": config.pi_compat.mcp_tool_bridge,
+            "trust_project_pi": config.pi_compat.trust_project_pi,
+            "active_theme": active_theme,
+            "bridgeable_for_non_pi": bridgeable,
+            "registry": reg,
+        });
+        println!("{}", serde_json::to_string_pretty(&payload)?);
+        return Ok(());
+    }
+
+    println!(
+        "Pi compatibility: {} (ts_bridge={}, mcp_tool_bridge={}, active_theme={})",
+        if config.pi_compat.enabled {
+            "enabled"
+        } else {
+            "disabled"
+        },
+        config.pi_compat.ts_bridge,
+        config.pi_compat.mcp_tool_bridge,
+        active_theme
+    );
+    if let Some(ref dir) = reg.pi_agent_dir {
+        println!("Pi agent dir:     {}", dir.display());
+    }
+
+    println!("\nPackages ({}):", reg.packages.len());
+    for pkg in &reg.packages {
+        println!("  - {:24} ({})", pkg.name, pkg.source);
+    }
+
+    println!("\nSkills ({}):", reg.skills.len());
+    for s in &reg.skills {
+        let desc: String = s.description.chars().take(72).collect();
+        println!("  - /skill:{:<22} [{}] {}", s.name, s.source, desc);
+    }
+
+    println!("\nPrompt Templates ({}):", reg.prompts.len());
+    for p in &reg.prompts {
+        let desc: String = p.description.chars().take(72).collect();
+        println!("  - /{:<28} [{}] {}", p.name, p.source, desc);
+    }
+
+    println!("\nThemes ({}):", reg.themes.len());
+    for t in &reg.themes {
+        let marker = if t.name == active_theme { "*" } else { " " };
+        println!("  {marker} {:28} [{}]", t.name, t.source);
+    }
+
+    let counts = extension_tier_counts(&reg.extensions);
+    let summary: Vec<String> = counts.into_iter().map(|(k, v)| format!("{k}:{v}")).collect();
+    println!(
+        "\nExtensions ({}{}):",
+        reg.extensions.len(),
+        if summary.is_empty() {
+            String::new()
+        } else {
+            format!(" — {}", summary.join(", "))
+        }
+    );
+    for ext in &reg.extensions {
+        let bridged = if bridgeable.iter().any(|b| b == &ext.name) {
+            " [bridged]"
+        } else {
+            ""
+        };
+        println!(
+            "  - {:<10} {:<24} ({}){} — {}",
+            ext.compatibility.as_str(),
+            ext.name,
+            ext.source,
+            bridged,
+            ext.reason
+        );
+    }
+
+    if !reg.diagnostics.is_empty() {
+        println!("\nDiagnostics:");
+        for d in &reg.diagnostics {
+            println!("  ! {d}");
         }
     }
     Ok(())

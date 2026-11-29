@@ -2,6 +2,7 @@
 resolver = "3"
 members = [
     "crates/loomd-core",
+    "crates/loomd-pi-compat",
     "crates/loomd-drivers",
     "crates/loomd-acp-server",
     "crates/loomd-tui",
@@ -51,6 +52,7 @@ uuid = { version = "1.16", features = ["v4", "serde"] }
 which = "7.0"
 
 loomd-core = { path = "crates/loomd-core" }
+loomd-pi-compat = { path = "crates/loomd-pi-compat" }
 loomd-drivers = { path = "crates/loomd-drivers" }
 loomd-acp-server = { path = "crates/loomd-acp-server" }
 loomd-tui = { path = "crates/loomd-tui" }

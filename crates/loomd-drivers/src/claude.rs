@@ -1,11 +1,13 @@
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use async_trait::async_trait;
 use loomd_core::{
     ApprovalDecision, ApprovalMode, ApprovalOption, ApprovalOptionKind, ApprovalRequest, CoreError,
-    DriverCapabilities, DriverSession, ProviderConfig, ProviderDriver, RateLimitInfo, Result,
-    RuntimeEvent, SessionStartOptions, StopReason, ToolCallStatus, UsageStats,
+    DriverCapabilities, DriverSession, McpServerSpec, ProviderConfig, ProviderDriver,
+    RateLimitInfo, Result, RuntimeEvent, SessionStartOptions, StopReason, ToolCallStatus,
+    UsageStats,
 };
 use serde_json::{Value, json};
 use tokio::io::AsyncBufReadExt;
@@ -25,6 +27,15 @@ pub struct ClaudeSession {
     stdin_tx: mpsc::UnboundedSender<String>,
     pending_tool_inputs: Arc<Mutex<HashMap<String, Value>>>,
     child: Arc<Mutex<Child>>,
+    mcp_config_path: Option<PathBuf>,
+}
+
+impl Drop for ClaudeSession {
+    fn drop(&mut self) {
+        if let Some(ref p) = self.mcp_config_path {
+            let _ = std::fs::remove_file(p);
+        }
+    }
 }
 
 #[async_trait]
@@ -63,6 +74,20 @@ impl ProviderDriver for ClaudeDriver {
         if let Some(ref resume_id) = opts.resume_native_id {
             ensure_flag_val(&mut args, "--resume", resume_id);
         }
+        if let Some(ref sys_ctx) = opts.system_context
+            && !sys_ctx.trim().is_empty()
+        {
+            args.push("--append-system-prompt".to_owned());
+            args.push(sys_ctx.clone());
+        }
+        let mcp_config_path = if opts.mcp_servers.is_empty() {
+            None
+        } else {
+            let path = write_claude_mcp_config(&opts.mcp_servers)?;
+            args.push("--mcp-config".to_owned());
+            args.push(path.to_string_lossy().into_owned());
+            Some(path)
+        };
 
         let spawned = spawn_line_process(
             &opts.provider_name,
@@ -313,6 +338,7 @@ impl ProviderDriver for ClaudeDriver {
             stdin_tx: spawned.stdin_tx,
             pending_tool_inputs,
             child: spawned.child,
+            mcp_config_path,
         });
 
         Ok((session, events_rx))
@@ -435,6 +461,9 @@ impl DriverSession for ClaudeSession {
 
     async fn close(&self) -> Result<()> {
         shutdown_child(&self.child).await;
+        if let Some(ref p) = self.mcp_config_path {
+            let _ = std::fs::remove_file(p);
+        }
         Ok(())
     }
 }
@@ -527,4 +556,25 @@ fn ensure_flag_val(args: &mut Vec<String>, flag: &str, val: &str) {
         args.push(flag.to_owned());
         args.push(val.to_owned());
     }
+}
+
+fn write_claude_mcp_config(servers: &[McpServerSpec]) -> Result<PathBuf> {
+    let mut map = serde_json::Map::new();
+    for srv in servers {
+        map.insert(
+            srv.name.clone(),
+            json!({
+                "command": srv.command,
+                "args": srv.args,
+                "env": srv.env,
+            }),
+        );
+    }
+    let path = std::env::temp_dir().join(format!(
+        "loomd-claude-mcp-{}.json",
+        uuid::Uuid::new_v4().simple()
+    ));
+    let payload = json!({ "mcpServers": map });
+    std::fs::write(&path, payload.to_string())?;
+    Ok(path)
 }

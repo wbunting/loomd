@@ -22,4 +22,5 @@ tracing-subscriber.workspace = true
 loomd-acp-server.workspace = true
 loomd-core.workspace = true
 loomd-drivers.workspace = true
+loomd-pi-compat.workspace = true
 loomd-tui.workspace = true

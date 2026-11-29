@@ -5,8 +5,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use async_trait::async_trait;
 use loomd_core::{
     ApprovalDecision, ApprovalMode, ApprovalOption, ApprovalOptionKind, ApprovalRequest, CoreError,
-    DriverCapabilities, DriverSession, ModelInfo, ProviderConfig, ProviderDriver, Result,
-    RuntimeEvent, SessionStartOptions, StopReason, ToolCallStatus,
+    DriverCapabilities, DriverSession, McpServerSpec, ModelInfo, ProviderConfig, ProviderDriver,
+    Result, RuntimeEvent, SessionStartOptions, StopReason, ToolCallStatus,
 };
 use serde_json::{Value, json};
 use tokio::io::AsyncBufReadExt;
@@ -35,6 +35,7 @@ pub struct AcpSession {
     current_model: RwLock<Option<String>>,
     available_models: RwLock<Vec<ModelInfo>>,
     model_config_id: RwLock<Option<String>>,
+    pending_system_context: Mutex<Option<String>>,
     next_id: AtomicU64,
     stdin_tx: mpsc::UnboundedSender<String>,
     pending_rpc: RpcPendingMap,
@@ -194,6 +195,7 @@ impl ProviderDriver for AcpDriver {
             current_model: RwLock::new(opts.model.clone()),
             available_models: RwLock::new(Vec::new()),
             model_config_id: RwLock::new(None),
+            pending_system_context: Mutex::new(opts.system_context.clone()),
             next_id: AtomicU64::new(1),
             stdin_tx: spawned.stdin_tx,
             pending_rpc,
@@ -223,6 +225,7 @@ impl ProviderDriver for AcpDriver {
             .unwrap_or(false);
 
         let cwd_str = opts.cwd.to_string_lossy().into_owned();
+        let mcp_servers_json = format_acp_mcp_servers(&opts.mcp_servers);
 
         // 2. Resume via `session/load` if requested & supported, else `session/new`
         let session_result = if let Some(ref resume_id) = opts.resume_native_id
@@ -234,7 +237,7 @@ impl ProviderDriver for AcpDriver {
                     json!({
                         "sessionId": resume_id,
                         "cwd": cwd_str,
-                        "mcpServers": []
+                        "mcpServers": mcp_servers_json
                     }),
                 )
                 .await
@@ -253,7 +256,7 @@ impl ProviderDriver for AcpDriver {
                             "session/new",
                             json!({
                                 "cwd": cwd_str,
-                                "mcpServers": []
+                                "mcpServers": mcp_servers_json
                             }),
                         )
                         .await?
@@ -265,7 +268,7 @@ impl ProviderDriver for AcpDriver {
                     "session/new",
                     json!({
                         "cwd": cwd_str,
-                        "mcpServers": []
+                        "mcpServers": mcp_servers_json
                     }),
                 )
                 .await?
@@ -344,6 +347,13 @@ impl DriverSession for AcpSession {
         let (tx, rx) = oneshot::channel();
         self.pending_rpc.lock().await.insert(id, tx);
 
+        let effective_prompt = match self.pending_system_context.lock().await.take() {
+            Some(ctx) if !ctx.trim().is_empty() => {
+                format!("<loomd_context>\n{ctx}\n</loomd_context>\n\n{prompt}")
+            }
+            _ => prompt.to_owned(),
+        };
+
         let payload = json!({
             "jsonrpc": "2.0",
             "id": id,
@@ -351,7 +361,7 @@ impl DriverSession for AcpSession {
             "params": {
                 "sessionId": sid,
                 "prompt": [
-                    { "type": "text", "text": prompt }
+                    { "type": "text", "text": effective_prompt }
                 ]
             }
         });
@@ -770,6 +780,25 @@ fn is_edit_or_read_kind(kind: Option<&str>) -> bool {
         kind.map(str::to_ascii_lowercase).as_deref(),
         Some("read" | "edit" | "write" | "search" | "fetch" | "think")
     )
+}
+
+fn format_acp_mcp_servers(servers: &[McpServerSpec]) -> Vec<Value> {
+    servers
+        .iter()
+        .map(|srv| {
+            let env_arr: Vec<Value> = srv
+                .env
+                .iter()
+                .map(|(k, v)| json!({ "name": k, "value": v }))
+                .collect();
+            json!({
+                "name": srv.name,
+                "command": srv.command,
+                "args": srv.args,
+                "env": env_arr
+            })
+        })
+        .collect()
 }
 
 fn extract_acp_models(session_result: &Value) -> (Option<String>, Option<String>, Vec<ModelInfo>) {

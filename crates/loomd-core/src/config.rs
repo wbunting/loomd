@@ -134,11 +134,129 @@ impl ProviderConfig {
     }
 }
 
+/// TUI display settings in `config.toml`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TuiConfig {
+    /// Theme name: `"auto"` (follow `~/.pi/agent/settings.json`), `"default"`, or a Pi theme name.
+    pub theme: String,
+}
+
+impl Default for TuiConfig {
+    fn default() -> Self {
+        Self {
+            theme: "auto".to_owned(),
+        }
+    }
+}
+
+/// Execution policy for bridging portable TypeScript Pi extensions onto non-Pi harnesses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum TsBridgeMode {
+    /// Never spawn the JS/TS extension compatibility bridge.
+    Off,
+    /// Automatically bridge discovered `.ts`/`.js` extensions classified as portable (excluding disabled).
+    #[default]
+    Portable,
+    /// Only bridge extensions explicitly listed in `enabled_extensions`.
+    Allowlist,
+}
+
+impl TsBridgeMode {
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Portable => "portable",
+            Self::Allowlist => "allowlist",
+        }
+    }
+}
+
+impl std::fmt::Display for TsBridgeMode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Configuration for Pi extension, skill, prompt template, and theme compatibility.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PiCompatConfig {
+    /// Master switch for Pi resource discovery and compatibility bridging.
+    pub enabled: bool,
+    /// Auto-discover resources from `~/.pi/agent/` (or `PI_CODING_AGENT_DIR`).
+    pub discover_pi_dir: bool,
+    /// Optional explicit override for the Pi agent directory (defaults to `~/.pi/agent`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pi_agent_dir: Option<PathBuf>,
+    /// Allow loading repo-local `.pi/` resources (prompts, skills, themes, extensions).
+    /// Disabled by default for safety, matching Pi's project trust model.
+    pub trust_project_pi: bool,
+    /// Discover and inject Agent Skills (`SKILL.md`) + `/skill:<name>`.
+    pub skills: bool,
+    /// Discover and expand Pi Markdown prompt templates (`prompts/*.md`).
+    pub prompts: bool,
+    /// Discover and load Pi JSON themes (`themes/*.json`) in `loomd-tui`.
+    pub themes: bool,
+    /// Bridging mode for portable TypeScript/JavaScript Pi extensions on non-Pi harnesses.
+    pub ts_bridge: TsBridgeMode,
+    /// Expose `pi.registerTool(...)` tools via a local MCP bridge on non-Pi harnesses.
+    pub mcp_tool_bridge: bool,
+    /// Additional Pi package directories to discover.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extra_packages: Vec<PathBuf>,
+    /// Additional skill directories or `SKILL.md` files.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extra_skills: Vec<PathBuf>,
+    /// Additional prompt template directories or `.md` files.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extra_prompts: Vec<PathBuf>,
+    /// Additional theme directories or `.json` files.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extra_themes: Vec<PathBuf>,
+    /// Additional extension files or directories.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extra_extensions: Vec<PathBuf>,
+    /// Explicit extension allowlist (names or file stems) used in `allowlist` mode or to force-enable `partial` extensions.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub enabled_extensions: Vec<String>,
+    /// Extension names or file stems to skip in the non-Pi bridge.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub disabled_extensions: Vec<String>,
+}
+
+impl Default for PiCompatConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            discover_pi_dir: true,
+            pi_agent_dir: None,
+            trust_project_pi: false,
+            skills: true,
+            prompts: true,
+            themes: true,
+            ts_bridge: TsBridgeMode::Portable,
+            mcp_tool_bridge: true,
+            extra_packages: Vec::new(),
+            extra_skills: Vec::new(),
+            extra_prompts: Vec::new(),
+            extra_themes: Vec::new(),
+            extra_extensions: Vec::new(),
+            enabled_extensions: Vec::new(),
+            disabled_extensions: vec!["herdr-agent-state".to_owned()],
+        }
+    }
+}
+
 /// Top-level `loomd` TOML configuration.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
     pub defaults: DefaultsConfig,
+    pub tui: TuiConfig,
+    pub pi_compat: PiCompatConfig,
     pub providers: BTreeMap<String, ProviderConfig>,
 }
 
@@ -214,6 +332,8 @@ impl Default for Config {
 
         Self {
             defaults: DefaultsConfig::default(),
+            tui: TuiConfig::default(),
+            pi_compat: PiCompatConfig::default(),
             providers,
         }
     }
@@ -223,7 +343,34 @@ impl Default for Config {
 #[derive(Debug, Default, Deserialize)]
 struct PartialConfig {
     defaults: Option<PartialDefaults>,
+    tui: Option<PartialTuiConfig>,
+    pi_compat: Option<PartialPiCompatConfig>,
     providers: Option<BTreeMap<String, ProviderConfig>>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct PartialTuiConfig {
+    theme: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct PartialPiCompatConfig {
+    enabled: Option<bool>,
+    discover_pi_dir: Option<bool>,
+    pi_agent_dir: Option<PathBuf>,
+    trust_project_pi: Option<bool>,
+    skills: Option<bool>,
+    prompts: Option<bool>,
+    themes: Option<bool>,
+    ts_bridge: Option<TsBridgeMode>,
+    mcp_tool_bridge: Option<bool>,
+    extra_packages: Option<Vec<PathBuf>>,
+    extra_skills: Option<Vec<PathBuf>>,
+    extra_prompts: Option<Vec<PathBuf>>,
+    extra_themes: Option<Vec<PathBuf>>,
+    extra_extensions: Option<Vec<PathBuf>>,
+    enabled_extensions: Option<Vec<String>>,
+    disabled_extensions: Option<Vec<String>>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -309,6 +456,63 @@ impl Config {
             }
             if defaults.store.is_some() {
                 self.defaults.store = defaults.store;
+            }
+        }
+
+        if let Some(tui) = partial.tui
+            && let Some(theme) = tui.theme
+        {
+            self.tui.theme = theme;
+        }
+
+        if let Some(pi) = partial.pi_compat {
+            if let Some(enabled) = pi.enabled {
+                self.pi_compat.enabled = enabled;
+            }
+            if let Some(discover) = pi.discover_pi_dir {
+                self.pi_compat.discover_pi_dir = discover;
+            }
+            if pi.pi_agent_dir.is_some() {
+                self.pi_compat.pi_agent_dir = pi.pi_agent_dir;
+            }
+            if let Some(trust) = pi.trust_project_pi {
+                self.pi_compat.trust_project_pi = trust;
+            }
+            if let Some(skills) = pi.skills {
+                self.pi_compat.skills = skills;
+            }
+            if let Some(prompts) = pi.prompts {
+                self.pi_compat.prompts = prompts;
+            }
+            if let Some(themes) = pi.themes {
+                self.pi_compat.themes = themes;
+            }
+            if let Some(ts_bridge) = pi.ts_bridge {
+                self.pi_compat.ts_bridge = ts_bridge;
+            }
+            if let Some(mcp_tool_bridge) = pi.mcp_tool_bridge {
+                self.pi_compat.mcp_tool_bridge = mcp_tool_bridge;
+            }
+            if let Some(extra) = pi.extra_packages {
+                self.pi_compat.extra_packages = extra;
+            }
+            if let Some(extra) = pi.extra_skills {
+                self.pi_compat.extra_skills = extra;
+            }
+            if let Some(extra) = pi.extra_prompts {
+                self.pi_compat.extra_prompts = extra;
+            }
+            if let Some(extra) = pi.extra_themes {
+                self.pi_compat.extra_themes = extra;
+            }
+            if let Some(extra) = pi.extra_extensions {
+                self.pi_compat.extra_extensions = extra;
+            }
+            if let Some(enabled) = pi.enabled_extensions {
+                self.pi_compat.enabled_extensions = enabled;
+            }
+            if let Some(disabled) = pi.disabled_extensions {
+                self.pi_compat.disabled_extensions = disabled;
             }
         }
 

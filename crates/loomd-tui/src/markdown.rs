@@ -1,9 +1,17 @@
-use ratatui::style::{Color, Modifier, Style};
+use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 
-/// Render Markdown text into styled Ratatui lines for crisp terminal display.
+use crate::theme::UiTheme;
+
+/// Render Markdown text into styled Ratatui lines using the default theme.
 #[must_use]
 pub fn render_markdown(input: &str) -> Vec<Line<'static>> {
+    render_markdown_themed(input, &UiTheme::default())
+}
+
+/// Render Markdown text into styled Ratatui lines using the active `UiTheme`.
+#[must_use]
+pub fn render_markdown_themed(input: &str, theme: &UiTheme) -> Vec<Line<'static>> {
     let mut lines = Vec::new();
     let mut in_code_block = false;
 
@@ -23,15 +31,15 @@ pub fn render_markdown(input: &str) -> Vec<Line<'static>> {
             };
             lines.push(Line::from(Span::styled(
                 fence_label,
-                Style::default().fg(Color::DarkGray),
+                Style::default().fg(theme.md_code_fence),
             )));
             continue;
         }
 
         if in_code_block {
             lines.push(Line::from(vec![
-                Span::styled("│ ", Style::default().fg(Color::DarkGray)),
-                Span::styled(raw_line.to_owned(), Style::default().fg(Color::Cyan)),
+                Span::styled("│ ", Style::default().fg(theme.md_code_fence)),
+                Span::styled(raw_line.to_owned(), Style::default().fg(theme.md_code_block)),
             ]));
             continue;
         }
@@ -40,7 +48,7 @@ pub fn render_markdown(input: &str) -> Vec<Line<'static>> {
             lines.push(Line::from(Span::styled(
                 heading.to_owned(),
                 Style::default()
-                    .fg(Color::Yellow)
+                    .fg(theme.md_heading_3)
                     .add_modifier(Modifier::BOLD),
             )));
             continue;
@@ -49,7 +57,7 @@ pub fn render_markdown(input: &str) -> Vec<Line<'static>> {
             lines.push(Line::from(Span::styled(
                 heading.to_owned(),
                 Style::default()
-                    .fg(Color::Green)
+                    .fg(theme.md_heading_2)
                     .add_modifier(Modifier::BOLD),
             )));
             continue;
@@ -58,7 +66,7 @@ pub fn render_markdown(input: &str) -> Vec<Line<'static>> {
             lines.push(Line::from(Span::styled(
                 heading.to_owned(),
                 Style::default()
-                    .fg(Color::Cyan)
+                    .fg(theme.md_heading_1)
                     .add_modifier(Modifier::BOLD | Modifier::UNDERLINED),
             )));
             continue;
@@ -68,13 +76,13 @@ pub fn render_markdown(input: &str) -> Vec<Line<'static>> {
             .strip_prefix("- ")
             .or_else(|| trimmed.strip_prefix("* "))
         {
-            let mut spans = vec![Span::styled("  • ", Style::default().fg(Color::Cyan))];
-            spans.extend(parse_inline_spans(item));
+            let mut spans = vec![Span::styled("  • ", Style::default().fg(theme.md_list_bullet))];
+            spans.extend(parse_inline_spans(item, theme));
             lines.push(Line::from(spans));
             continue;
         }
 
-        lines.push(Line::from(parse_inline_spans(raw_line)));
+        lines.push(Line::from(parse_inline_spans(raw_line, theme)));
     }
 
     if lines.is_empty() {
@@ -83,7 +91,7 @@ pub fn render_markdown(input: &str) -> Vec<Line<'static>> {
     lines
 }
 
-fn parse_inline_spans(text: &str) -> Vec<Span<'static>> {
+fn parse_inline_spans(text: &str, theme: &UiTheme) -> Vec<Span<'static>> {
     let mut spans = Vec::new();
     let mut buf = String::new();
     let chars: Vec<char> = text.chars().collect();
@@ -95,14 +103,15 @@ fn parse_inline_spans(text: &str) -> Vec<Span<'static>> {
             && let Some(end) = chars[i + 1..].iter().position(|&c| c == '`')
         {
             if !buf.is_empty() {
-                spans.push(Span::raw(std::mem::take(&mut buf)));
+                spans.push(Span::styled(
+                    std::mem::take(&mut buf),
+                    Style::default().fg(theme.text),
+                ));
             }
             let code: String = chars[i + 1..=i + end].iter().collect();
             spans.push(Span::styled(
                 code,
-                Style::default()
-                    .fg(Color::Yellow)
-                    .bg(Color::Rgb(35, 38, 46)),
+                Style::default().fg(theme.md_code_fg).bg(theme.md_code_bg),
             ));
             i += end + 2;
             continue;
@@ -115,12 +124,17 @@ fn parse_inline_spans(text: &str) -> Vec<Span<'static>> {
             && let Some(end) = find_double_star(&chars[i + 2..])
         {
             if !buf.is_empty() {
-                spans.push(Span::raw(std::mem::take(&mut buf)));
+                spans.push(Span::styled(
+                    std::mem::take(&mut buf),
+                    Style::default().fg(theme.text),
+                ));
             }
             let bold: String = chars[i + 2..i + 2 + end].iter().collect();
             spans.push(Span::styled(
                 bold,
-                Style::default().add_modifier(Modifier::BOLD),
+                Style::default()
+                    .fg(theme.text)
+                    .add_modifier(Modifier::BOLD),
             ));
             i += end + 4;
             continue;
@@ -131,7 +145,7 @@ fn parse_inline_spans(text: &str) -> Vec<Span<'static>> {
     }
 
     if !buf.is_empty() {
-        spans.push(Span::raw(buf));
+        spans.push(Span::styled(buf, Style::default().fg(theme.text)));
     }
     spans
 }

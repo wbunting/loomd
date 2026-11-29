@@ -17,6 +17,7 @@
 ## Architecture
 
 - `crates/loomd-core` — XDG TOML config layering (`~/.config/loomd/config.toml` + `.loomd.toml`), canonical `RuntimeEvent` schema, `ProviderDriver` / `DriverSession` traits, SQLite `SessionStore`, cross-provider `/handoff` synthesis, and native Herdr Unix-socket pane reporting (`herdr`).
+- `crates/loomd-pi-compat` — Four-tier Pi compatibility layer: pure-Rust discovery of `~/.pi/agent/` packages, Agent Skills (`SKILL.md`), Markdown prompt templates (`prompts/*.md`), and JSON themes (`themes/*.json`); static `.ts`/`.js` extension classifier (`portable` / `partial` / `pi-only` / `disabled`); optional Node/Bun sidecar host for portable TypeScript Pi extensions; and a local stdio MCP proxy (`loomd mcp-bridge`) exposing `pi.registerTool(...)` to non-Pi harnesses.
 - `crates/loomd-drivers` — Four native protocol drivers:
   - `acp`: Agent Client Protocol JSON-RPC 2.0 (`agy acp`, `gemini --acp`, `opencode acp`, `loomd acp`, …)
   - `pi-rpc`: Pi JSONL RPC (`pi --mode rpc`)
@@ -63,4 +64,25 @@ loomd herdr status
 
 # Print an optional ~/.config/herdr/config.toml [[keys.command]] launcher snippet
 loomd herdr config-snippet
+```
+
+## Pi Extension & Resource Compatibility
+
+`loomd` automatically discovers your `~/.pi/agent/` resources (and `~/.agents/skills`) and bridges what can run safely across every wrapped CLI (`claude`, `codex`, `agy`, `gemini`, `opencode`, and `pi`):
+
+1. **Declarative Pi Resources (Pure Rust, all harnesses)**:
+   - **Agent Skills (`SKILL.md`)** — Advertised via `<available_skills>` (`--append-system-prompt` on Claude; initial context preamble on Codex & ACP) and invocable explicitly on any provider via `/skill:<name> [args]`.
+   - **Prompt Templates (`prompts/*.md`)** — Expanded directly by `loomd` with full Pi argument substitution (`$1`, `$@`, `$ARGUMENTS`, `${1:-default}`, `${@:-default}`, `${@:N}`, `${@:N:L}`).
+   - **Themes (`themes/*.json`)** — Loaded directly in `loomd-tui` (hex, ANSI 256, OKLCH, OKHSL, and `vars` chains). Defaults to `"auto"` (follows `~/.pi/agent/settings.json`); switch live with `/theme [name]`.
+2. **Full Pi RPC Extension UI (`provider = "pi"`)**:
+   - Handles `notify`, `setStatus`, `setWidget`, `setTitle`, `set_editor_text`, and interactive `select` / `confirm` / `input` / `editor` modals, plus `get_commands` passthrough for native Pi extension slash commands.
+3. **Portable TypeScript Extensions & Local MCP Tool Bridge (non-Pi harnesses)**:
+   - Static classifier labels discovered `.ts`/`.js` extensions as `portable`, `partial`, `pi-only`, or `disabled` (skipping Pi-internal loop/HTTP/compaction hooks on non-Pi harnesses, and never double-loading on `provider = "pi"`).
+   - Portable extensions (`registerCommand`, `before_agent_start`, `input`, observational lifecycle hooks, `ctx.ui.*`, `pi.exec`, `sendUserMessage`) run in a lightweight Node/Bun sidecar.
+   - `pi.registerTool(...)` tools are exposed over a local stdio MCP server (`loomd mcp-bridge`) injected into Claude (`--mcp-config`), Codex (`-c mcp_servers.*`), and ACP (`session/new.mcpServers`).
+
+```bash
+# Inspect discovered Pi packages, skills, prompts, themes, and extension compatibility tiers
+loomd extensions
+loomd extensions --json
 ```

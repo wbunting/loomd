@@ -1,8 +1,9 @@
+use std::collections::BTreeMap;
 use std::path::Path;
 
 use loomd_core::{
     ApprovalMode, ApprovalRequest, ModelInfo, ProviderHealth, SessionRecord, SessionStore,
-    ToolCallStatus, UsageStats,
+    ToolCallStatus, UiDialogRequest, UsageStats,
 };
 
 use crate::menu::{
@@ -10,6 +11,23 @@ use crate::menu::{
     collect_workspace_files, detect_trigger, file_items, filter_menu_items, model_items,
     provider_items, session_items, slash_command_items,
 };
+use crate::theme::UiTheme;
+
+/// Which component originated an active extension UI dialog.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DialogOrigin {
+    Driver,
+    PiBridge,
+}
+
+/// Active interactive modal for a Pi RPC or bridged extension UI dialog.
+#[derive(Debug, Clone)]
+pub struct PendingUiDialog {
+    pub request: UiDialogRequest,
+    pub origin: DialogOrigin,
+    pub selected: usize,
+    pub text_input: String,
+}
 
 /// Single entry displayed in the TUI transcript.
 #[derive(Debug, Clone)]
@@ -46,9 +64,16 @@ pub enum SlashCommand {
     Approval(Option<String>),
     Sessions,
     Resume(Option<String>),
+    Theme(Option<String>),
+    Extensions,
     Clear,
     Quit,
-    Unknown(String),
+    /// Unrecognized built-in slash command (may match a Pi prompt template, `/skill:...`,
+    /// bridged extension command, or native Pi RPC command).
+    Custom {
+        name: String,
+        args: String,
+    },
 }
 
 /// Parse `/command args` from user input.
@@ -56,10 +81,19 @@ pub enum SlashCommand {
 pub fn parse_slash_command(input: &str) -> Option<SlashCommand> {
     let trimmed = input.trim();
     let rest = trimmed.strip_prefix('/')?;
-    let mut parts = rest.split_whitespace();
-    let cmd = parts.next()?.to_ascii_lowercase();
-    let arg = parts.collect::<Vec<_>>().join(" ");
-    let opt_arg = if arg.is_empty() { None } else { Some(arg) };
+    let (raw_cmd, raw_args) = match rest.split_once(char::is_whitespace) {
+        Some((c, a)) => (c, a.trim()),
+        None => (rest, ""),
+    };
+    if raw_cmd.is_empty() {
+        return None;
+    }
+    let cmd = raw_cmd.to_ascii_lowercase();
+    let opt_arg = if raw_args.is_empty() {
+        None
+    } else {
+        Some(raw_args.to_owned())
+    };
 
     Some(match cmd.as_str() {
         "help" | "?" => SlashCommand::Help,
@@ -70,9 +104,14 @@ pub fn parse_slash_command(input: &str) -> Option<SlashCommand> {
         "approval" | "mode" => SlashCommand::Approval(opt_arg),
         "sessions" | "history" => SlashCommand::Sessions,
         "resume" | "load" => SlashCommand::Resume(opt_arg),
+        "theme" | "themes" => SlashCommand::Theme(opt_arg),
+        "extensions" | "ext" | "skills" | "prompts" => SlashCommand::Extensions,
         "clear" | "new" => SlashCommand::Clear,
         "quit" | "exit" | "q" => SlashCommand::Quit,
-        other => SlashCommand::Unknown(other.to_owned()),
+        _ => SlashCommand::Custom {
+            name: raw_cmd.to_owned(),
+            args: raw_args.to_owned(),
+        },
     })
 }
 
@@ -124,6 +163,12 @@ pub struct AppState {
     pub scroll_from_bottom: u16,
     pub pending_approval: Option<ApprovalRequest>,
     pub approval_selected: usize,
+    pub pending_dialog: Option<PendingUiDialog>,
+    pub status_badges: BTreeMap<String, String>,
+    pub above_widgets: BTreeMap<String, Vec<String>>,
+    pub below_widgets: BTreeMap<String, Vec<String>>,
+    pub theme_name: String,
+    pub theme: UiTheme,
     pub last_usage: Option<UsageStats>,
     pub spinner_tick: usize,
     pub status_hint: String,
@@ -163,6 +208,12 @@ impl AppState {
             scroll_from_bottom: 0,
             pending_approval: None,
             approval_selected: 0,
+            pending_dialog: None,
+            status_badges: BTreeMap::new(),
+            above_widgets: BTreeMap::new(),
+            below_widgets: BTreeMap::new(),
+            theme_name: "default".to_owned(),
+            theme: UiTheme::default(),
             last_usage: None,
             spinner_tick: 0,
             status_hint: "Ready".to_owned(),
@@ -485,6 +536,28 @@ mod tests {
         assert_eq!(
             parse_slash_command("/resume"),
             Some(SlashCommand::Resume(None))
+        );
+        assert_eq!(
+            parse_slash_command("/theme opencode"),
+            Some(SlashCommand::Theme(Some("opencode".to_owned())))
+        );
+        assert_eq!(
+            parse_slash_command("/extensions"),
+            Some(SlashCommand::Extensions)
+        );
+        assert_eq!(
+            parse_slash_command("/skill:pdf-tools extract report.pdf"),
+            Some(SlashCommand::Custom {
+                name: "skill:pdf-tools".to_owned(),
+                args: "extract report.pdf".to_owned(),
+            })
+        );
+        assert_eq!(
+            parse_slash_command("/htmlbin report.html --constrain-width"),
+            Some(SlashCommand::Custom {
+                name: "htmlbin".to_owned(),
+                args: "report.html --constrain-width".to_owned(),
+            })
         );
         assert_eq!(parse_slash_command("hello"), None);
     }

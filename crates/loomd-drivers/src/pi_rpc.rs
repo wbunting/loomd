@@ -6,7 +6,8 @@ use async_trait::async_trait;
 use loomd_core::{
     ApprovalDecision, ApprovalMode, ApprovalOption, ApprovalOptionKind, ApprovalRequest, CoreError,
     DriverCapabilities, DriverSession, ModelInfo, ProviderConfig, ProviderDriver, Result,
-    RuntimeEvent, SessionStartOptions, StopReason, ToolCallStatus, UsageStats,
+    RuntimeEvent, SessionStartOptions, SlashCommandInfo, StopReason, ToolCallStatus, UiDialogKind,
+    UiDialogRequest, UiDialogResponse, UiWidgetPlacement, UsageStats,
 };
 use serde_json::{Value, json};
 use tokio::io::AsyncBufReadExt;
@@ -85,6 +86,18 @@ impl ProviderDriver for PiRpcDriver {
         if let Some(ref resume_id) = opts.resume_native_id {
             args.push("--session".to_owned());
             args.push(resume_id.clone());
+        }
+        for skill in &opts.extra_pi_skills {
+            args.push("--skill".to_owned());
+            args.push(skill.to_string_lossy().into_owned());
+        }
+        for prompt_tpl in &opts.extra_pi_prompts {
+            args.push("--prompt-template".to_owned());
+            args.push(prompt_tpl.to_string_lossy().into_owned());
+        }
+        for ext in &opts.extra_pi_extensions {
+            args.push("--extension".to_owned());
+            args.push(ext.to_string_lossy().into_owned());
         }
 
         let spawned = spawn_line_process(
@@ -354,6 +367,60 @@ impl DriverSession for PiRpcSession {
             })
     }
 
+    async fn respond_ui_dialog(&self, request_id: &str, response: UiDialogResponse) -> Result<()> {
+        let resp = match response {
+            UiDialogResponse::Confirmed { confirmed } => json!({
+                "type": "extension_ui_response",
+                "id": request_id,
+                "confirmed": confirmed
+            }),
+            UiDialogResponse::Value { value } => json!({
+                "type": "extension_ui_response",
+                "id": request_id,
+                "value": value
+            }),
+            UiDialogResponse::Cancelled => json!({
+                "type": "extension_ui_response",
+                "id": request_id,
+                "cancelled": true
+            }),
+        };
+        self.stdin_tx
+            .send(resp.to_string())
+            .map_err(|_| CoreError::ProcessExited {
+                provider: self.provider_name.clone(),
+                detail: "stdin channel closed".to_owned(),
+            })
+    }
+
+    async fn list_commands(&self) -> Result<Vec<SlashCommandInfo>> {
+        let Ok(data) = self.rpc_command(json!({ "type": "get_commands" })).await else {
+            return Ok(Vec::new());
+        };
+        let mut out = Vec::new();
+        if let Some(arr) = data.get("commands").and_then(Value::as_array) {
+            for item in arr {
+                if let Some(name) = item.get("name").and_then(Value::as_str) {
+                    let description = item
+                        .get("description")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned);
+                    let source = item
+                        .get("source")
+                        .and_then(Value::as_str)
+                        .unwrap_or("pi")
+                        .to_owned();
+                    out.push(SlashCommandInfo {
+                        name: name.trim_start_matches('/').to_owned(),
+                        description,
+                        source,
+                    });
+                }
+            }
+        }
+        Ok(out)
+    }
+
     async fn set_model(&self, model: &str) -> Result<()> {
         let (provider, model_id) = match model.split_once('/') {
             Some((p, id)) => (p, id),
@@ -475,16 +542,131 @@ fn handle_pi_extension_ui(
                 }));
             }
         },
-        "select" | "input" | "editor" => {
-            // Non-blocking cancel when no custom UI prompt handler is active.
-            let _ = stdin_tx.send(
-                json!({
-                    "type": "extension_ui_response",
-                    "id": id,
-                    "cancelled": true
+        "select" => {
+            let title = msg
+                .get("title")
+                .and_then(Value::as_str)
+                .unwrap_or("Select an option")
+                .to_owned();
+            let options = msg
+                .get("options")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_owned)
+                        .collect()
                 })
-                .to_string(),
-            );
+                .unwrap_or_default();
+            let _ = events_tx.send(RuntimeEvent::UiDialogRequested(UiDialogRequest {
+                request_id: id.to_owned(),
+                kind: UiDialogKind::Select,
+                title,
+                message: None,
+                options,
+                placeholder: None,
+                prefill: None,
+            }));
+        }
+        "input" => {
+            let title = msg
+                .get("title")
+                .and_then(Value::as_str)
+                .unwrap_or("Enter value")
+                .to_owned();
+            let placeholder = msg
+                .get("placeholder")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            let _ = events_tx.send(RuntimeEvent::UiDialogRequested(UiDialogRequest {
+                request_id: id.to_owned(),
+                kind: UiDialogKind::Input,
+                title,
+                message: None,
+                options: Vec::new(),
+                placeholder,
+                prefill: None,
+            }));
+        }
+        "editor" => {
+            let title = msg
+                .get("title")
+                .and_then(Value::as_str)
+                .unwrap_or("Edit text")
+                .to_owned();
+            let prefill = msg
+                .get("prefill")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            let _ = events_tx.send(RuntimeEvent::UiDialogRequested(UiDialogRequest {
+                request_id: id.to_owned(),
+                kind: UiDialogKind::Editor,
+                title,
+                message: None,
+                options: Vec::new(),
+                placeholder: None,
+                prefill,
+            }));
+        }
+        "notify" => {
+            let level = msg
+                .get("notifyType")
+                .and_then(Value::as_str)
+                .unwrap_or("info")
+                .to_owned();
+            let message = msg
+                .get("message")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned();
+            if !message.is_empty() {
+                let _ = events_tx.send(RuntimeEvent::Notice { level, message });
+            }
+        }
+        "setStatus" => {
+            if let Some(key) = msg.get("statusKey").and_then(Value::as_str) {
+                let text = msg
+                    .get("statusText")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
+                let _ = events_tx.send(RuntimeEvent::UiStatus {
+                    key: key.to_owned(),
+                    text,
+                });
+            }
+        }
+        "setWidget" => {
+            if let Some(key) = msg.get("widgetKey").and_then(Value::as_str) {
+                let lines = msg.get("widgetLines").and_then(Value::as_array).map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_owned)
+                        .collect()
+                });
+                let placement = match msg.get("widgetPlacement").and_then(Value::as_str) {
+                    Some("belowEditor") => UiWidgetPlacement::BelowEditor,
+                    _ => UiWidgetPlacement::AboveEditor,
+                };
+                let _ = events_tx.send(RuntimeEvent::UiWidget {
+                    key: key.to_owned(),
+                    lines,
+                    placement,
+                });
+            }
+        }
+        "setTitle" => {
+            if let Some(title) = msg.get("title").and_then(Value::as_str) {
+                let _ = events_tx.send(RuntimeEvent::UiTitle {
+                    title: title.to_owned(),
+                });
+            }
+        }
+        "set_editor_text" => {
+            if let Some(text) = msg.get("text").and_then(Value::as_str) {
+                let _ = events_tx.send(RuntimeEvent::SetEditorText {
+                    text: text.to_owned(),
+                });
+            }
         }
         _ => {}
     }

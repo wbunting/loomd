@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -7,7 +8,20 @@ use tokio::sync::mpsc;
 
 use crate::config::{ApprovalMode, ProviderConfig};
 use crate::error::Result;
-use crate::events::{ApprovalDecision, DriverCapabilities, RuntimeEvent};
+use crate::events::{
+    ApprovalDecision, DriverCapabilities, RuntimeEvent, SlashCommandInfo, UiDialogResponse,
+};
+
+/// Stdio MCP server specification injected into underlying harnesses (Claude, Codex, ACP).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct McpServerSpec {
+    pub name: String,
+    pub command: String,
+    #[serde(default)]
+    pub args: Vec<String>,
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
+}
 
 /// Model descriptor exposed by a provider.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -26,6 +40,42 @@ pub struct SessionStartOptions {
     pub approval: ApprovalMode,
     pub model: Option<String>,
     pub resume_native_id: Option<String>,
+    /// Additional system-level context (e.g. Pi Agent Skills catalog and tool guidelines)
+    /// injected into the underlying harness when supported.
+    pub system_context: Option<String>,
+    /// Additional stdio MCP servers (e.g. `loomd mcp-bridge` for bridged Pi extension tools)
+    /// injected into the underlying harness when supported.
+    pub mcp_servers: Vec<McpServerSpec>,
+    /// Extra skill paths configured solely in `loomd` (forwarded to `pi --skill`).
+    pub extra_pi_skills: Vec<PathBuf>,
+    /// Extra prompt template paths configured solely in `loomd` (forwarded to `pi --prompt-template`).
+    pub extra_pi_prompts: Vec<PathBuf>,
+    /// Extra extension paths configured solely in `loomd` (forwarded to `pi --extension`).
+    pub extra_pi_extensions: Vec<PathBuf>,
+}
+
+impl SessionStartOptions {
+    #[must_use]
+    pub fn new(
+        provider_name: String,
+        cwd: PathBuf,
+        approval: ApprovalMode,
+        model: Option<String>,
+        resume_native_id: Option<String>,
+    ) -> Self {
+        Self {
+            provider_name,
+            cwd,
+            approval,
+            model,
+            resume_native_id,
+            system_context: None,
+            mcp_servers: Vec::new(),
+            extra_pi_skills: Vec::new(),
+            extra_pi_prompts: Vec::new(),
+            extra_pi_extensions: Vec::new(),
+        }
+    }
 }
 
 /// Live, stateful session bound to an underlying agent CLI process.
@@ -52,6 +102,20 @@ pub trait DriverSession: Send + Sync {
 
     /// Answer an interactive approval/permission request emitted via `RuntimeEvent::ApprovalRequested`.
     async fn respond_approval(&self, request_id: &str, decision: ApprovalDecision) -> Result<()>;
+
+    /// Answer an interactive extension UI dialog emitted via `RuntimeEvent::UiDialogRequested`.
+    async fn respond_ui_dialog(
+        &self,
+        _request_id: &str,
+        _response: UiDialogResponse,
+    ) -> Result<()> {
+        Ok(())
+    }
+
+    /// Return slash commands advertised natively by the provider (e.g. Pi extension commands).
+    async fn list_commands(&self) -> Result<Vec<SlashCommandInfo>> {
+        Ok(Vec::new())
+    }
 
     /// Switch the model inside the current session, if supported.
     async fn set_model(&self, model: &str) -> Result<()>;

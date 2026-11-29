@@ -11,12 +11,13 @@ workspace = true
 crossterm.workspace = true
 futures.workspace = true
 ratatui.workspace = true
+serde_json.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 loomd-core.workspace = true
 loomd-drivers.workspace = true
+loomd-pi-compat.workspace = true
 
 [dev-dependencies]
 async-trait.workspace = true
-serde_json.workspace = true
 uuid.workspace = true

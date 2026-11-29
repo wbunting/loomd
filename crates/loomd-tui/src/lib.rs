@@ -4,8 +4,9 @@ pub mod app;
 pub mod fuzzy;
 pub mod markdown;
 pub mod menu;
+pub mod theme;
 
-use std::io;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -24,11 +25,15 @@ use loomd_core::herdr::{
     is_blocking_rate_limit, is_rate_limit_error_message,
 };
 use loomd_core::{
-    ApprovalDecision, ApprovalMode, ApprovalOptionKind, Config, DriverFactory, DriverSession,
-    HerdrAgentState, HerdrReporter, ModelInfo, Result, RuntimeEvent, SessionStartOptions,
-    SessionStore, StopReason, ToolCallStatus,
+    ApprovalDecision, ApprovalMode, ApprovalOptionKind, Config, DriverFactory, DriverKind,
+    DriverSession, HerdrAgentState, HerdrReporter, ModelInfo, Result, RuntimeEvent,
+    SessionStartOptions, SessionStore, SlashCommandInfo, StopReason, ToolCallStatus, UiDialogKind,
+    UiDialogResponse, UiWidgetPlacement,
 };
 use loomd_drivers::check_providers_health;
+use loomd_pi_compat::{
+    BridgeAction, ExpandedInput, PiCompatRegistry, PiExtensionBridge, extension_tier_counts,
+};
 use ratatui::backend::CrosstermBackend;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
@@ -37,13 +42,17 @@ use ratatui::widgets::{Block, Borders, Clear, Paragraph, Wrap};
 use ratatui::{Frame, Terminal};
 use tokio::sync::{mpsc, oneshot};
 
-use crate::app::{AppState, SlashCommand, TranscriptItem, expand_at_files, parse_slash_command};
-use crate::markdown::render_markdown;
+use crate::app::{
+    AppState, DialogOrigin, PendingUiDialog, SlashCommand, TranscriptItem, expand_at_files,
+    parse_slash_command,
+};
+use crate::markdown::render_markdown_themed;
 use crate::menu::{
     AutocompleteState, AutocompleteTrigger, FilteredItem, INLINE_MENU_MAX_VISIBLE,
     PICKER_MAX_VISIBLE, PickerKind, PickerState, approval_items, model_items, provider_items,
     session_items,
 };
+use crate::theme::UiTheme;
 
 /// Launch parameters for the interactive TUI.
 #[derive(Debug, Clone)]
@@ -64,6 +73,11 @@ struct ActiveRuntime {
     assistant_buf: String,
     herdr: HerdrReporter,
     turn_blocked_by_error: bool,
+    pi_compat: PiCompatRegistry,
+    bridge: Option<Arc<PiExtensionBridge>>,
+    bridge_rx: Option<mpsc::UnboundedReceiver<BridgeAction>>,
+    provider_commands: Vec<SlashCommandInfo>,
+    driver_kind: DriverKind,
 }
 
 fn spawn_model_prefetch(driver: Arc<dyn DriverSession>) -> oneshot::Receiver<Vec<ModelInfo>> {
@@ -122,20 +136,30 @@ pub async fn run_tui(
             (rec, opts.provider.clone(), opts.model.clone(), None, false)
         };
 
+    let pi_compat = PiCompatRegistry::load(&config.pi_compat, &opts.cwd);
     let provider_cfg = config.provider(&initial_provider)?.clone();
+    let mut start_opts = SessionStartOptions::new(
+        initial_provider.clone(),
+        opts.cwd.clone(),
+        opts.approval,
+        initial_model.clone().or_else(|| provider_cfg.model.clone()),
+        resume_native_id,
+    );
+    let bridge_pair = pi_compat
+        .prepare_session(&config.pi_compat, provider_cfg.driver, &mut start_opts)
+        .await;
+    let (bridge, bridge_rx) = match bridge_pair {
+        Some((b, rx)) => (Some(b), Some(rx)),
+        None => (None, None),
+    };
+
     let (driver, events_rx) = factory
-        .start(
-            &initial_provider,
-            &provider_cfg,
-            SessionStartOptions {
-                provider_name: initial_provider.clone(),
-                cwd: opts.cwd.clone(),
-                approval: opts.approval,
-                model: initial_model.clone().or_else(|| provider_cfg.model.clone()),
-                resume_native_id,
-            },
-        )
+        .start(&initial_provider, &provider_cfg, start_opts)
         .await?;
+    let provider_commands = driver.list_commands().await.unwrap_or_default();
+    if let Some(ref b) = bridge {
+        b.notify_event("session_start", serde_json::json!({})).await;
+    }
 
     let mut state = AppState::new(
         initial_provider.clone(),
@@ -144,6 +168,41 @@ pub async fn run_tui(
         session_record.id.clone(),
     );
     state.cached_providers = check_providers_health(&config);
+
+    if config.pi_compat.themes
+        && let Some(pi_theme) = pi_compat.resolve_theme(&config.tui.theme)
+    {
+        state.theme_name.clone_from(&pi_theme.name);
+        state.theme = UiTheme::from_pi_theme(pi_theme);
+    }
+
+    // Surface a compact summary of active Pi compatibility features when non-empty.
+    if config.pi_compat.enabled {
+        let mut notes = Vec::new();
+        if !pi_compat.skills.is_empty() {
+            notes.push(format!("{} skills", pi_compat.skills.len()));
+        }
+        if !pi_compat.prompts.is_empty() {
+            notes.push(format!("{} prompts", pi_compat.prompts.len()));
+        }
+        if state.theme_name != "default" {
+            notes.push(format!("theme:{}", state.theme_name));
+        }
+        if let Some(ref b) = bridge {
+            if !b.commands.is_empty() {
+                notes.push(format!("{} bridged cmds", b.commands.len()));
+            }
+            if !b.tools.is_empty() {
+                notes.push(format!("{} MCP tools", b.tools.len()));
+            }
+        }
+        if !notes.is_empty() {
+            state.push_system(
+                format!("Pi compat active: {} (/extensions for details)", notes.join(" · ")),
+                false,
+            );
+        }
+    }
 
     // Preload prior messages when resuming a saved session.
     if let Ok(prior) = store.get_messages(&session_record.id)
@@ -191,6 +250,11 @@ pub async fn run_tui(
         assistant_buf: String::new(),
         herdr,
         turn_blocked_by_error: false,
+        pi_compat,
+        bridge,
+        bridge_rx,
+        provider_commands,
+        driver_kind: provider_cfg.driver,
     };
 
     // Enter terminal raw mode with RAII guard so terminal always restores cleanly.
@@ -212,6 +276,9 @@ pub async fn run_tui(
     )
     .await;
 
+    if let Some(ref b) = runtime.bridge {
+        b.shutdown().await;
+    }
     let _ = runtime.driver.close().await;
     runtime.herdr.release_and_shutdown().await;
     let _ = disable_raw_mode();
@@ -223,6 +290,15 @@ pub async fn run_tui(
     let _ = terminal.show_cursor();
 
     run_result
+}
+
+async fn recv_bridge_action(
+    rx: &mut Option<mpsc::UnboundedReceiver<BridgeAction>>,
+) -> Option<BridgeAction> {
+    match rx {
+        Some(ch) => ch.recv().await,
+        None => std::future::pending().await,
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -261,9 +337,36 @@ async fn tui_event_loop(
                     state.refresh_autocomplete(cwd, store);
                 }
             }
+            maybe_bridge = recv_bridge_action(&mut runtime.bridge_rx) => {
+                match maybe_bridge {
+                    Some(BridgeAction::Runtime(evt)) => {
+                        handle_runtime_event(evt, DialogOrigin::PiBridge, state, runtime, store, session_id);
+                    }
+                    Some(BridgeAction::SendUserMessage { content }) => {
+                        submit_prompt_text(
+                            &content,
+                            &content,
+                            cwd,
+                            store,
+                            session_id,
+                            state,
+                            runtime,
+                        ).await;
+                    }
+                    None => {
+                        runtime.bridge_rx = None;
+                    }
+                }
+            }
             maybe_evt = runtime.events_rx.recv() => {
                 if let Some(evt) = maybe_evt {
-                    handle_runtime_event(evt, state, runtime, store, session_id);
+                    let completed = matches!(evt, RuntimeEvent::TurnCompleted { .. });
+                    handle_runtime_event(evt, DialogOrigin::Driver, state, runtime, store, session_id);
+                    if completed
+                        && let Some(ref b) = runtime.bridge
+                    {
+                        b.notify_event("agent_end", serde_json::json!({})).await;
+                    }
                 } else {
                     let was_streaming = state.streaming;
                     state.streaming = false;
@@ -330,6 +433,7 @@ async fn tui_event_loop(
 
 fn handle_runtime_event(
     event: RuntimeEvent,
+    origin: DialogOrigin,
     state: &mut AppState,
     runtime: &mut ActiveRuntime,
     store: &SessionStore,
@@ -413,8 +517,58 @@ fn handle_runtime_event(
                 );
             }
         }
-        RuntimeEvent::Notice { message, .. } => {
-            state.push_system(message, false);
+        RuntimeEvent::Notice { level, message } => {
+            let is_err = level.eq_ignore_ascii_case("error");
+            state.push_system(message, is_err);
+        }
+        RuntimeEvent::UiStatus { key, text } => match text {
+            Some(val) if !val.trim().is_empty() => {
+                state.status_badges.insert(key, val);
+            }
+            _ => {
+                state.status_badges.remove(&key);
+            }
+        },
+        RuntimeEvent::UiWidget {
+            key,
+            lines,
+            placement,
+        } => {
+            let map = match placement {
+                UiWidgetPlacement::AboveEditor => &mut state.above_widgets,
+                UiWidgetPlacement::BelowEditor => &mut state.below_widgets,
+            };
+            match lines {
+                Some(l) if !l.is_empty() => {
+                    map.insert(key, l);
+                }
+                _ => {
+                    map.remove(&key);
+                }
+            }
+        }
+        RuntimeEvent::UiTitle { title } => {
+            let sanitized: String = title
+                .chars()
+                .filter(|c| !c.is_control())
+                .collect();
+            let mut stdout = io::stdout();
+            let _ = write!(stdout, "\x1b]0;{sanitized}\x07");
+            let _ = stdout.flush();
+        }
+        RuntimeEvent::SetEditorText { text } => {
+            state.input = text;
+            state.cursor = state.input.len();
+        }
+        RuntimeEvent::UiDialogRequested(req) => {
+            let initial_text = req.prefill.clone().unwrap_or_default();
+            state.pending_dialog = Some(PendingUiDialog {
+                request: req,
+                origin,
+                selected: 0,
+                text_input: initial_text,
+            });
+            "Extension dialog open".clone_into(&mut state.status_hint);
         }
         RuntimeEvent::Error { message, fatal } => {
             state.push_system(format!("Error: {message}"), true);
@@ -467,6 +621,87 @@ async fn handle_key_event(
     state: &mut AppState,
     runtime: &mut ActiveRuntime,
 ) -> Result<bool> {
+    // Extension UI dialog modal takes priority over composer input.
+    if let Some(mut dlg) = state.pending_dialog.take() {
+        let mut response: Option<UiDialogResponse> = None;
+        match dlg.request.kind {
+            UiDialogKind::Confirm => match key.code {
+                KeyCode::Char('y' | 'Y') => {
+                    response = Some(UiDialogResponse::Confirmed { confirmed: true });
+                }
+                KeyCode::Char('n' | 'N') => {
+                    response = Some(UiDialogResponse::Confirmed { confirmed: false });
+                }
+                KeyCode::Enter => {
+                    response = Some(UiDialogResponse::Confirmed {
+                        confirmed: dlg.selected == 0,
+                    });
+                }
+                KeyCode::Left | KeyCode::Up | KeyCode::Char('k') => dlg.selected = 0,
+                KeyCode::Right | KeyCode::Down | KeyCode::Char('j') => dlg.selected = 1,
+                KeyCode::Esc => response = Some(UiDialogResponse::Cancelled),
+                _ => {}
+            },
+            UiDialogKind::Select => match key.code {
+                KeyCode::Up | KeyCode::Char('k') => {
+                    dlg.selected = dlg.selected.saturating_sub(1);
+                }
+                KeyCode::Down | KeyCode::Char('j') => {
+                    if !dlg.request.options.is_empty() {
+                        dlg.selected = (dlg.selected + 1).min(dlg.request.options.len() - 1);
+                    }
+                }
+                KeyCode::Enter => {
+                    if let Some(val) = dlg.request.options.get(dlg.selected) {
+                        response = Some(UiDialogResponse::Value { value: val.clone() });
+                    } else {
+                        response = Some(UiDialogResponse::Cancelled);
+                    }
+                }
+                KeyCode::Esc => response = Some(UiDialogResponse::Cancelled),
+                _ => {}
+            },
+            UiDialogKind::Input | UiDialogKind::Editor => match key.code {
+                KeyCode::Enter => {
+                    response = Some(UiDialogResponse::Value {
+                        value: dlg.text_input.clone(),
+                    });
+                }
+                KeyCode::Esc => response = Some(UiDialogResponse::Cancelled),
+                KeyCode::Backspace => {
+                    dlg.text_input.pop();
+                }
+                KeyCode::Char(c)
+                    if !key.modifiers.contains(KeyModifiers::CONTROL)
+                        && !key.modifiers.contains(KeyModifiers::ALT) =>
+                {
+                    dlg.text_input.push(c);
+                }
+                _ => {}
+            },
+        }
+
+        if let Some(resp) = response {
+            match dlg.origin {
+                DialogOrigin::Driver => {
+                    let _ = runtime
+                        .driver
+                        .respond_ui_dialog(&dlg.request.request_id, resp)
+                        .await;
+                }
+                DialogOrigin::PiBridge => {
+                    if let Some(ref b) = runtime.bridge {
+                        let _ = b.respond_ui_dialog(&dlg.request.request_id, &resp);
+                    }
+                }
+            }
+            "Ready".clone_into(&mut state.status_hint);
+        } else {
+            state.pending_dialog = Some(dlg);
+        }
+        return Ok(false);
+    }
+
     // Modal approval prompt takes priority over composer input.
     if let Some(req) = state.pending_approval.clone() {
         match key.code {
@@ -661,8 +896,16 @@ async fn handle_key_event(
                         PickerKind::Approval => SlashCommand::Approval(Some(value)),
                         PickerKind::Resume => SlashCommand::Resume(Some(value)),
                     };
+                    let raw_picked = match &cmd {
+                        SlashCommand::Model(Some(v)) => format!("/model {v}"),
+                        SlashCommand::SwitchProvider(Some(v)) => format!("/provider {v}"),
+                        SlashCommand::Handoff(Some(v)) => format!("/handoff {v}"),
+                        SlashCommand::Approval(Some(v)) => format!("/approval {v}"),
+                        SlashCommand::Resume(Some(v)) => format!("/resume {v}"),
+                        _ => String::new(),
+                    };
                     return handle_slash_command(
-                        cmd, config, factory, store, cwd, session_id, state, runtime,
+                        cmd, &raw_picked, config, factory, store, cwd, session_id, state, runtime,
                     )
                     .await;
                 }
@@ -736,7 +979,8 @@ async fn handle_key_event(
                             state.scroll_from_bottom = 0;
                             if let Some(cmd) = parse_slash_command(&full_cmd) {
                                 return handle_slash_command(
-                                    cmd, config, factory, store, cwd, session_id, state, runtime,
+                                    cmd, &full_cmd, config, factory, store, cwd, session_id, state,
+                                    runtime,
                                 )
                                 .await;
                             }
@@ -751,7 +995,8 @@ async fn handle_key_event(
                             state.scroll_from_bottom = 0;
                             if let Some(cmd) = parse_slash_command(&full_cmd) {
                                 return handle_slash_command(
-                                    cmd, config, factory, store, cwd, session_id, state, runtime,
+                                    cmd, &full_cmd, config, factory, store, cwd, session_id, state,
+                                    runtime,
                                 )
                                 .await;
                             }
@@ -821,51 +1066,12 @@ async fn handle_key_event(
 
             if let Some(cmd) = parse_slash_command(trimmed) {
                 return handle_slash_command(
-                    cmd, config, factory, store, cwd, session_id, state, runtime,
+                    cmd, trimmed, config, factory, store, cwd, session_id, state, runtime,
                 )
                 .await;
             }
 
-            if state.streaming {
-                state.push_system("Turn in progress — press Ctrl+C to interrupt first.", false);
-                return Ok(false);
-            }
-
-            let expanded = expand_at_files(trimmed, cwd);
-            let effective = match runtime.pending_handoff.take() {
-                Some(handoff) => format!("{handoff}\n\n{expanded}"),
-                None => expanded,
-            };
-
-            state.items.push(TranscriptItem::User {
-                text: trimmed.to_owned(),
-            });
-            let _ = store.append_message(
-                session_id,
-                "user",
-                trimmed,
-                &state.provider,
-                state.model.as_deref(),
-            );
-
-            state.streaming = true;
-            "Streaming...".clone_into(&mut state.status_hint);
-            runtime.assistant_buf.clear();
-            runtime.turn_blocked_by_error = false;
-            runtime
-                .herdr
-                .report_state(HerdrAgentState::Working, Some(session_id), None);
-
-            if let Err(err) = runtime.driver.send_prompt(&effective).await {
-                state.streaming = false;
-                let err_msg = format!("Failed to send prompt: {err}");
-                runtime.herdr.report_state(
-                    HerdrAgentState::Blocked,
-                    Some(session_id),
-                    Some(&format_error_message(&err_msg)),
-                );
-                state.push_system(err_msg, true);
-            }
+            submit_prompt_text(trimmed, trimmed, cwd, store, session_id, state, runtime).await;
         }
         KeyCode::Char(c) if !ctrl && !key.modifiers.contains(KeyModifiers::ALT) => {
             state.insert_char(c);
@@ -878,8 +1084,87 @@ async fn handle_key_event(
 }
 
 #[allow(clippy::too_many_arguments)]
+async fn submit_prompt_text(
+    display_text: &str,
+    raw_prompt: &str,
+    cwd: &Path,
+    store: &SessionStore,
+    session_id: &str,
+    state: &mut AppState,
+    runtime: &mut ActiveRuntime,
+) {
+    if state.streaming {
+        state.push_system("Turn in progress — press Ctrl+C to interrupt first.", false);
+        return;
+    }
+
+    let mut prompt_body = expand_at_files(raw_prompt, cwd);
+    let mut bridge_ctx: Option<String> = None;
+
+    if let Some(ref b) = runtime.bridge {
+        match b.before_prompt(&prompt_body).await {
+            Ok(res) => {
+                if res.handled {
+                    return;
+                }
+                prompt_body = res.prompt;
+                bridge_ctx = res.injected_context;
+            }
+            Err(err) => {
+                tracing::debug!(%err, "pi-bridge before_prompt skipped");
+            }
+        }
+    }
+
+    let mut sections = Vec::new();
+    if let Some(handoff) = runtime.pending_handoff.take() {
+        sections.push(handoff);
+    }
+    if let Some(ctx) = bridge_ctx {
+        sections.push(format!("<pi_extension_context>\n{ctx}\n</pi_extension_context>"));
+    }
+    sections.push(prompt_body);
+    let effective = sections.join("\n\n");
+
+    state.items.push(TranscriptItem::User {
+        text: display_text.to_owned(),
+    });
+    let _ = store.append_message(
+        session_id,
+        "user",
+        display_text,
+        &state.provider,
+        state.model.as_deref(),
+    );
+
+    state.streaming = true;
+    "Streaming...".clone_into(&mut state.status_hint);
+    runtime.assistant_buf.clear();
+    runtime.turn_blocked_by_error = false;
+    runtime
+        .herdr
+        .report_state(HerdrAgentState::Working, Some(session_id), None);
+
+    if let Some(ref b) = runtime.bridge {
+        b.notify_event("agent_start", serde_json::json!({})).await;
+    }
+
+    if let Err(err) = runtime.driver.send_prompt(&effective).await {
+        state.streaming = false;
+        let err_msg = format!("Failed to send prompt: {err}");
+        runtime.herdr.report_state(
+            HerdrAgentState::Blocked,
+            Some(session_id),
+            Some(&format_error_message(&err_msg)),
+        );
+        state.push_system(err_msg, true);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn handle_slash_command(
     cmd: SlashCommand,
+    raw_input: &str,
     config: &Config,
     factory: &Arc<dyn DriverFactory>,
     store: &SessionStore,
@@ -892,7 +1177,7 @@ async fn handle_slash_command(
         SlashCommand::Quit => return Ok(true),
         SlashCommand::Help => {
             state.push_system(
-                "Commands (type / for fuzzy menu, @ for fuzzy file attach):\n  /model [id]           Select or switch model (opens selector UI)\n  /provider [name]      Switch to a fresh session on provider (opens selector)\n  /handoff [name]       Transfer current transcript to provider (opens selector)\n  /approval [mode]      Set policy: ask | auto-edit | yolo | plan (opens selector)\n  /resume [id]          Resume a saved session (opens selector)\n  /providers            List configured CLI providers & status\n  /sessions             List saved SQLite sessions\n  /clear                Start a fresh session\n  /quit                 Exit loomd",
+                "Commands (type / for fuzzy menu, @ for fuzzy file attach):\n  /model [id]           Select or switch model (opens selector UI)\n  /provider [name]      Switch to a fresh session on provider (opens selector)\n  /handoff [name]       Transfer current transcript to provider (opens selector)\n  /approval [mode]      Set policy: ask | auto-edit | yolo | plan (opens selector)\n  /resume [id]          Resume a saved session (opens selector)\n  /theme [name]         List Pi themes or switch TUI theme (or 'default')\n  /extensions           List discovered Pi packages, skills, prompts, and extensions\n  /skill:<name> [args]  Invoke a Pi Agent Skill on any provider\n  /<prompt> [args]      Expand a Pi prompt template or bridged extension command\n  /providers            List configured CLI providers & status\n  /sessions             List saved SQLite sessions\n  /clear                Start a fresh session\n  /quit                 Exit loomd",
                 false,
             );
         }
@@ -1053,25 +1338,41 @@ async fn handle_slash_command(
         SlashCommand::Resume(Some(id_prefix)) => match store.get_session(&id_prefix)? {
             Some(rec) => {
                 let provider_cfg = config.provider(&rec.provider)?.clone();
+                if let Some(ref b) = runtime.bridge {
+                    b.shutdown().await;
+                }
                 let _ = runtime.driver.close().await;
+                let mut start_opts = SessionStartOptions::new(
+                    rec.provider.clone(),
+                    cwd.to_path_buf(),
+                    state.approval,
+                    rec.model.clone(),
+                    rec.native_session_id.clone(),
+                );
+                let bridge_pair = runtime
+                    .pi_compat
+                    .prepare_session(&config.pi_compat, provider_cfg.driver, &mut start_opts)
+                    .await;
+                let (new_bridge, new_bridge_rx) = match bridge_pair {
+                    Some((b, rx)) => (Some(b), Some(rx)),
+                    None => (None, None),
+                };
                 let (new_driver, new_rx) = factory
-                    .start(
-                        &rec.provider,
-                        &provider_cfg,
-                        SessionStartOptions {
-                            provider_name: rec.provider.clone(),
-                            cwd: cwd.to_path_buf(),
-                            approval: state.approval,
-                            model: rec.model.clone(),
-                            resume_native_id: rec.native_session_id.clone(),
-                        },
-                    )
+                    .start(&rec.provider, &provider_cfg, start_opts)
                     .await?;
+                let new_commands = new_driver.list_commands().await.unwrap_or_default();
+                if let Some(ref b) = new_bridge {
+                    b.notify_event("session_start", serde_json::json!({})).await;
+                }
                 session_id.clone_from(&rec.id);
                 state.session_id.clone_from(&rec.id);
                 state.provider.clone_from(&rec.provider);
                 state.model = new_driver.current_model().or(rec.model);
                 state.items.clear();
+                state.status_badges.clear();
+                state.above_widgets.clear();
+                state.below_widgets.clear();
+                state.pending_dialog = None;
                 for msg in store.get_messages(&rec.id)? {
                     if msg.role == "user" {
                         state.items.push(TranscriptItem::User { text: msg.content });
@@ -1089,6 +1390,10 @@ async fn handle_slash_command(
                 runtime.models_rx = Some(spawn_model_prefetch(Arc::clone(&new_driver)));
                 runtime.driver = new_driver;
                 runtime.events_rx = new_rx;
+                runtime.bridge = new_bridge;
+                runtime.bridge_rx = new_bridge_rx;
+                runtime.provider_commands = new_commands;
+                runtime.driver_kind = provider_cfg.driver;
                 runtime.pending_handoff = None;
                 runtime.turn_blocked_by_error = false;
                 state.streaming = false;
@@ -1107,6 +1412,115 @@ async fn handle_slash_command(
             }
             None => state.push_system(format!("Session not found: {id_prefix}"), true),
         },
+        SlashCommand::Theme(None) => {
+            let names: Vec<String> = runtime
+                .pi_compat
+                .themes
+                .iter()
+                .map(|t| {
+                    let marker = if t.name == state.theme_name { "*" } else { " " };
+                    format!("{marker} {} ({})", t.name, t.source)
+                })
+                .collect();
+            let list = if names.is_empty() {
+                "  (no Pi themes discovered)".to_owned()
+            } else {
+                names.join("\n")
+            };
+            state.push_system(
+                format!(
+                    "Active theme: {}\nAvailable Pi themes (use /theme <name> or /theme default):\n{}",
+                    state.theme_name, list
+                ),
+                false,
+            );
+        }
+        SlashCommand::Theme(Some(requested)) => {
+            if requested.eq_ignore_ascii_case("default") {
+                "default".clone_into(&mut state.theme_name);
+                state.theme = UiTheme::default();
+                state.push_system("Switched TUI theme to default.", false);
+            } else if let Some(pi_theme) = runtime.pi_compat.resolve_theme(&requested) {
+                state.theme_name.clone_from(&pi_theme.name);
+                state.theme = UiTheme::from_pi_theme(pi_theme);
+                state.push_system(format!("Switched TUI theme to '{}'.", pi_theme.name), false);
+            } else {
+                state.push_system(
+                    format!("Theme '{requested}' not found. Run /theme to list available Pi themes."),
+                    true,
+                );
+            }
+        }
+        SlashCommand::Extensions => {
+            let mut lines = Vec::new();
+            let counts = extension_tier_counts(&runtime.pi_compat.extensions);
+            lines.push(format!(
+                "Pi compatibility ({}): {} packages, {} skills, {} prompts, {} themes, {} extensions",
+                if config.pi_compat.enabled { "enabled" } else { "disabled" },
+                runtime.pi_compat.packages.len(),
+                runtime.pi_compat.skills.len(),
+                runtime.pi_compat.prompts.len(),
+                runtime.pi_compat.themes.len(),
+                runtime.pi_compat.extensions.len(),
+            ));
+            if !counts.is_empty() {
+                let summary: Vec<String> =
+                    counts.into_iter().map(|(k, v)| format!("{k}:{v}")).collect();
+                lines.push(format!("  Extension tiers: {}", summary.join(" · ")));
+            }
+            if !runtime.pi_compat.skills.is_empty() {
+                let names: Vec<&str> = runtime
+                    .pi_compat
+                    .skills
+                    .iter()
+                    .take(12)
+                    .map(|s| s.name.as_str())
+                    .collect();
+                lines.push(format!("  Skills (/skill:<name>): {}", names.join(", ")));
+            }
+            if !runtime.pi_compat.prompts.is_empty() {
+                let names: Vec<String> = runtime
+                    .pi_compat
+                    .prompts
+                    .iter()
+                    .map(|p| format!("/{}", p.name))
+                    .collect();
+                lines.push(format!("  Prompt templates: {}", names.join(", ")));
+            }
+            if let Some(ref b) = runtime.bridge {
+                if !b.commands.is_empty() {
+                    let cmds: Vec<String> =
+                        b.commands.iter().map(|c| format!("/{}", c.name)).collect();
+                    lines.push(format!("  Bridged commands: {}", cmds.join(", ")));
+                }
+                if !b.tools.is_empty() {
+                    lines.push(format!("  Bridged MCP tools: {}", b.tools.join(", ")));
+                }
+                for w in &b.warnings {
+                    lines.push(format!("  [warn] {w}"));
+                }
+            } else if runtime.driver_kind == DriverKind::PiRpc
+                && !runtime.provider_commands.is_empty()
+            {
+                let cmds: Vec<String> = runtime
+                    .provider_commands
+                    .iter()
+                    .take(12)
+                    .map(|c| format!("/{}", c.name))
+                    .collect();
+                lines.push(format!("  Native Pi commands: {}", cmds.join(", ")));
+            }
+            for ext in &runtime.pi_compat.extensions {
+                lines.push(format!(
+                    "  [{}] {} ({}) — {}",
+                    ext.compatibility.as_str(),
+                    ext.name,
+                    ext.source,
+                    ext.reason
+                ));
+            }
+            state.push_system(lines.join("\n"), false);
+        }
         SlashCommand::Clear => {
             let current = state.provider.clone();
             if let Err(err) = switch_provider(
@@ -1120,8 +1534,67 @@ async fn handle_slash_command(
                 state.push_system("Started a fresh session.", false);
             }
         }
-        SlashCommand::Unknown(other) => {
-            state.push_system(format!("Unknown command '/{other}'. Try /help."), true);
+        SlashCommand::Custom { name, args } => {
+            let is_native_pi_cmd = runtime.driver_kind == DriverKind::PiRpc
+                && (runtime
+                    .provider_commands
+                    .iter()
+                    .any(|c| c.name.eq_ignore_ascii_case(&name))
+                    || name.starts_with("skill:"));
+
+            if is_native_pi_cmd {
+                submit_prompt_text(raw_input, raw_input, cwd, store, session_id, state, runtime)
+                    .await;
+            } else if let Some(expanded) = runtime.pi_compat.expand_slash_input(raw_input) {
+                match expanded {
+                    ExpandedInput::Skill {
+                        name: sname,
+                        expanded,
+                    } => {
+                        state.push_system(format!("Expanded Pi skill '/skill:{sname}'"), false);
+                        submit_prompt_text(
+                            raw_input,
+                            &expanded,
+                            cwd,
+                            store,
+                            session_id,
+                            state,
+                            runtime,
+                        )
+                        .await;
+                    }
+                    ExpandedInput::PromptTemplate {
+                        name: pname,
+                        expanded,
+                    } => {
+                        state.push_system(format!("Expanded Pi prompt '/{pname}'"), false);
+                        submit_prompt_text(
+                            raw_input,
+                            &expanded,
+                            cwd,
+                            store,
+                            session_id,
+                            state,
+                            runtime,
+                        )
+                        .await;
+                    }
+                }
+            } else if let Some(ref bridge) = runtime.bridge
+                && bridge.has_command(&name)
+            {
+                if let Err(err) = bridge.run_command(&name, &args).await {
+                    state.push_system(format!("Command '/{name}' failed: {err}"), true);
+                }
+            } else if runtime.driver_kind == DriverKind::PiRpc {
+                submit_prompt_text(raw_input, raw_input, cwd, store, session_id, state, runtime)
+                    .await;
+            } else {
+                state.push_system(
+                    format!("Unknown command '/{name}'. Try /help or /extensions."),
+                    true,
+                );
+            }
         }
     }
     Ok(false)
@@ -1147,20 +1620,30 @@ async fn switch_provider(
         None
     };
 
+    if let Some(ref b) = runtime.bridge {
+        b.shutdown().await;
+    }
     let _ = runtime.driver.close().await;
-    let (new_driver, new_rx) = factory
-        .start(
-            target,
-            &provider_cfg,
-            SessionStartOptions {
-                provider_name: target.to_owned(),
-                cwd: cwd.to_path_buf(),
-                approval: state.approval,
-                model: provider_cfg.model.clone(),
-                resume_native_id: None,
-            },
-        )
-        .await?;
+    let mut start_opts = SessionStartOptions::new(
+        target.to_owned(),
+        cwd.to_path_buf(),
+        state.approval,
+        provider_cfg.model.clone(),
+        None,
+    );
+    let bridge_pair = runtime
+        .pi_compat
+        .prepare_session(&config.pi_compat, provider_cfg.driver, &mut start_opts)
+        .await;
+    let (new_bridge, new_bridge_rx) = match bridge_pair {
+        Some((b, rx)) => (Some(b), Some(rx)),
+        None => (None, None),
+    };
+    let (new_driver, new_rx) = factory.start(target, &provider_cfg, start_opts).await?;
+    let new_commands = new_driver.list_commands().await.unwrap_or_default();
+    if let Some(ref b) = new_bridge {
+        b.notify_event("session_start", serde_json::json!({})).await;
+    }
 
     let new_model = new_driver.current_model();
     let new_native = new_driver.native_session_id();
@@ -1190,9 +1673,17 @@ async fn switch_provider(
     state.pending_approval = None;
     state.cached_models.clear();
     state.models_loaded = false;
+    state.pending_dialog = None;
+    state.status_badges.clear();
+    state.above_widgets.clear();
+    state.below_widgets.clear();
     runtime.models_rx = Some(spawn_model_prefetch(Arc::clone(&new_driver)));
     runtime.driver = new_driver;
     runtime.events_rx = new_rx;
+    runtime.bridge = new_bridge;
+    runtime.bridge_rx = new_bridge_rx;
+    runtime.provider_commands = new_commands;
+    runtime.driver_kind = provider_cfg.driver;
     runtime.pending_handoff = handoff_ctx;
     runtime.assistant_buf.clear();
     runtime.turn_blocked_by_error = false;
@@ -1219,80 +1710,142 @@ async fn switch_provider(
 
 fn draw_ui(frame: &mut Frame<'_>, state: &AppState) {
     let area = frame.area();
+    let t = &state.theme;
+
+    let above_lines: Vec<Line<'static>> = state
+        .above_widgets
+        .values()
+        .flatten()
+        .map(|l| Line::from(Span::styled(format!("  {l}"), Style::default().fg(t.muted))))
+        .collect();
+    let below_lines: Vec<Line<'static>> = state
+        .below_widgets
+        .values()
+        .flatten()
+        .map(|l| Line::from(Span::styled(format!("  {l}"), Style::default().fg(t.muted))))
+        .collect();
+    let above_h = (above_lines.len() as u16).min(6);
+    let below_h = if state.picker.is_some() || state.autocomplete.is_visible() {
+        0
+    } else {
+        (below_lines.len() as u16).min(6)
+    };
 
     // Compute dynamic vertical regions:
     // - Interactive picker replaces composer + autocomplete below the transcript (Pi style).
     // - Inline fzf autocomplete sits directly BELOW the prompt composer, above the footer (Pi style).
-    let (header_area, transcript_area, composer_area, menu_area, picker_area, footer_area) =
-        if let Some(ref picker) = state.picker {
-            let max_picker = area.height.saturating_sub(6);
-            let desired_items = picker.filtered.len().clamp(1, PICKER_MAX_VISIBLE) as u16;
-            let has_detail = picker
-                .selected_item()
-                .and_then(|f| f.item.detail.as_ref())
-                .is_some();
-            // top rule + title + query + spacer + items + counter + spacer + optional detail + hint + bottom rule
-            let chrome = 9 + u16::from(has_detail);
-            let picker_h = (desired_items + chrome).min(max_picker).max(5);
+    // - Pi extension above/below-editor widgets render cleanly around the composer.
+    let (
+        header_area,
+        transcript_area,
+        above_area,
+        composer_area,
+        menu_area,
+        below_area,
+        picker_area,
+        footer_area,
+    ) = if let Some(ref picker) = state.picker {
+        let max_picker = area.height.saturating_sub(6);
+        let desired_items = picker.filtered.len().clamp(1, PICKER_MAX_VISIBLE) as u16;
+        let has_detail = picker
+            .selected_item()
+            .and_then(|f| f.item.detail.as_ref())
+            .is_some();
+        // top rule + title + query + spacer + items + counter + spacer + optional detail + hint + bottom rule
+        let chrome = 9 + u16::from(has_detail);
+        let picker_h = (desired_items + chrome).min(max_picker).max(5);
+        let chunks = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([
+                Constraint::Length(1),
+                Constraint::Min(4),
+                Constraint::Length(picker_h),
+                Constraint::Length(1),
+            ])
+            .split(area);
+        (
+            chunks[0],
+            chunks[1],
+            None,
+            None,
+            None,
+            None,
+            Some(chunks[2]),
+            chunks[3],
+        )
+    } else if state.autocomplete.is_visible() {
+        let available_for_menu = area.height.saturating_sub(9 + above_h);
+        if available_for_menu >= 2 {
+            let max_rows =
+                INLINE_MENU_MAX_VISIBLE.min(usize::from(available_for_menu.saturating_sub(1)));
+            let visible_rows = state.autocomplete.items.len().min(max_rows);
+            let menu_h = visible_rows as u16 + 1; // rows + "(i/N)" counter line
             let chunks = Layout::default()
                 .direction(Direction::Vertical)
                 .constraints([
                     Constraint::Length(1),
                     Constraint::Min(4),
-                    Constraint::Length(picker_h),
+                    Constraint::Length(above_h),
+                    Constraint::Length(3),
+                    Constraint::Length(menu_h),
                     Constraint::Length(1),
                 ])
                 .split(area);
-            (chunks[0], chunks[1], None, None, Some(chunks[2]), chunks[3])
-        } else if state.autocomplete.is_visible() {
-            let available_for_menu = area.height.saturating_sub(9);
-            if available_for_menu >= 2 {
-                let max_rows =
-                    INLINE_MENU_MAX_VISIBLE.min(usize::from(available_for_menu.saturating_sub(1)));
-                let visible_rows = state.autocomplete.items.len().min(max_rows);
-                let menu_h = visible_rows as u16 + 1; // rows + "(i/N)" counter line
-                let chunks = Layout::default()
-                    .direction(Direction::Vertical)
-                    .constraints([
-                        Constraint::Length(1),
-                        Constraint::Min(4),
-                        Constraint::Length(3),
-                        Constraint::Length(menu_h),
-                        Constraint::Length(1),
-                    ])
-                    .split(area);
-                (
-                    chunks[0],
-                    chunks[1],
-                    Some(chunks[2]),
-                    Some(chunks[3]),
-                    None,
-                    chunks[4],
-                )
-            } else {
-                let chunks = Layout::default()
-                    .direction(Direction::Vertical)
-                    .constraints([
-                        Constraint::Length(1),
-                        Constraint::Min(5),
-                        Constraint::Length(3),
-                        Constraint::Length(1),
-                    ])
-                    .split(area);
-                (chunks[0], chunks[1], Some(chunks[2]), None, None, chunks[3])
-            }
+            (
+                chunks[0],
+                chunks[1],
+                (above_h > 0).then_some(chunks[2]),
+                Some(chunks[3]),
+                Some(chunks[4]),
+                None,
+                None,
+                chunks[5],
+            )
         } else {
             let chunks = Layout::default()
                 .direction(Direction::Vertical)
                 .constraints([
                     Constraint::Length(1),
                     Constraint::Min(5),
+                    Constraint::Length(above_h),
                     Constraint::Length(3),
                     Constraint::Length(1),
                 ])
                 .split(area);
-            (chunks[0], chunks[1], Some(chunks[2]), None, None, chunks[3])
-        };
+            (
+                chunks[0],
+                chunks[1],
+                (above_h > 0).then_some(chunks[2]),
+                Some(chunks[3]),
+                None,
+                None,
+                None,
+                chunks[4],
+            )
+        }
+    } else {
+        let chunks = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([
+                Constraint::Length(1),
+                Constraint::Min(5),
+                Constraint::Length(above_h),
+                Constraint::Length(3),
+                Constraint::Length(below_h),
+                Constraint::Length(1),
+            ])
+            .split(area);
+        (
+            chunks[0],
+            chunks[1],
+            (above_h > 0).then_some(chunks[2]),
+            Some(chunks[3]),
+            None,
+            (below_h > 0).then_some(chunks[4]),
+            None,
+            chunks[5],
+        )
+    };
 
     // 1. Header Bar
     let spinner_frames = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
@@ -1309,38 +1862,38 @@ fn draw_ui(frame: &mut Frame<'_>, state: &AppState) {
         Span::styled(
             " loomd ",
             Style::default()
-                .fg(Color::Black)
-                .bg(Color::Cyan)
+                .fg(t.badge_fg)
+                .bg(t.badge_bg)
                 .add_modifier(Modifier::BOLD),
         ),
         Span::raw(" "),
         Span::styled(
             state.provider.clone(),
             Style::default()
-                .fg(Color::Green)
+                .fg(t.success)
                 .add_modifier(Modifier::BOLD),
         ),
         Span::styled(
             format!(" ({})", state.model.as_deref().unwrap_or("default")),
-            Style::default().fg(Color::Gray),
+            Style::default().fg(t.muted),
         ),
         Span::raw("  │  "),
         Span::styled(
             format!("policy:{}", state.approval),
-            Style::default().fg(Color::Yellow),
+            Style::default().fg(t.warning),
         ),
         Span::raw("  │  "),
         Span::styled(
             format!("sid:{short_sid}"),
-            Style::default().fg(Color::DarkGray),
+            Style::default().fg(t.dim),
         ),
         Span::raw("  "),
         Span::styled(
             status_badge,
             if state.streaming {
-                Style::default().fg(Color::Black).bg(Color::Yellow)
+                Style::default().fg(Color::Black).bg(t.warning)
             } else {
-                Style::default().fg(Color::Green)
+                Style::default().fg(t.success)
             },
         ),
     ]);
@@ -1355,10 +1908,10 @@ fn draw_ui(frame: &mut Frame<'_>, state: &AppState) {
                     Span::styled(
                         "You › ",
                         Style::default()
-                            .fg(Color::Cyan)
+                            .fg(t.accent)
                             .add_modifier(Modifier::BOLD),
                     ),
-                    Span::raw(text.clone()),
+                    Span::styled(text.clone(), Style::default().fg(t.text)),
                 ]));
                 lines.push(Line::from(""));
             }
@@ -1375,7 +1928,7 @@ fn draw_ui(frame: &mut Frame<'_>, state: &AppState) {
                 lines.push(Line::from(Span::styled(
                     format!("{label} ›"),
                     Style::default()
-                        .fg(Color::Green)
+                        .fg(t.success)
                         .add_modifier(Modifier::BOLD),
                 )));
                 if !thinking.trim().is_empty() {
@@ -1389,12 +1942,12 @@ fn draw_ui(frame: &mut Frame<'_>, state: &AppState) {
                     lines.push(Line::from(Span::styled(
                         format!("  💭 {preview}"),
                         Style::default()
-                            .fg(Color::DarkGray)
+                            .fg(t.thinking)
                             .add_modifier(Modifier::ITALIC),
                     )));
                 }
                 if !text.is_empty() {
-                    lines.extend(render_markdown(text));
+                    lines.extend(render_markdown_themed(text, t));
                 }
                 lines.push(Line::from(""));
             }
@@ -1405,31 +1958,27 @@ fn draw_ui(frame: &mut Frame<'_>, state: &AppState) {
                 ..
             } => {
                 let (tag, color) = match status {
-                    ToolCallStatus::Pending | ToolCallStatus::InProgress => ("RUN", Color::Yellow),
-                    ToolCallStatus::Completed => ("OK ", Color::Green),
-                    ToolCallStatus::Failed => ("ERR", Color::Red),
+                    ToolCallStatus::Pending | ToolCallStatus::InProgress => ("RUN", t.warning),
+                    ToolCallStatus::Completed => ("OK ", t.success),
+                    ToolCallStatus::Failed => ("ERR", t.error),
                 };
                 let mut spans = vec![
                     Span::styled(
                         format!("  [{tag}] "),
                         Style::default().fg(color).add_modifier(Modifier::BOLD),
                     ),
-                    Span::styled(title.clone(), Style::default().fg(Color::White)),
+                    Span::styled(title.clone(), Style::default().fg(t.tool_title)),
                 ];
                 if let Some(p) = preview {
                     spans.push(Span::styled(
                         format!("  {p}"),
-                        Style::default().fg(Color::DarkGray),
+                        Style::default().fg(t.dim),
                     ));
                 }
                 lines.push(Line::from(spans));
             }
             TranscriptItem::System { text, is_error } => {
-                let color = if *is_error {
-                    Color::Red
-                } else {
-                    Color::DarkGray
-                };
+                let color = if *is_error { t.error } else { t.dim };
                 for l in text.lines() {
                     lines.push(Line::from(Span::styled(
                         format!("  {l}"),
@@ -1454,7 +2003,7 @@ fn draw_ui(frame: &mut Frame<'_>, state: &AppState) {
         .block(
             Block::default()
                 .borders(Borders::ALL)
-                .border_style(Style::default().fg(Color::DarkGray))
+                .border_style(Style::default().fg(t.border_muted))
                 .title(if state.scroll_from_bottom > 0 {
                     format!(" Conversation [scrolled +{}] ", state.scroll_from_bottom)
                 } else {
@@ -1465,21 +2014,33 @@ fn draw_ui(frame: &mut Frame<'_>, state: &AppState) {
         .scroll((scroll_y as u16, 0));
     frame.render_widget(transcript, transcript_area);
 
+    // 2b. Optional Above-Editor Extension Widgets
+    if let Some(a_area) = above_area {
+        frame.render_widget(Paragraph::new(above_lines), a_area);
+    }
+
     // 3. Input Composer + Inline Autocomplete OR Interactive Picker
     if let Some(p_area) = picker_area
         && let Some(ref picker) = state.picker
     {
-        render_picker(frame, p_area, picker, state.pending_approval.is_none());
-    } else if let Some(c_area) = composer_area {
-        let composer = Paragraph::new(state.input.as_str()).block(
-            Block::default()
-                .borders(Borders::ALL)
-                .border_style(Style::default().fg(Color::Cyan))
-                .title(" Prompt (/help · /provider · /handoff · @file) "),
+        render_picker(
+            frame,
+            p_area,
+            picker,
+            state.pending_approval.is_none() && state.pending_dialog.is_none(),
         );
+    } else if let Some(c_area) = composer_area {
+        let composer = Paragraph::new(state.input.as_str())
+            .style(Style::default().fg(t.text))
+            .block(
+                Block::default()
+                    .borders(Borders::ALL)
+                    .border_style(Style::default().fg(t.border))
+                    .title(" Prompt (/help · /provider · /handoff · /extensions · /theme · @file) "),
+            );
         frame.render_widget(composer, c_area);
 
-        if state.pending_approval.is_none() && c_area.width >= 3 {
+        if state.pending_approval.is_none() && state.pending_dialog.is_none() && c_area.width >= 3 {
             let cursor_x = c_area.x + 1 + state.input[..state.cursor].chars().count() as u16;
             let cursor_y = c_area.y + 1;
             let max_x = c_area.x + c_area.width.saturating_sub(2);
@@ -1491,7 +2052,12 @@ fn draw_ui(frame: &mut Frame<'_>, state: &AppState) {
         }
     }
 
-    // 4. Footer Bar
+    // 3b. Optional Below-Editor Extension Widgets
+    if let Some(b_area) = below_area {
+        frame.render_widget(Paragraph::new(below_lines), b_area);
+    }
+
+    // 4. Footer Bar (with key hints + Pi extension status badges)
     let usage_str = match &state.last_usage {
         Some(u) => format!(
             "in:{} out:{}{}",
@@ -1513,23 +2079,25 @@ fn draw_ui(frame: &mut Frame<'_>, state: &AppState) {
     } else {
         "Enter send · / commands · @ file · PgUp/PgDn scroll · Ctrl+C stop/quit"
     };
-    let footer = Line::from(vec![
+    let mut footer_spans = vec![
         Span::styled(
             format!(" {} ", state.status_hint),
-            Style::default().fg(Color::Gray),
+            Style::default().fg(t.muted),
         ),
         Span::raw("  │  "),
-        Span::styled(key_hints, Style::default().fg(Color::DarkGray)),
-        if usage_str.is_empty() {
-            Span::raw("")
-        } else {
-            Span::styled(
-                format!("  │  {usage_str}"),
-                Style::default().fg(Color::Cyan),
-            )
-        },
-    ]);
-    frame.render_widget(Paragraph::new(footer), footer_area);
+        Span::styled(key_hints, Style::default().fg(t.dim)),
+    ];
+    for badge in state.status_badges.values() {
+        footer_spans.push(Span::raw("  │  "));
+        footer_spans.push(Span::styled(badge.clone(), Style::default().fg(t.accent)));
+    }
+    if !usage_str.is_empty() {
+        footer_spans.push(Span::styled(
+            format!("  │  {usage_str}"),
+            Style::default().fg(t.accent),
+        ));
+    }
+    frame.render_widget(Paragraph::new(Line::from(footer_spans)), footer_area);
 
     // 5. Approval Modal Overlay
     if let Some(ref req) = state.pending_approval {
@@ -1540,7 +2108,7 @@ fn draw_ui(frame: &mut Frame<'_>, state: &AppState) {
             Line::from(Span::styled(
                 req.title.clone(),
                 Style::default()
-                    .fg(Color::Yellow)
+                    .fg(t.warning)
                     .add_modifier(Modifier::BOLD),
             )),
             Line::from(""),
@@ -1554,7 +2122,7 @@ fn draw_ui(frame: &mut Frame<'_>, state: &AppState) {
             };
             modal_lines.push(Line::from(Span::styled(
                 clipped,
-                Style::default().fg(Color::Gray),
+                Style::default().fg(t.muted),
             )));
             modal_lines.push(Line::from(""));
         }
@@ -1564,10 +2132,10 @@ fn draw_ui(frame: &mut Frame<'_>, state: &AppState) {
             let style = if selected {
                 Style::default()
                     .fg(Color::Black)
-                    .bg(Color::Yellow)
+                    .bg(t.selected_bg)
                     .add_modifier(Modifier::BOLD)
             } else {
-                Style::default().fg(Color::White)
+                Style::default().fg(t.text)
             };
             modal_lines.push(Line::from(Span::styled(
                 format!("{prefix}{}", opt.label),
@@ -1577,15 +2145,115 @@ fn draw_ui(frame: &mut Frame<'_>, state: &AppState) {
         modal_lines.push(Line::from(""));
         modal_lines.push(Line::from(Span::styled(
             "Keys: [↑/↓] select · [Enter] confirm · [y] allow · [a] session · [n/Esc] deny",
-            Style::default().fg(Color::DarkGray),
+            Style::default().fg(t.dim),
         )));
 
         let modal = Paragraph::new(modal_lines)
             .block(
                 Block::default()
                     .borders(Borders::ALL)
-                    .border_style(Style::default().fg(Color::Yellow))
+                    .border_style(Style::default().fg(t.warning))
                     .title(" Tool Approval Required "),
+            )
+            .wrap(Wrap { trim: false });
+        frame.render_widget(modal, popup);
+    } else if let Some(ref dlg) = state.pending_dialog {
+        // 6. Pi Extension UI Dialog Modal Overlay (select / confirm / input / editor)
+        let popup = centered_rect(72, 46, area);
+        frame.render_widget(Clear, popup);
+
+        let mut modal_lines = vec![
+            Line::from(Span::styled(
+                dlg.request.title.clone(),
+                Style::default()
+                    .fg(t.accent)
+                    .add_modifier(Modifier::BOLD),
+            )),
+            Line::from(""),
+        ];
+        if let Some(ref message) = dlg.request.message {
+            modal_lines.push(Line::from(Span::styled(
+                message.clone(),
+                Style::default().fg(t.muted),
+            )));
+            modal_lines.push(Line::from(""));
+        }
+
+        match dlg.request.kind {
+            UiDialogKind::Confirm => {
+                for (idx, label) in ["Confirm", "Cancel"].iter().enumerate() {
+                    let selected = idx == dlg.selected;
+                    let prefix = if selected { "▸ " } else { "  " };
+                    let style = if selected {
+                        Style::default()
+                            .fg(Color::Black)
+                            .bg(t.selected_bg)
+                            .add_modifier(Modifier::BOLD)
+                    } else {
+                        Style::default().fg(t.text)
+                    };
+                    modal_lines.push(Line::from(Span::styled(
+                        format!("{prefix}{label}"),
+                        style,
+                    )));
+                }
+                modal_lines.push(Line::from(""));
+                modal_lines.push(Line::from(Span::styled(
+                    "Keys: [y] confirm · [n/Esc] cancel · [Enter] submit",
+                    Style::default().fg(t.dim),
+                )));
+            }
+            UiDialogKind::Select => {
+                for (idx, opt) in dlg.request.options.iter().enumerate() {
+                    let selected = idx == dlg.selected;
+                    let prefix = if selected { "▸ " } else { "  " };
+                    let style = if selected {
+                        Style::default()
+                            .fg(Color::Black)
+                            .bg(t.selected_bg)
+                            .add_modifier(Modifier::BOLD)
+                    } else {
+                        Style::default().fg(t.text)
+                    };
+                    modal_lines.push(Line::from(Span::styled(
+                        format!("{prefix}{opt}"),
+                        style,
+                    )));
+                }
+                modal_lines.push(Line::from(""));
+                modal_lines.push(Line::from(Span::styled(
+                    "Keys: [↑/↓] select · [Enter] choose · [Esc] cancel",
+                    Style::default().fg(t.dim),
+                )));
+            }
+            UiDialogKind::Input | UiDialogKind::Editor => {
+                let shown = if dlg.text_input.is_empty() {
+                    dlg.request
+                        .placeholder
+                        .as_deref()
+                        .unwrap_or("(type a value...)")
+                        .to_owned()
+                } else {
+                    format!("{}▏", dlg.text_input)
+                };
+                modal_lines.push(Line::from(Span::styled(
+                    format!("> {shown}"),
+                    Style::default().fg(t.text),
+                )));
+                modal_lines.push(Line::from(""));
+                modal_lines.push(Line::from(Span::styled(
+                    "Keys: type text · [Enter] submit · [Esc] cancel",
+                    Style::default().fg(t.dim),
+                )));
+            }
+        }
+
+        let modal = Paragraph::new(modal_lines)
+            .block(
+                Block::default()
+                    .borders(Borders::ALL)
+                    .border_style(Style::default().fg(t.accent))
+                    .title(" Extension Prompt "),
             )
             .wrap(Wrap { trim: false });
         frame.render_widget(modal, popup);
@@ -2178,6 +2846,11 @@ mod herdr_tui_tests {
             assistant_buf: String::new(),
             herdr: HerdrReporter::from_config(HerdrConfig::new(&sock_path, "w1:p9")),
             turn_blocked_by_error: false,
+            pi_compat: PiCompatRegistry::default(),
+            bridge: None,
+            bridge_rx: None,
+            provider_commands: Vec::new(),
+            driver_kind: DriverKind::PiRpc,
         };
 
         // 1. Submit prompt via Enter
@@ -2210,6 +2883,7 @@ mod herdr_tui_tests {
                     kind: ApprovalOptionKind::AllowOnce,
                 }],
             }),
+            DialogOrigin::Driver,
             &mut state,
             &mut runtime,
             &store,
@@ -2236,6 +2910,7 @@ mod herdr_tui_tests {
                 stop_reason: StopReason::EndTurn,
                 usage: None,
             },
+            DialogOrigin::Driver,
             &mut state,
             &mut runtime,
             &store,
@@ -2246,6 +2921,7 @@ mod herdr_tui_tests {
         let original_sid = session_id.clone();
         handle_slash_command(
             SlashCommand::SwitchProvider(Some("codex".to_owned())),
+            "/provider codex",
             &config,
             &factory,
             &store,
@@ -2262,6 +2938,7 @@ mod herdr_tui_tests {
         // 8-10. /handoff claude -> keeps switched_sid, updates session & metadata
         handle_slash_command(
             SlashCommand::Handoff(Some("claude".to_owned())),
+            "/handoff claude",
             &config,
             &factory,
             &store,
@@ -2351,6 +3028,11 @@ mod herdr_tui_tests {
             assistant_buf: String::new(),
             herdr: HerdrReporter::from_config(HerdrConfig::new(&sock_path, "w1:p2")),
             turn_blocked_by_error: false,
+            pi_compat: PiCompatRegistry::default(),
+            bridge: None,
+            bridge_rx: None,
+            provider_commands: Vec::new(),
+            driver_kind: DriverKind::ClaudeStreamJson,
         };
 
         // Non-blocking warning must NOT emit blocked
@@ -2361,6 +3043,7 @@ mod herdr_tui_tests {
                 resets_at: None,
                 message: None,
             }),
+            DialogOrigin::Driver,
             &mut state,
             &mut runtime,
             &store,
@@ -2375,6 +3058,7 @@ mod herdr_tui_tests {
                 resets_at: None,
                 message: Some("limit reached".to_owned()),
             }),
+            DialogOrigin::Driver,
             &mut state,
             &mut runtime,
             &store,
@@ -2387,6 +3071,7 @@ mod herdr_tui_tests {
                 message: "ACP process exited during turn".to_owned(),
                 fatal: true,
             },
+            DialogOrigin::Driver,
             &mut state,
             &mut runtime,
             &store,
@@ -2397,6 +3082,7 @@ mod herdr_tui_tests {
                 stop_reason: StopReason::Error,
                 usage: None,
             },
+            DialogOrigin::Driver,
             &mut state,
             &mut runtime,
             &store,
@@ -2409,6 +3095,7 @@ mod herdr_tui_tests {
                 stop_reason: StopReason::EndTurn,
                 usage: None,
             },
+            DialogOrigin::Driver,
             &mut state,
             &mut runtime,
             &store,
@@ -2565,6 +3252,11 @@ mod pi_menu_ux_tests {
             assistant_buf: String::new(),
             herdr: HerdrReporter::noop(),
             turn_blocked_by_error: false,
+            pi_compat: PiCompatRegistry::default(),
+            bridge: None,
+            bridge_rx: None,
+            provider_commands: Vec::new(),
+            driver_kind: DriverKind::PiRpc,
         };
         (config, factory, store, session_id, state, runtime)
     }
@@ -2867,6 +3559,7 @@ mod pi_menu_ux_tests {
         // Open approval picker and cancel with Esc.
         handle_slash_command(
             SlashCommand::Approval(None),
+            "/approval",
             &config,
             &factory,
             &store,

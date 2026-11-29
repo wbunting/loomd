@@ -6,6 +6,22 @@ provider = "pi"
 approval = "ask" # ask | auto-edit | yolo | plan
 # store = "~/.local/share/loomd/sessions.db"
 
+[tui]
+# "auto" inherits the active theme from ~/.pi/agent/settings.json when available.
+# Set to "default" for loomd's built-in palette, or a Pi theme name (e.g. "opencode", "tokyonight").
+theme = "auto"
+
+[pi_compat]
+enabled = true
+discover_pi_dir = true       # auto-discover ~/.pi/agent/{settings.json,skills,prompts,themes,extensions}
+trust_project_pi = false     # opt-in before loading repo-local .pi/ resources
+skills = true                # inject Agent Skills catalog + /skill:<name> across all providers
+prompts = true               # expand Pi Markdown /prompt templates across all providers
+themes = true                # load Pi JSON themes in loomd-tui
+ts_bridge = "portable"       # off | portable | allowlist (for non-Pi providers)
+mcp_tool_bridge = true       # expose pi.registerTool() over local MCP on non-Pi providers
+disabled_extensions = ["herdr-agent-state"]
+
 [providers.agy]
 driver = "acp"
 command = ["agy", "acp"]

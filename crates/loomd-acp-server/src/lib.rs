@@ -12,8 +12,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use loomd_core::{
     ApprovalDecision, ApprovalMode, ApprovalOptionKind, ApprovalRequest, Config, DriverFactory,
     DriverSession, Result, RuntimeEvent, SessionStartOptions, SessionStore, StopReason,
-    ToolCallStatus,
+    ToolCallStatus, UiDialogResponse,
 };
+use loomd_pi_compat::{ExpandedInput, PiCompatRegistry, PiExtensionBridge};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::sync::{Mutex, mpsc, oneshot};
@@ -36,6 +37,7 @@ struct LiveAcpSession {
     driver: Arc<dyn DriverSession>,
     events_rx: Arc<Mutex<mpsc::UnboundedReceiver<RuntimeEvent>>>,
     pending_handoff: Option<String>,
+    bridge: Option<Arc<PiExtensionBridge>>,
 }
 
 /// Run the ACP JSON-RPC 2.0 server reading from `stdin` and writing to `stdout`.
@@ -87,11 +89,13 @@ where
         }
     });
 
+    let pi_compat = PiCompatRegistry::load(&config.pi_compat, &opts.cwd);
     let state = Arc::new(ServerState {
         config,
         factory,
         store,
         opts,
+        pi_compat,
         sessions: Mutex::new(HashMap::new()),
         outbound_rpcs: Mutex::new(HashMap::new()),
         next_client_req_id: AtomicU64::new(1),
@@ -137,7 +141,11 @@ where
     {
         let mut sessions = state.sessions.lock().await;
         for (_, sess) in sessions.drain() {
-            let _ = sess.lock().await.driver.close().await;
+            let guard = sess.lock().await;
+            if let Some(ref b) = guard.bridge {
+                b.shutdown().await;
+            }
+            let _ = guard.driver.close().await;
         }
     }
     drop(state);
@@ -150,6 +158,7 @@ struct ServerState {
     factory: Arc<dyn DriverFactory>,
     store: Arc<Mutex<SessionStore>>,
     opts: AcpServerOptions,
+    pi_compat: PiCompatRegistry,
     sessions: Mutex<HashMap<String, Arc<Mutex<LiveAcpSession>>>>,
     outbound_rpcs: Mutex<HashMap<u64, oneshot::Sender<Value>>>,
     next_client_req_id: AtomicU64,
@@ -275,7 +284,11 @@ impl ServerState {
                 if let Some(sid) = params.get("sessionId").and_then(Value::as_str)
                     && let Some(sess) = self.sessions.lock().await.remove(sid)
                 {
-                    let _ = sess.lock().await.driver.close().await;
+                    let guard = sess.lock().await;
+                    if let Some(ref b) = guard.bridge {
+                        b.shutdown().await;
+                    }
+                    let _ = guard.driver.close().await;
                 }
                 if let Some(id) = id {
                     self.send_result(&id, &json!({}));
@@ -339,15 +352,20 @@ impl ServerState {
             }
         };
 
-        let start_opts = SessionStartOptions {
-            provider_name: requested_provider.clone(),
-            cwd: cwd.clone(),
-            approval: self.opts.approval,
-            model: requested_model
+        let mut start_opts = SessionStartOptions::new(
+            requested_provider.clone(),
+            cwd.clone(),
+            self.opts.approval,
+            requested_model
                 .clone()
                 .or_else(|| provider_cfg.model.clone()),
-            resume_native_id: None,
-        };
+            None,
+        );
+        let bridge = self
+            .pi_compat
+            .prepare_session(&self.config.pi_compat, provider_cfg.driver, &mut start_opts)
+            .await
+            .map(|(b, _rx)| b);
 
         let (driver, events_rx) = match self
             .factory
@@ -356,6 +374,9 @@ impl ServerState {
         {
             Ok(pair) => pair,
             Err(err) => {
+                if let Some(ref b) = bridge {
+                    b.shutdown().await;
+                }
                 self.send_error(id, -32000, err.to_string());
                 return;
             }
@@ -373,6 +394,9 @@ impl ServerState {
         ) {
             Ok(r) => r,
             Err(err) => {
+                if let Some(ref b) = bridge {
+                    b.shutdown().await;
+                }
                 let _ = driver.close().await;
                 self.send_error(id, -32000, err.to_string());
                 return;
@@ -396,6 +420,7 @@ impl ServerState {
             driver,
             events_rx: Arc::new(Mutex::new(events_rx)),
             pending_handoff: None,
+            bridge,
         }));
         self.sessions.lock().await.insert(record.id, live);
 
@@ -447,13 +472,18 @@ impl ServerState {
             .and_then(Value::as_str)
             .map_or_else(|| PathBuf::from(&record.cwd), PathBuf::from);
 
-        let start_opts = SessionStartOptions {
-            provider_name: record.provider.clone(),
-            cwd: cwd.clone(),
-            approval: self.opts.approval,
-            model: record.model.clone(),
-            resume_native_id: record.native_session_id.clone(),
-        };
+        let mut start_opts = SessionStartOptions::new(
+            record.provider.clone(),
+            cwd.clone(),
+            self.opts.approval,
+            record.model.clone(),
+            record.native_session_id.clone(),
+        );
+        let bridge = self
+            .pi_compat
+            .prepare_session(&self.config.pi_compat, provider_cfg.driver, &mut start_opts)
+            .await
+            .map(|(b, _rx)| b);
 
         let (driver, events_rx) = match self
             .factory
@@ -462,6 +492,9 @@ impl ServerState {
         {
             Ok(pair) => pair,
             Err(err) => {
+                if let Some(ref b) = bridge {
+                    b.shutdown().await;
+                }
                 self.send_error(id, -32000, err.to_string());
                 return;
             }
@@ -484,6 +517,7 @@ impl ServerState {
             driver,
             events_rx: Arc::new(Mutex::new(events_rx)),
             pending_handoff: None,
+            bridge,
         }));
         self.sessions.lock().await.insert(record.id, live);
 
@@ -598,12 +632,17 @@ impl ServerState {
             .cloned()
             .ok_or_else(|| format!("session not found: {sid}"))?;
 
-        let (cwd, approval, old_driver) = {
-            let guard = sess_arc.lock().await;
+        let (cwd, approval, old_driver, old_bridge) = {
+            let mut guard = sess_arc.lock().await;
             if guard.provider_name == target_provider {
                 return Ok(());
             }
-            (guard.cwd.clone(), guard.approval, Arc::clone(&guard.driver))
+            (
+                guard.cwd.clone(),
+                guard.approval,
+                Arc::clone(&guard.driver),
+                guard.bridge.take(),
+            )
         };
 
         let handoff = self
@@ -613,21 +652,27 @@ impl ServerState {
             .build_handoff_context(sid, 16_000)
             .ok();
 
+        if let Some(b) = old_bridge {
+            b.shutdown().await;
+        }
         let _ = old_driver.close().await;
+
+        let mut start_opts = SessionStartOptions::new(
+            target_provider.to_owned(),
+            cwd,
+            approval,
+            provider_cfg.model.clone(),
+            None,
+        );
+        let new_bridge = self
+            .pi_compat
+            .prepare_session(&self.config.pi_compat, provider_cfg.driver, &mut start_opts)
+            .await
+            .map(|(b, _rx)| b);
 
         let (new_driver, new_rx) = self
             .factory
-            .start(
-                target_provider,
-                &provider_cfg,
-                SessionStartOptions {
-                    provider_name: target_provider.to_owned(),
-                    cwd,
-                    approval,
-                    model: provider_cfg.model.clone(),
-                    resume_native_id: None,
-                },
-            )
+            .start(target_provider, &provider_cfg, start_opts)
             .await
             .map_err(|e| e.to_string())?;
 
@@ -646,6 +691,7 @@ impl ServerState {
         guard.driver = new_driver;
         guard.events_rx = Arc::new(Mutex::new(new_rx));
         guard.pending_handoff = handoff;
+        guard.bridge = new_bridge;
         Ok(())
     }
 
@@ -666,20 +712,43 @@ impl ServerState {
             return;
         };
 
-        let (driver, events_rx, provider_name, model, effective_prompt) = {
+        let expanded_prompt = match self.pi_compat.expand_slash_input(&prompt_text) {
+            Some(ExpandedInput::Skill { expanded, .. } | ExpandedInput::PromptTemplate { expanded, .. }) => {
+                expanded
+            }
+            None => prompt_text.clone(),
+        };
+
+        let (driver, events_rx, provider_name, model, pending_handoff, bridge) = {
             let mut guard = sess_arc.lock().await;
-            let effective = match guard.pending_handoff.take() {
-                Some(handoff) => format!("{handoff}\n\n{prompt_text}"),
-                None => prompt_text.clone(),
-            };
             (
                 Arc::clone(&guard.driver),
                 Arc::clone(&guard.events_rx),
                 guard.provider_name.clone(),
                 guard.model.clone(),
-                effective,
+                guard.pending_handoff.take(),
+                guard.bridge.clone(),
             )
         };
+
+        let mut final_body = expanded_prompt;
+        let mut bridge_ctx = None;
+        if let Some(ref b) = bridge
+            && let Ok(res) = b.before_prompt(&final_body).await
+        {
+            final_body = res.prompt;
+            bridge_ctx = res.injected_context;
+        }
+
+        let mut sections = Vec::new();
+        if let Some(handoff) = pending_handoff {
+            sections.push(handoff);
+        }
+        if let Some(ctx) = bridge_ctx {
+            sections.push(format!("<pi_extension_context>\n{ctx}\n</pi_extension_context>"));
+        }
+        sections.push(final_body);
+        let effective_prompt = sections.join("\n\n");
 
         let _ = self.store.lock().await.append_message(
             sid,
@@ -802,8 +871,17 @@ impl ServerState {
                     stop_reason = sr;
                     break;
                 }
+                RuntimeEvent::UiDialogRequested(dlg) => {
+                    let _ = driver
+                        .respond_ui_dialog(&dlg.request_id, UiDialogResponse::Cancelled)
+                        .await;
+                }
                 RuntimeEvent::Usage(_)
                 | RuntimeEvent::Notice { .. }
+                | RuntimeEvent::UiStatus { .. }
+                | RuntimeEvent::UiWidget { .. }
+                | RuntimeEvent::UiTitle { .. }
+                | RuntimeEvent::SetEditorText { .. }
                 | RuntimeEvent::ProviderExtension { .. } => {}
             }
         }
