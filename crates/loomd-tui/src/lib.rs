@@ -1,7 +1,9 @@
 //! Interactive Ratatui + Crossterm TUI for `loomd`.
 
 pub mod app;
+pub mod fuzzy;
 pub mod markdown;
+pub mod menu;
 
 use std::io;
 use std::path::{Path, PathBuf};
@@ -23,8 +25,8 @@ use loomd_core::herdr::{
 };
 use loomd_core::{
     ApprovalDecision, ApprovalMode, ApprovalOptionKind, Config, DriverFactory, DriverSession,
-    HerdrAgentState, HerdrReporter, Result, RuntimeEvent, SessionStartOptions, SessionStore,
-    StopReason, ToolCallStatus,
+    HerdrAgentState, HerdrReporter, ModelInfo, Result, RuntimeEvent, SessionStartOptions,
+    SessionStore, StopReason, ToolCallStatus,
 };
 use loomd_drivers::check_providers_health;
 use ratatui::backend::CrosstermBackend;
@@ -33,10 +35,15 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, Paragraph, Wrap};
 use ratatui::{Frame, Terminal};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 
 use crate::app::{AppState, SlashCommand, TranscriptItem, expand_at_files, parse_slash_command};
 use crate::markdown::render_markdown;
+use crate::menu::{
+    AutocompleteState, AutocompleteTrigger, FilteredItem, INLINE_MENU_MAX_VISIBLE,
+    PICKER_MAX_VISIBLE, PickerKind, PickerState, approval_items, model_items, provider_items,
+    session_items,
+};
 
 /// Launch parameters for the interactive TUI.
 #[derive(Debug, Clone)]
@@ -52,10 +59,20 @@ pub struct TuiLaunchOptions {
 struct ActiveRuntime {
     driver: Arc<dyn DriverSession>,
     events_rx: mpsc::UnboundedReceiver<RuntimeEvent>,
+    models_rx: Option<oneshot::Receiver<Vec<ModelInfo>>>,
     pending_handoff: Option<String>,
     assistant_buf: String,
     herdr: HerdrReporter,
     turn_blocked_by_error: bool,
+}
+
+fn spawn_model_prefetch(driver: Arc<dyn DriverSession>) -> oneshot::Receiver<Vec<ModelInfo>> {
+    let (tx, rx) = oneshot::channel();
+    tokio::spawn(async move {
+        let models = driver.list_models().await.unwrap_or_default();
+        let _ = tx.send(models);
+    });
+    rx
 }
 
 /// Run the interactive Ratatui TUI until the user exits.
@@ -126,6 +143,7 @@ pub async fn run_tui(
         opts.approval,
         session_record.id.clone(),
     );
+    state.cached_providers = check_providers_health(&config);
 
     // Preload prior messages when resuming a saved session.
     if let Ok(prior) = store.get_messages(&session_record.id)
@@ -164,9 +182,11 @@ pub async fn run_tui(
     herdr.report_session(&session_record.id, Some(start_source));
     herdr.report_metadata(&state.provider, state.model.as_deref());
 
+    let models_rx = Some(spawn_model_prefetch(Arc::clone(&driver)));
     let mut runtime = ActiveRuntime {
         driver,
         events_rx,
+        models_rx,
         pending_handoff: None,
         assistant_buf: String::new(),
         herdr,
@@ -228,6 +248,19 @@ async fn tui_event_loop(
                     state.spinner_tick = state.spinner_tick.wrapping_add(1);
                 }
             }
+            models_res = async {
+                match runtime.models_rx.as_mut() {
+                    Some(rx) => rx.await.ok(),
+                    None => std::future::pending().await,
+                }
+            } => {
+                runtime.models_rx = None;
+                if let Some(models) = models_res {
+                    state.cached_models = models;
+                    state.models_loaded = true;
+                    state.refresh_autocomplete(cwd, store);
+                }
+            }
             maybe_evt = runtime.events_rx.recv() => {
                 if let Some(evt) = maybe_evt {
                     handle_runtime_event(evt, state, runtime, store, session_id);
@@ -269,10 +302,18 @@ async fn tui_event_loop(
                     }
                     Some(Ok(Event::Mouse(mouse))) => match mouse.kind {
                         MouseEventKind::ScrollUp => {
-                            state.scroll_from_bottom = state.scroll_from_bottom.saturating_add(3);
+                            if let Some(picker) = state.picker.as_mut() {
+                                picker.move_up();
+                            } else {
+                                state.scroll_from_bottom = state.scroll_from_bottom.saturating_add(3);
+                            }
                         }
                         MouseEventKind::ScrollDown => {
-                            state.scroll_from_bottom = state.scroll_from_bottom.saturating_sub(3);
+                            if let Some(picker) = state.picker.as_mut() {
+                                picker.move_down();
+                            } else {
+                                state.scroll_from_bottom = state.scroll_from_bottom.saturating_sub(3);
+                            }
                         }
                         _ => {}
                     },
@@ -516,8 +557,129 @@ async fn handle_key_event(
         return Ok(false);
     }
 
+    // Lazily populate provider health cache (e.g. in tests or before first autocomplete).
+    if state.cached_providers.is_empty() {
+        state.cached_providers = check_providers_health(config);
+    }
+
+    // Interactive Pi-style fzf selector (/model, /provider, /handoff, /approval, /resume).
+    if state.picker.is_some() {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        match key.code {
+            KeyCode::Esc => {
+                state.picker = None;
+                "Ready".clone_into(&mut state.status_hint);
+                return Ok(false);
+            }
+            KeyCode::Char('c') if ctrl => {
+                state.picker = None;
+                "Ready".clone_into(&mut state.status_hint);
+                return Ok(false);
+            }
+            KeyCode::Up => {
+                if let Some(p) = state.picker.as_mut() {
+                    p.move_up();
+                }
+            }
+            KeyCode::Down => {
+                if let Some(p) = state.picker.as_mut() {
+                    p.move_down();
+                }
+            }
+            KeyCode::Char('p') if ctrl => {
+                if let Some(p) = state.picker.as_mut() {
+                    p.move_up();
+                }
+            }
+            KeyCode::Char('n') if ctrl => {
+                if let Some(p) = state.picker.as_mut() {
+                    p.move_down();
+                }
+            }
+            KeyCode::PageUp => {
+                if let Some(p) = state.picker.as_mut() {
+                    p.page_up();
+                }
+            }
+            KeyCode::PageDown => {
+                if let Some(p) = state.picker.as_mut() {
+                    p.page_down();
+                }
+            }
+            KeyCode::Left => {
+                if let Some(p) = state.picker.as_mut() {
+                    p.move_left();
+                }
+            }
+            KeyCode::Right => {
+                if let Some(p) = state.picker.as_mut() {
+                    p.move_right();
+                }
+            }
+            KeyCode::Home => {
+                if let Some(p) = state.picker.as_mut() {
+                    p.cursor = 0;
+                }
+            }
+            KeyCode::End => {
+                if let Some(p) = state.picker.as_mut() {
+                    p.cursor = p.query.len();
+                }
+            }
+            KeyCode::Backspace => {
+                if let Some(p) = state.picker.as_mut() {
+                    p.backspace();
+                }
+            }
+            KeyCode::Delete => {
+                if let Some(p) = state.picker.as_mut() {
+                    p.delete_forward();
+                }
+            }
+            KeyCode::Char('u') if ctrl => {
+                if let Some(p) = state.picker.as_mut() {
+                    p.clear_query();
+                }
+            }
+            KeyCode::Char('w') if ctrl => {
+                if let Some(p) = state.picker.as_mut() {
+                    p.delete_word_back();
+                }
+            }
+            KeyCode::Enter => {
+                let picked = state.picker.as_ref().and_then(|p| {
+                    p.selected_item()
+                        .map(|sel| (p.kind, sel.item.value.clone()))
+                });
+                if let Some((kind, value)) = picked {
+                    state.picker = None;
+                    "Ready".clone_into(&mut state.status_hint);
+                    let cmd = match kind {
+                        PickerKind::Model => SlashCommand::Model(Some(value)),
+                        PickerKind::Provider => SlashCommand::SwitchProvider(Some(value)),
+                        PickerKind::Handoff => SlashCommand::Handoff(Some(value)),
+                        PickerKind::Approval => SlashCommand::Approval(Some(value)),
+                        PickerKind::Resume => SlashCommand::Resume(Some(value)),
+                    };
+                    return handle_slash_command(
+                        cmd, config, factory, store, cwd, session_id, state, runtime,
+                    )
+                    .await;
+                }
+            }
+            KeyCode::Char(c) if !ctrl && !key.modifiers.contains(KeyModifiers::ALT) => {
+                if let Some(p) = state.picker.as_mut() {
+                    p.insert_char(c);
+                }
+            }
+            _ => {}
+        }
+        return Ok(false);
+    }
+
     // Ctrl+C interrupts active turn, or quits when idle.
-    if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
+    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+    if ctrl && key.code == KeyCode::Char('c') {
         if state.streaming {
             let _ = runtime.driver.interrupt().await;
             "Interrupting...".clone_into(&mut state.status_hint);
@@ -525,8 +687,81 @@ async fn handle_key_event(
         }
         return Ok(true);
     }
-    if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('d') {
+    if ctrl && key.code == KeyCode::Char('d') {
         return Ok(true);
+    }
+
+    // Inline fzf autocomplete menu navigation when visible below the prompt.
+    if state.autocomplete.is_visible() {
+        match key.code {
+            KeyCode::Esc => {
+                state.autocomplete.dismiss(&state.input);
+                return Ok(false);
+            }
+            KeyCode::Up => {
+                state.autocomplete.move_up();
+                return Ok(false);
+            }
+            KeyCode::Down => {
+                state.autocomplete.move_down();
+                return Ok(false);
+            }
+            KeyCode::Char('p') if ctrl => {
+                state.autocomplete.move_up();
+                return Ok(false);
+            }
+            KeyCode::Char('n') if ctrl => {
+                state.autocomplete.move_down();
+                return Ok(false);
+            }
+            KeyCode::Tab => {
+                state.accept_autocomplete_completion(cwd, store);
+                return Ok(false);
+            }
+            KeyCode::Enter => {
+                let trigger = state.autocomplete.trigger.clone();
+                let selected = state.autocomplete.selected_item().cloned();
+                if let (Some(trig), Some(sel)) = (trigger, selected) {
+                    match trig {
+                        AutocompleteTrigger::AtFile { .. } => {
+                            state.accept_autocomplete_completion(cwd, store);
+                            return Ok(false);
+                        }
+                        AutocompleteTrigger::SlashCommand { .. } => {
+                            let full_cmd = format!("/{}", sel.item.value);
+                            let _ = state.take_input();
+                            if state.history.last() != Some(&full_cmd) {
+                                state.history.push(full_cmd.clone());
+                            }
+                            state.scroll_from_bottom = 0;
+                            if let Some(cmd) = parse_slash_command(&full_cmd) {
+                                return handle_slash_command(
+                                    cmd, config, factory, store, cwd, session_id, state, runtime,
+                                )
+                                .await;
+                            }
+                            return Ok(false);
+                        }
+                        AutocompleteTrigger::SlashArg { cmd_name, .. } => {
+                            let full_cmd = format!("/{cmd_name} {}", sel.item.value);
+                            let _ = state.take_input();
+                            if state.history.last() != Some(&full_cmd) {
+                                state.history.push(full_cmd.clone());
+                            }
+                            state.scroll_from_bottom = 0;
+                            if let Some(cmd) = parse_slash_command(&full_cmd) {
+                                return handle_slash_command(
+                                    cmd, config, factory, store, cwd, session_id, state, runtime,
+                                )
+                                .await;
+                            }
+                            return Ok(false);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
     }
 
     match key.code {
@@ -536,14 +771,46 @@ async fn handle_key_event(
         KeyCode::PageDown => {
             state.scroll_from_bottom = state.scroll_from_bottom.saturating_sub(8);
         }
-        KeyCode::Up => state.history_up(),
-        KeyCode::Down => state.history_down(),
-        KeyCode::Left => state.move_left(),
-        KeyCode::Right => state.move_right(),
-        KeyCode::Home => state.cursor = 0,
-        KeyCode::End => state.cursor = state.input.len(),
-        KeyCode::Backspace => state.backspace(),
-        KeyCode::Delete => state.delete_forward(),
+        KeyCode::Up => {
+            state.history_up();
+            state.refresh_autocomplete(cwd, store);
+        }
+        KeyCode::Down => {
+            state.history_down();
+            state.refresh_autocomplete(cwd, store);
+        }
+        KeyCode::Left => {
+            state.move_left();
+            state.refresh_autocomplete(cwd, store);
+        }
+        KeyCode::Right => {
+            state.move_right();
+            state.refresh_autocomplete(cwd, store);
+        }
+        KeyCode::Home => {
+            state.cursor = 0;
+            state.refresh_autocomplete(cwd, store);
+        }
+        KeyCode::End => {
+            state.cursor = state.input.len();
+            state.refresh_autocomplete(cwd, store);
+        }
+        KeyCode::Backspace => {
+            state.backspace();
+            state.refresh_autocomplete(cwd, store);
+        }
+        KeyCode::Delete => {
+            state.delete_forward();
+            state.refresh_autocomplete(cwd, store);
+        }
+        KeyCode::Char('u') if ctrl => {
+            state.clear_input();
+            state.refresh_autocomplete(cwd, store);
+        }
+        KeyCode::Char('w') if ctrl => {
+            state.delete_word_back();
+            state.refresh_autocomplete(cwd, store);
+        }
         KeyCode::Enter => {
             let raw = state.take_input();
             let trimmed = raw.trim();
@@ -600,11 +867,9 @@ async fn handle_key_event(
                 state.push_system(err_msg, true);
             }
         }
-        KeyCode::Char(c)
-            if !key.modifiers.contains(KeyModifiers::CONTROL)
-                && !key.modifiers.contains(KeyModifiers::ALT) =>
-        {
+        KeyCode::Char(c) if !ctrl && !key.modifiers.contains(KeyModifiers::ALT) => {
             state.insert_char(c);
+            state.refresh_autocomplete(cwd, store);
         }
         _ => {}
     }
@@ -627,12 +892,13 @@ async fn handle_slash_command(
         SlashCommand::Quit => return Ok(true),
         SlashCommand::Help => {
             state.push_system(
-                "Commands:\n  /providers            List configured CLI providers & status\n  /provider <name>      Switch to a fresh session on <name>\n  /handoff <name>       Transfer current conversation transcript to <name>\n  /model [id]           Show available models or switch model\n  /approval <mode>      Set policy: ask | auto-edit | yolo | plan\n  /sessions             List saved SQLite sessions\n  /resume <id>          Resume a saved session by ID prefix\n  /clear                Start a fresh session\n  /quit                 Exit loomd",
+                "Commands (type / for fuzzy menu, @ for fuzzy file attach):\n  /model [id]           Select or switch model (opens selector UI)\n  /provider [name]      Switch to a fresh session on provider (opens selector)\n  /handoff [name]       Transfer current transcript to provider (opens selector)\n  /approval [mode]      Set policy: ask | auto-edit | yolo | plan (opens selector)\n  /resume [id]          Resume a saved session (opens selector)\n  /providers            List configured CLI providers & status\n  /sessions             List saved SQLite sessions\n  /clear                Start a fresh session\n  /quit                 Exit loomd",
                 false,
             );
         }
         SlashCommand::Providers => {
             let health = check_providers_health(config);
+            state.cached_providers.clone_from(&health);
             let lines: Vec<String> = health
                 .into_iter()
                 .map(|h| {
@@ -643,7 +909,19 @@ async fn handle_slash_command(
                 .collect();
             state.push_system(format!("Providers:\n{}", lines.join("\n")), false);
         }
-        SlashCommand::SwitchProvider(target) => {
+        SlashCommand::SwitchProvider(None) => {
+            let health = check_providers_health(config);
+            state.cached_providers.clone_from(&health);
+            let items = provider_items(&health, &state.provider);
+            state.picker = Some(PickerState::new(
+                PickerKind::Provider,
+                "Select provider",
+                Some("Switch to a fresh session on a configured provider".to_owned()),
+                items,
+            ));
+            "Select provider".clone_into(&mut state.status_hint);
+        }
+        SlashCommand::SwitchProvider(Some(target)) => {
             if let Err(err) = switch_provider(
                 config, factory, store, cwd, session_id, state, runtime, &target, false, "switch",
             )
@@ -652,7 +930,19 @@ async fn handle_slash_command(
                 state.push_system(format!("Switch failed: {err}"), true);
             }
         }
-        SlashCommand::Handoff(target) => {
+        SlashCommand::Handoff(None) => {
+            let health = check_providers_health(config);
+            state.cached_providers.clone_from(&health);
+            let items = provider_items(&health, &state.provider);
+            state.picker = Some(PickerState::new(
+                PickerKind::Handoff,
+                "Handoff conversation to provider",
+                Some("Transfer current transcript context to the selected provider".to_owned()),
+                items,
+            ));
+            "Select handoff target".clone_into(&mut state.status_hint);
+        }
+        SlashCommand::Handoff(Some(target)) => {
             if let Err(err) = switch_provider(
                 config, factory, store, cwd, session_id, state, runtime, &target, true, "handoff",
             )
@@ -662,7 +952,14 @@ async fn handle_slash_command(
             }
         }
         SlashCommand::Model(None) => {
-            let models = runtime.driver.list_models().await.unwrap_or_default();
+            let models = if state.models_loaded && !state.cached_models.is_empty() {
+                state.cached_models.clone()
+            } else {
+                let fetched = runtime.driver.list_models().await.unwrap_or_default();
+                state.cached_models.clone_from(&fetched);
+                state.models_loaded = true;
+                fetched
+            };
             if models.is_empty() {
                 state.push_system(
                     format!(
@@ -672,20 +969,14 @@ async fn handle_slash_command(
                     false,
                 );
             } else {
-                let preview: Vec<String> = models
-                    .iter()
-                    .take(15)
-                    .map(|m| format!("  {} ({})", m.id, m.name))
-                    .collect();
-                state.push_system(
-                    format!(
-                        "Active model: {}\nAvailable ({} total):\n{}",
-                        state.model.as_deref().unwrap_or("default"),
-                        models.len(),
-                        preview.join("\n")
-                    ),
-                    false,
-                );
+                let items = model_items(&models, state.model.as_deref());
+                state.picker = Some(PickerState::new(
+                    PickerKind::Model,
+                    format!("Select model ({})", state.provider),
+                    Some("Only showing models from configured providers".to_owned()),
+                    items,
+                ));
+                "Select model".clone_into(&mut state.status_hint);
             }
         }
         SlashCommand::Model(Some(model_id)) => match runtime.driver.set_model(&model_id).await {
@@ -705,7 +996,14 @@ async fn handle_slash_command(
             Err(err) => state.push_system(format!("Model switch failed: {err}"), true),
         },
         SlashCommand::Approval(None) => {
-            state.push_system(format!("Current approval mode: {}", state.approval), false);
+            let items = approval_items(state.approval);
+            state.picker = Some(PickerState::new(
+                PickerKind::Approval,
+                "Select approval policy",
+                Some(format!("Current approval mode: {}", state.approval)),
+                items,
+            ));
+            "Select approval policy".clone_into(&mut state.status_hint);
         }
         SlashCommand::Approval(Some(raw)) => match raw.parse::<ApprovalMode>() {
             Ok(mode) => {
@@ -736,7 +1034,23 @@ async fn handle_slash_command(
                 state.push_system(format!("Recent sessions:\n{}", lines.join("\n")), false);
             }
         }
-        SlashCommand::Resume(id_prefix) => match store.get_session(&id_prefix)? {
+        SlashCommand::Resume(None) => {
+            let list = store.list_sessions(50).unwrap_or_default();
+            if list.is_empty() {
+                state.push_system("No saved sessions.", false);
+            } else {
+                let items = session_items(&list, session_id);
+                state.cached_sessions = list;
+                state.picker = Some(PickerState::new(
+                    PickerKind::Resume,
+                    "Resume saved session",
+                    Some(format!("{} saved session(s)", items.len())),
+                    items,
+                ));
+                "Resume session".clone_into(&mut state.status_hint);
+            }
+        }
+        SlashCommand::Resume(Some(id_prefix)) => match store.get_session(&id_prefix)? {
             Some(rec) => {
                 let provider_cfg = config.provider(&rec.provider)?.clone();
                 let _ = runtime.driver.close().await;
@@ -770,6 +1084,9 @@ async fn handle_slash_command(
                         });
                     }
                 }
+                state.cached_models.clear();
+                state.models_loaded = false;
+                runtime.models_rx = Some(spawn_model_prefetch(Arc::clone(&new_driver)));
                 runtime.driver = new_driver;
                 runtime.events_rx = new_rx;
                 runtime.pending_handoff = None;
@@ -871,6 +1188,9 @@ async fn switch_provider(
     state.model = new_model;
     state.streaming = false;
     state.pending_approval = None;
+    state.cached_models.clear();
+    state.models_loaded = false;
+    runtime.models_rx = Some(spawn_model_prefetch(Arc::clone(&new_driver)));
     runtime.driver = new_driver;
     runtime.events_rx = new_rx;
     runtime.pending_handoff = handoff_ctx;
@@ -899,15 +1219,80 @@ async fn switch_provider(
 
 fn draw_ui(frame: &mut Frame<'_>, state: &AppState) {
     let area = frame.area();
-    let chunks = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Length(1),
-            Constraint::Min(5),
-            Constraint::Length(3),
-            Constraint::Length(1),
-        ])
-        .split(area);
+
+    // Compute dynamic vertical regions:
+    // - Interactive picker replaces composer + autocomplete below the transcript (Pi style).
+    // - Inline fzf autocomplete sits directly BELOW the prompt composer, above the footer (Pi style).
+    let (header_area, transcript_area, composer_area, menu_area, picker_area, footer_area) =
+        if let Some(ref picker) = state.picker {
+            let max_picker = area.height.saturating_sub(6);
+            let desired_items = picker.filtered.len().clamp(1, PICKER_MAX_VISIBLE) as u16;
+            let has_detail = picker
+                .selected_item()
+                .and_then(|f| f.item.detail.as_ref())
+                .is_some();
+            // top rule + title + query + spacer + items + counter + spacer + optional detail + hint + bottom rule
+            let chrome = 9 + u16::from(has_detail);
+            let picker_h = (desired_items + chrome).min(max_picker).max(5);
+            let chunks = Layout::default()
+                .direction(Direction::Vertical)
+                .constraints([
+                    Constraint::Length(1),
+                    Constraint::Min(4),
+                    Constraint::Length(picker_h),
+                    Constraint::Length(1),
+                ])
+                .split(area);
+            (chunks[0], chunks[1], None, None, Some(chunks[2]), chunks[3])
+        } else if state.autocomplete.is_visible() {
+            let available_for_menu = area.height.saturating_sub(9);
+            if available_for_menu >= 2 {
+                let max_rows =
+                    INLINE_MENU_MAX_VISIBLE.min(usize::from(available_for_menu.saturating_sub(1)));
+                let visible_rows = state.autocomplete.items.len().min(max_rows);
+                let menu_h = visible_rows as u16 + 1; // rows + "(i/N)" counter line
+                let chunks = Layout::default()
+                    .direction(Direction::Vertical)
+                    .constraints([
+                        Constraint::Length(1),
+                        Constraint::Min(4),
+                        Constraint::Length(3),
+                        Constraint::Length(menu_h),
+                        Constraint::Length(1),
+                    ])
+                    .split(area);
+                (
+                    chunks[0],
+                    chunks[1],
+                    Some(chunks[2]),
+                    Some(chunks[3]),
+                    None,
+                    chunks[4],
+                )
+            } else {
+                let chunks = Layout::default()
+                    .direction(Direction::Vertical)
+                    .constraints([
+                        Constraint::Length(1),
+                        Constraint::Min(5),
+                        Constraint::Length(3),
+                        Constraint::Length(1),
+                    ])
+                    .split(area);
+                (chunks[0], chunks[1], Some(chunks[2]), None, None, chunks[3])
+            }
+        } else {
+            let chunks = Layout::default()
+                .direction(Direction::Vertical)
+                .constraints([
+                    Constraint::Length(1),
+                    Constraint::Min(5),
+                    Constraint::Length(3),
+                    Constraint::Length(1),
+                ])
+                .split(area);
+            (chunks[0], chunks[1], Some(chunks[2]), None, None, chunks[3])
+        };
 
     // 1. Header Bar
     let spinner_frames = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
@@ -959,7 +1344,7 @@ fn draw_ui(frame: &mut Frame<'_>, state: &AppState) {
             },
         ),
     ]);
-    frame.render_widget(Paragraph::new(header), chunks[0]);
+    frame.render_widget(Paragraph::new(header), header_area);
 
     // 2. Transcript Area
     let mut lines: Vec<Line<'static>> = Vec::new();
@@ -1056,8 +1441,8 @@ fn draw_ui(frame: &mut Frame<'_>, state: &AppState) {
         }
     }
 
-    let inner_width = usize::from(chunks[1].width.saturating_sub(2)).max(1);
-    let inner_height = usize::from(chunks[1].height.saturating_sub(2));
+    let inner_width = usize::from(transcript_area.width.saturating_sub(2)).max(1);
+    let inner_height = usize::from(transcript_area.height.saturating_sub(2));
     let total_lines: usize = lines
         .iter()
         .map(|l| l.width().max(1).div_ceil(inner_width))
@@ -1078,21 +1463,32 @@ fn draw_ui(frame: &mut Frame<'_>, state: &AppState) {
         )
         .wrap(Wrap { trim: false })
         .scroll((scroll_y as u16, 0));
-    frame.render_widget(transcript, chunks[1]);
+    frame.render_widget(transcript, transcript_area);
 
-    // 3. Input Composer
-    let composer = Paragraph::new(state.input.as_str()).block(
-        Block::default()
-            .borders(Borders::ALL)
-            .border_style(Style::default().fg(Color::Cyan))
-            .title(" Prompt (/help · /provider · /handoff · @file) "),
-    );
-    frame.render_widget(composer, chunks[2]);
+    // 3. Input Composer + Inline Autocomplete OR Interactive Picker
+    if let Some(p_area) = picker_area
+        && let Some(ref picker) = state.picker
+    {
+        render_picker(frame, p_area, picker, state.pending_approval.is_none());
+    } else if let Some(c_area) = composer_area {
+        let composer = Paragraph::new(state.input.as_str()).block(
+            Block::default()
+                .borders(Borders::ALL)
+                .border_style(Style::default().fg(Color::Cyan))
+                .title(" Prompt (/help · /provider · /handoff · @file) "),
+        );
+        frame.render_widget(composer, c_area);
 
-    if state.pending_approval.is_none() {
-        let cursor_x = chunks[2].x + 1 + state.input[..state.cursor].chars().count() as u16;
-        let cursor_y = chunks[2].y + 1;
-        frame.set_cursor_position((cursor_x.min(chunks[2].x + chunks[2].width - 2), cursor_y));
+        if state.pending_approval.is_none() && c_area.width >= 3 {
+            let cursor_x = c_area.x + 1 + state.input[..state.cursor].chars().count() as u16;
+            let cursor_y = c_area.y + 1;
+            let max_x = c_area.x + c_area.width.saturating_sub(2);
+            frame.set_cursor_position((cursor_x.min(max_x), cursor_y));
+        }
+
+        if let Some(m_area) = menu_area {
+            render_inline_autocomplete(frame, m_area, &state.autocomplete);
+        }
     }
 
     // 4. Footer Bar
@@ -1105,16 +1501,25 @@ fn draw_ui(frame: &mut Frame<'_>, state: &AppState) {
         ),
         None => String::new(),
     };
+    let key_hints = if state.picker.is_some() {
+        "↑/↓ select · type to filter · Enter confirm · Esc cancel"
+    } else if state.autocomplete.is_visible() {
+        match state.autocomplete.trigger {
+            Some(AutocompleteTrigger::AtFile { .. }) => {
+                "↑/↓ select · Tab/Enter attach · Esc dismiss"
+            }
+            _ => "↑/↓ select · Tab complete · Enter run · Esc dismiss",
+        }
+    } else {
+        "Enter send · / commands · @ file · PgUp/PgDn scroll · Ctrl+C stop/quit"
+    };
     let footer = Line::from(vec![
         Span::styled(
             format!(" {} ", state.status_hint),
             Style::default().fg(Color::Gray),
         ),
         Span::raw("  │  "),
-        Span::styled(
-            "Enter send · PgUp/PgDn scroll · Ctrl+C stop/quit",
-            Style::default().fg(Color::DarkGray),
-        ),
+        Span::styled(key_hints, Style::default().fg(Color::DarkGray)),
         if usage_str.is_empty() {
             Span::raw("")
         } else {
@@ -1124,7 +1529,7 @@ fn draw_ui(frame: &mut Frame<'_>, state: &AppState) {
             )
         },
     ]);
-    frame.render_widget(Paragraph::new(footer), chunks[3]);
+    frame.render_widget(Paragraph::new(footer), footer_area);
 
     // 5. Approval Modal Overlay
     if let Some(ref req) = state.pending_approval {
@@ -1185,6 +1590,415 @@ fn draw_ui(frame: &mut Frame<'_>, state: &AppState) {
             .wrap(Wrap { trim: false });
         frame.render_widget(modal, popup);
     }
+}
+
+/// Render the Pi-style flat inline fzf autocomplete list directly below the prompt input.
+fn render_inline_autocomplete(frame: &mut Frame<'_>, area: Rect, menu: &AutocompleteState) {
+    if area.height == 0 || area.width == 0 || menu.items.is_empty() {
+        return;
+    }
+
+    let max_rows = usize::from(area.height.saturating_sub(1)).max(1);
+    let visible_rows = menu.items.len().min(max_rows);
+    let scroll = clamp_scroll(
+        menu.selected,
+        menu.scroll_offset,
+        visible_rows,
+        menu.items.len(),
+    );
+    let slice = &menu.items[scroll..(scroll + visible_rows).min(menu.items.len())];
+
+    let total_w = usize::from(area.width);
+    let has_any_desc = slice.iter().any(|f| f.item.description.is_some());
+    let max_left = slice
+        .iter()
+        .map(|f| {
+            let badge_w = f.item.badge.as_ref().map_or(0, |b| b.chars().count() + 1);
+            f.item.label.chars().count() + badge_w
+        })
+        .max()
+        .unwrap_or(10);
+    let col_width = if has_any_desc {
+        (max_left + 3).clamp(16, (total_w / 2).clamp(16, 36))
+    } else {
+        total_w.saturating_sub(3)
+    };
+
+    let mut lines: Vec<Line<'static>> = Vec::with_capacity(visible_rows + 1);
+    for (offset, filtered) in slice.iter().enumerate() {
+        let abs_idx = scroll + offset;
+        let is_selected = abs_idx == menu.selected;
+        lines.push(build_inline_item_line(
+            filtered,
+            is_selected,
+            col_width,
+            total_w,
+        ));
+    }
+
+    if area.height > visible_rows as u16 {
+        lines.push(Line::from(Span::styled(
+            format!("  ({}/{})", menu.selected + 1, menu.items.len()),
+            Style::default().fg(Color::DarkGray),
+        )));
+    }
+
+    frame.render_widget(Paragraph::new(lines), area);
+}
+
+fn build_inline_item_line(
+    filtered: &FilteredItem,
+    is_selected: bool,
+    col_width: usize,
+    total_w: usize,
+) -> Line<'static> {
+    let mut spans: Vec<Span<'static>> = Vec::new();
+    let prefix = if is_selected {
+        Span::styled(
+            "→ ",
+            Style::default()
+                .fg(Color::Yellow)
+                .add_modifier(Modifier::BOLD),
+        )
+    } else if filtered.item.is_active {
+        Span::styled("✓ ", Style::default().fg(Color::Green))
+    } else {
+        Span::raw("  ")
+    };
+    spans.push(prefix);
+
+    let (base_style, match_style) = if is_selected {
+        (
+            Style::default()
+                .fg(Color::Yellow)
+                .add_modifier(Modifier::BOLD),
+            Style::default()
+                .fg(Color::LightYellow)
+                .add_modifier(Modifier::BOLD | Modifier::UNDERLINED),
+        )
+    } else {
+        (
+            Style::default().fg(Color::White),
+            Style::default()
+                .fg(Color::Cyan)
+                .add_modifier(Modifier::BOLD),
+        )
+    };
+
+    let max_label_len = if filtered.item.description.is_some() {
+        col_width.saturating_sub(2).max(4)
+    } else {
+        total_w.saturating_sub(3).max(4)
+    };
+    let (label_spans, label_len) = highlighted_label_spans(
+        &filtered.item.label,
+        &filtered.label_indices,
+        max_label_len,
+        base_style,
+        match_style,
+    );
+    spans.extend(label_spans);
+
+    let mut used = 2 + label_len;
+    if let Some(ref badge) = filtered.item.badge
+        && used + 1 + badge.chars().count() < total_w
+    {
+        spans.push(Span::styled(
+            format!(" {badge}"),
+            Style::default().fg(Color::DarkGray),
+        ));
+        used += 1 + badge.chars().count();
+    }
+
+    if let Some(ref desc) = filtered.item.description {
+        let target_col = 2 + col_width;
+        let pad = target_col.saturating_sub(used).max(2);
+        if used + pad < total_w {
+            spans.push(Span::raw(" ".repeat(pad)));
+            used += pad;
+            let rem = total_w.saturating_sub(used);
+            if rem > 0 {
+                let desc_text = truncate_chars(desc, rem);
+                let desc_style = if is_selected {
+                    Style::default().fg(Color::Gray)
+                } else {
+                    Style::default().fg(Color::DarkGray)
+                };
+                spans.push(Span::styled(desc_text, desc_style));
+            }
+        }
+    }
+
+    Line::from(spans)
+}
+
+/// Render the Pi-style interactive fzf selector panel (`/model`, `/provider`, etc.).
+fn render_picker(frame: &mut Frame<'_>, area: Rect, picker: &PickerState, show_cursor: bool) {
+    if area.height < 4 || area.width < 8 {
+        return;
+    }
+
+    let total_w = usize::from(area.width);
+    let rule = "─".repeat(total_w);
+    let selected_detail = picker
+        .selected_item()
+        .and_then(|f| f.item.detail.as_deref());
+
+    // Reserve lines for chrome: top rule, title, query, spacer, counter, hint, bottom rule (+ optional detail + spacer).
+    let show_detail = selected_detail.is_some() && area.height >= 9;
+    let show_bottom_spacer = area.height >= 10;
+    let chrome: u16 = 7 + u16::from(show_detail) + u16::from(show_bottom_spacer);
+    let max_item_rows = usize::from(area.height.saturating_sub(chrome)).max(1);
+
+    let mut lines: Vec<Line<'static>> = Vec::with_capacity(usize::from(area.height));
+
+    // Top rule
+    lines.push(Line::from(Span::styled(
+        rule.clone(),
+        Style::default().fg(Color::Cyan),
+    )));
+
+    // Header / subtitle line
+    let header_text = match &picker.subtitle {
+        Some(sub) => format!(" {} · {sub}", picker.title),
+        None => format!(" {}", picker.title),
+    };
+    lines.push(Line::from(Span::styled(
+        truncate_chars(&header_text, total_w),
+        Style::default().fg(Color::Yellow),
+    )));
+
+    // Search query line (`> query`)
+    let query_line_y = area.y + 2;
+    lines.push(Line::from(vec![
+        Span::styled(
+            " > ",
+            Style::default()
+                .fg(Color::Cyan)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(picker.query.clone(), Style::default().fg(Color::White)),
+    ]));
+
+    // Spacer
+    lines.push(Line::from(""));
+
+    // Filtered items
+    if picker.filtered.is_empty() {
+        lines.push(Line::from(Span::styled(
+            "    No matches",
+            Style::default().fg(Color::DarkGray),
+        )));
+    } else {
+        let visible_rows = picker.filtered.len().min(max_item_rows);
+        let scroll = clamp_scroll(
+            picker.selected,
+            picker.scroll_offset,
+            visible_rows,
+            picker.filtered.len(),
+        );
+        let slice = &picker.filtered[scroll..(scroll + visible_rows).min(picker.filtered.len())];
+
+        for (offset, filtered) in slice.iter().enumerate() {
+            let abs_idx = scroll + offset;
+            let is_selected = abs_idx == picker.selected;
+            let mut spans: Vec<Span<'static>> = Vec::new();
+
+            // 4-column Pi-style gutter: "→ " or "  ", followed by "✓ " or "  "
+            if is_selected {
+                spans.push(Span::styled(
+                    "→ ",
+                    Style::default()
+                        .fg(Color::Yellow)
+                        .add_modifier(Modifier::BOLD),
+                ));
+            } else {
+                spans.push(Span::raw("  "));
+            }
+            if filtered.item.is_active {
+                spans.push(Span::styled("✓ ", Style::default().fg(Color::Green)));
+            } else {
+                spans.push(Span::raw("  "));
+            }
+
+            let (base_style, match_style) = if is_selected {
+                (
+                    Style::default()
+                        .fg(Color::Yellow)
+                        .add_modifier(Modifier::BOLD),
+                    Style::default()
+                        .fg(Color::LightYellow)
+                        .add_modifier(Modifier::BOLD | Modifier::UNDERLINED),
+                )
+            } else {
+                (
+                    Style::default().fg(Color::White),
+                    Style::default()
+                        .fg(Color::Cyan)
+                        .add_modifier(Modifier::BOLD),
+                )
+            };
+
+            let max_label = total_w.saturating_sub(6).max(4);
+            let (label_spans, label_len) = highlighted_label_spans(
+                &filtered.item.label,
+                &filtered.label_indices,
+                max_label,
+                base_style,
+                match_style,
+            );
+            spans.extend(label_spans);
+
+            let mut used = 4 + label_len;
+            if let Some(ref badge) = filtered.item.badge {
+                let badge_len = 1 + badge.chars().count();
+                if used + badge_len <= total_w {
+                    spans.push(Span::styled(
+                        format!(" {badge}"),
+                        Style::default().fg(Color::DarkGray),
+                    ));
+                    used += badge_len;
+                }
+            }
+            if filtered.item.is_active && used + 9 <= total_w {
+                spans.push(Span::styled(
+                    " · active",
+                    Style::default().fg(Color::DarkGray),
+                ));
+                used += 9;
+            }
+            if picker.kind != PickerKind::Model
+                && let Some(ref desc) = filtered.item.description
+                && used + 4 < total_w
+            {
+                let rem = total_w.saturating_sub(used + 2);
+                spans.push(Span::styled(
+                    format!("  {}", truncate_chars(desc, rem)),
+                    Style::default().fg(Color::DarkGray),
+                ));
+            }
+
+            lines.push(Line::from(spans));
+        }
+    }
+
+    // Counter line: "  (5/77)"
+    let counter = if picker.filtered.is_empty() {
+        format!("  (0/{})", picker.total_count())
+    } else if picker.filtered.len() == picker.total_count() {
+        format!("  ({}/{})", picker.selected + 1, picker.filtered.len())
+    } else {
+        format!(
+            "  ({}/{} of {})",
+            picker.selected + 1,
+            picker.filtered.len(),
+            picker.total_count()
+        )
+    };
+    lines.push(Line::from(Span::styled(
+        counter,
+        Style::default().fg(Color::DarkGray),
+    )));
+
+    if show_bottom_spacer {
+        lines.push(Line::from(""));
+    }
+
+    if show_detail && let Some(detail) = selected_detail {
+        lines.push(Line::from(Span::styled(
+            truncate_chars(&format!(" {detail}"), total_w),
+            Style::default().fg(Color::Gray),
+        )));
+    }
+
+    lines.push(Line::from(Span::styled(
+        truncate_chars(" Enter to select · ↑/↓ navigate · Esc to cancel", total_w),
+        Style::default().fg(Color::DarkGray),
+    )));
+
+    lines.push(Line::from(Span::styled(
+        rule,
+        Style::default().fg(Color::DarkGray),
+    )));
+
+    frame.render_widget(Paragraph::new(lines), area);
+
+    if show_cursor && area.width >= 4 {
+        let cursor_x = area.x + 3 + picker.query[..picker.cursor].chars().count() as u16;
+        let max_x = area.x + area.width.saturating_sub(1);
+        frame.set_cursor_position((cursor_x.min(max_x), query_line_y));
+    }
+}
+
+fn clamp_scroll(selected: usize, current_offset: usize, visible: usize, total: usize) -> usize {
+    let vis = visible.max(1);
+    let mut offset = current_offset;
+    if selected < offset {
+        offset = selected;
+    } else if selected >= offset + vis {
+        offset = selected + 1 - vis;
+    }
+    offset.min(total.saturating_sub(vis))
+}
+
+fn highlighted_label_spans(
+    text: &str,
+    indices: &[usize],
+    max_chars: usize,
+    base_style: Style,
+    match_style: Style,
+) -> (Vec<Span<'static>>, usize) {
+    let chars: Vec<char> = text.chars().collect();
+    let truncated = chars.len() > max_chars;
+    let take_len = if truncated {
+        max_chars.saturating_sub(1)
+    } else {
+        chars.len()
+    };
+
+    let mut spans = Vec::new();
+    let mut buf = String::new();
+    let mut buf_matched = false;
+    let mut match_ptr = 0;
+
+    for (ci, &ch) in chars.iter().take(take_len).enumerate() {
+        while match_ptr < indices.len() && indices[match_ptr] < ci {
+            match_ptr += 1;
+        }
+        let is_matched = match_ptr < indices.len() && indices[match_ptr] == ci;
+        if !buf.is_empty() && is_matched != buf_matched {
+            let style = if buf_matched { match_style } else { base_style };
+            spans.push(Span::styled(std::mem::take(&mut buf), style));
+        }
+        buf_matched = is_matched;
+        buf.push(ch);
+    }
+
+    if !buf.is_empty() {
+        let style = if buf_matched { match_style } else { base_style };
+        spans.push(Span::styled(buf, style));
+    }
+    if truncated && max_chars > 0 {
+        spans.push(Span::styled("…", base_style));
+        return (spans, take_len + 1);
+    }
+    (spans, take_len)
+}
+
+fn truncate_chars(text: &str, max_chars: usize) -> String {
+    if max_chars == 0 {
+        return String::new();
+    }
+    let count = text.chars().count();
+    if count <= max_chars {
+        return text.to_owned();
+    }
+    if max_chars == 1 {
+        return "…".to_owned();
+    }
+    let mut out: String = text.chars().take(max_chars - 1).collect();
+    out.push('…');
+    out
 }
 
 fn centered_rect(percent_x: u16, percent_y: u16, r: Rect) -> Rect {
@@ -1359,6 +2173,7 @@ mod herdr_tui_tests {
                 model: Some("stub-model".to_owned()),
             }),
             events_rx: rx,
+            models_rx: None,
             pending_handoff: None,
             assistant_buf: String::new(),
             herdr: HerdrReporter::from_config(HerdrConfig::new(&sock_path, "w1:p9")),
@@ -1430,7 +2245,7 @@ mod herdr_tui_tests {
         // 5-7. /provider codex -> new session reported
         let original_sid = session_id.clone();
         handle_slash_command(
-            SlashCommand::SwitchProvider("codex".to_owned()),
+            SlashCommand::SwitchProvider(Some("codex".to_owned())),
             &config,
             &factory,
             &store,
@@ -1446,7 +2261,7 @@ mod herdr_tui_tests {
 
         // 8-10. /handoff claude -> keeps switched_sid, updates session & metadata
         handle_slash_command(
-            SlashCommand::Handoff("claude".to_owned()),
+            SlashCommand::Handoff(Some("claude".to_owned())),
             &config,
             &factory,
             &store,
@@ -1531,6 +2346,7 @@ mod herdr_tui_tests {
                 model: None,
             }),
             events_rx: rx,
+            models_rx: None,
             pending_handoff: None,
             assistant_buf: String::new(),
             herdr: HerdrReporter::from_config(HerdrConfig::new(&sock_path, "w1:p2")),
@@ -1620,5 +2436,461 @@ mod herdr_tui_tests {
         assert_eq!(msgs[3]["method"], "pane.release_agent");
 
         let _ = std::fs::remove_file(&sock_path);
+    }
+}
+
+#[cfg(test)]
+mod pi_menu_ux_tests {
+    use super::*;
+    use async_trait::async_trait;
+    use loomd_core::{DriverCapabilities, ProviderConfig};
+    use ratatui::backend::TestBackend;
+    use tokio::sync::Mutex;
+
+    struct ModelStubSession {
+        provider: String,
+        model: Mutex<Option<String>>,
+        models: Vec<ModelInfo>,
+    }
+
+    #[async_trait]
+    impl DriverSession for ModelStubSession {
+        fn provider_name(&self) -> &str {
+            &self.provider
+        }
+
+        fn native_session_id(&self) -> Option<String> {
+            None
+        }
+
+        fn current_model(&self) -> Option<String> {
+            self.model.try_lock().ok().and_then(|g| g.clone())
+        }
+
+        fn capabilities(&self) -> DriverCapabilities {
+            DriverCapabilities::default()
+        }
+
+        async fn send_prompt(&self, _prompt: &str) -> Result<()> {
+            Ok(())
+        }
+
+        async fn interrupt(&self) -> Result<()> {
+            Ok(())
+        }
+
+        async fn respond_approval(
+            &self,
+            _request_id: &str,
+            _decision: ApprovalDecision,
+        ) -> Result<()> {
+            Ok(())
+        }
+
+        async fn set_model(&self, model: &str) -> Result<()> {
+            *self.model.lock().await = Some(model.to_owned());
+            Ok(())
+        }
+
+        async fn list_models(&self) -> Result<Vec<ModelInfo>> {
+            Ok(self.models.clone())
+        }
+
+        async fn close(&self) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    struct StubFactory;
+
+    #[async_trait]
+    impl DriverFactory for StubFactory {
+        async fn start(
+            &self,
+            provider_name: &str,
+            _provider_cfg: &ProviderConfig,
+            opts: SessionStartOptions,
+        ) -> Result<(
+            Arc<dyn DriverSession>,
+            mpsc::UnboundedReceiver<RuntimeEvent>,
+        )> {
+            let (_tx, rx) = mpsc::unbounded_channel();
+            Ok((
+                Arc::new(ModelStubSession {
+                    provider: provider_name.to_owned(),
+                    model: Mutex::new(opts.model),
+                    models: Vec::new(),
+                }),
+                rx,
+            ))
+        }
+    }
+
+    fn make_test_harness(
+        models: Vec<ModelInfo>,
+    ) -> (
+        Config,
+        Arc<dyn DriverFactory>,
+        SessionStore,
+        String,
+        AppState,
+        ActiveRuntime,
+    ) {
+        let config = Config::default();
+        let factory: Arc<dyn DriverFactory> = Arc::new(StubFactory);
+        let store = SessionStore::open_in_memory().expect("in-memory store");
+        let rec = store
+            .create_session("Test", "pi", Some("ai-router/gpt-6.1-sol"), "/tmp", None)
+            .expect("create session");
+        let session_id = rec.id.clone();
+        let (_tx, rx) = mpsc::unbounded_channel();
+        let mut state = AppState::new(
+            "pi".to_owned(),
+            Some("ai-router/gpt-6.1-sol".to_owned()),
+            ApprovalMode::Ask,
+            session_id.clone(),
+        );
+        state.cached_providers = check_providers_health(&config);
+        state.cached_models.clone_from(&models);
+        state.models_loaded = true;
+        let runtime = ActiveRuntime {
+            driver: Arc::new(ModelStubSession {
+                provider: "pi".to_owned(),
+                model: Mutex::new(Some("ai-router/gpt-6.1-sol".to_owned())),
+                models,
+            }),
+            events_rx: rx,
+            models_rx: None,
+            pending_handoff: None,
+            assistant_buf: String::new(),
+            herdr: HerdrReporter::noop(),
+            turn_blocked_by_error: false,
+        };
+        (config, factory, store, session_id, state, runtime)
+    }
+
+    fn render_to_lines(state: &AppState, width: u16, height: u16) -> Vec<String> {
+        let backend = TestBackend::new(width, height);
+        let mut terminal = Terminal::new(backend).expect("test terminal");
+        terminal
+            .draw(|frame| draw_ui(frame, state))
+            .expect("draw ui");
+        let buf = terminal.backend().buffer();
+        (0..height)
+            .map(|y| (0..width).map(|x| buf[(x, y)].symbol()).collect::<String>())
+            .collect()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn type_str(
+        text: &str,
+        config: &Config,
+        factory: &Arc<dyn DriverFactory>,
+        store: &SessionStore,
+        cwd: &Path,
+        session_id: &mut String,
+        state: &mut AppState,
+        runtime: &mut ActiveRuntime,
+    ) {
+        for ch in text.chars() {
+            handle_key_event(
+                KeyEvent::from(KeyCode::Char(ch)),
+                config,
+                factory,
+                store,
+                cwd,
+                session_id,
+                state,
+                runtime,
+            )
+            .await
+            .expect("key char");
+        }
+    }
+
+    #[tokio::test]
+    async fn slash_menu_renders_below_prompt_and_fuzzy_filters() {
+        let (config, factory, store, mut sid, mut state, mut runtime) =
+            make_test_harness(Vec::new());
+
+        type_str(
+            "/",
+            &config,
+            &factory,
+            &store,
+            Path::new("/tmp"),
+            &mut sid,
+            &mut state,
+            &mut runtime,
+        )
+        .await;
+        assert!(state.autocomplete.is_visible());
+
+        let lines = render_to_lines(&state, 100, 24);
+        let prompt_row = lines
+            .iter()
+            .position(|l| l.contains("Prompt ("))
+            .expect("prompt box visible");
+        let menu_row = lines
+            .iter()
+            .position(|l| l.contains("→ model"))
+            .expect("inline slash menu visible");
+        let counter_row = lines
+            .iter()
+            .position(|l| l.contains("(1/"))
+            .expect("pi-style item counter visible");
+        let footer_row = lines.len() - 1;
+
+        assert!(
+            menu_row > prompt_row + 2,
+            "inline menu must render BELOW the prompt box (prompt={prompt_row}, menu={menu_row})"
+        );
+        assert!(
+            counter_row > menu_row && counter_row < footer_row,
+            "counter must sit below items and above footer"
+        );
+
+        // Typing "pro" narrows to provider / providers and Tab opens inline provider list.
+        type_str(
+            "pro",
+            &config,
+            &factory,
+            &store,
+            Path::new("/tmp"),
+            &mut sid,
+            &mut state,
+            &mut runtime,
+        )
+        .await;
+        assert_eq!(
+            state
+                .autocomplete
+                .selected_item()
+                .map(|f| f.item.value.as_str()),
+            Some("provider")
+        );
+
+        handle_key_event(
+            KeyEvent::from(KeyCode::Tab),
+            &config,
+            &factory,
+            &store,
+            Path::new("/tmp"),
+            &mut sid,
+            &mut state,
+            &mut runtime,
+        )
+        .await
+        .expect("tab complete");
+        assert_eq!(state.input, "/provider ");
+        assert!(state.autocomplete.is_visible());
+        assert!(matches!(
+            state.autocomplete.trigger,
+            Some(AutocompleteTrigger::SlashArg { .. })
+        ));
+    }
+
+    #[tokio::test]
+    async fn model_picker_opens_filters_and_switches_model() {
+        let models = vec![
+            ModelInfo {
+                id: "ai-router/gpt-6.1-sol".to_owned(),
+                name: "GPT 6.1 Sol".to_owned(),
+                provider: Some("ai-router".to_owned()),
+            },
+            ModelInfo {
+                id: "ai-router/claude-fable-5-1".to_owned(),
+                name: "Claude Fable 5.1".to_owned(),
+                provider: Some("ai-router".to_owned()),
+            },
+            ModelInfo {
+                id: "ai-router/claude-opus-5-5".to_owned(),
+                name: "Claude Opus 5.5".to_owned(),
+                provider: Some("ai-router".to_owned()),
+            },
+        ];
+        let (config, factory, store, mut sid, mut state, mut runtime) = make_test_harness(models);
+
+        // Type `/mod` and hit Enter -> executes `/model` and opens Pi-style model selector!
+        type_str(
+            "/mod",
+            &config,
+            &factory,
+            &store,
+            Path::new("/tmp"),
+            &mut sid,
+            &mut state,
+            &mut runtime,
+        )
+        .await;
+        handle_key_event(
+            KeyEvent::from(KeyCode::Enter),
+            &config,
+            &factory,
+            &store,
+            Path::new("/tmp"),
+            &mut sid,
+            &mut state,
+            &mut runtime,
+        )
+        .await
+        .expect("open model picker");
+
+        assert!(state.picker.is_some());
+        let lines = render_to_lines(&state, 96, 26);
+        let joined = lines.join("\n");
+        assert!(joined.contains("Select model (pi)"));
+        assert!(joined.contains("✓ gpt-6.1-sol [ai-router]"));
+        assert!(joined.contains("Model Name: GPT 6.1 Sol"));
+
+        // Fuzzy filter for "fable" and press Enter to switch model.
+        type_str(
+            "fable",
+            &config,
+            &factory,
+            &store,
+            Path::new("/tmp"),
+            &mut sid,
+            &mut state,
+            &mut runtime,
+        )
+        .await;
+        let filtered_lines = render_to_lines(&state, 96, 26).join("\n");
+        assert!(filtered_lines.contains("claude-fable-5-1 [ai-router]"));
+        assert!(filtered_lines.contains("Model Name: Claude Fable 5.1"));
+
+        handle_key_event(
+            KeyEvent::from(KeyCode::Enter),
+            &config,
+            &factory,
+            &store,
+            Path::new("/tmp"),
+            &mut sid,
+            &mut state,
+            &mut runtime,
+        )
+        .await
+        .expect("select model");
+
+        assert!(state.picker.is_none());
+        assert_eq!(state.model.as_deref(), Some("ai-router/claude-fable-5-1"));
+        assert_eq!(
+            runtime.driver.current_model().as_deref(),
+            Some("ai-router/claude-fable-5-1")
+        );
+    }
+
+    #[tokio::test]
+    async fn at_file_inline_menu_attaches_without_submitting_prompt() {
+        let dir = std::env::temp_dir().join(format!("loomd-at-menu-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(dir.join("src")).expect("mkdir");
+        std::fs::write(dir.join("src/fuzzy.rs"), "// fuzzy").expect("write");
+        std::fs::write(dir.join("README.md"), "# readme").expect("write");
+
+        let (config, factory, store, mut sid, mut state, mut runtime) =
+            make_test_harness(Vec::new());
+
+        type_str(
+            "check @fuz",
+            &config,
+            &factory,
+            &store,
+            &dir,
+            &mut sid,
+            &mut state,
+            &mut runtime,
+        )
+        .await;
+        assert!(state.autocomplete.is_visible());
+        assert_eq!(
+            state
+                .autocomplete
+                .selected_item()
+                .map(|f| f.item.value.as_str()),
+            Some("src/fuzzy.rs")
+        );
+
+        // Enter attaches `@src/fuzzy.rs ` and keeps the prompt editable (does not start streaming).
+        handle_key_event(
+            KeyEvent::from(KeyCode::Enter),
+            &config,
+            &factory,
+            &store,
+            &dir,
+            &mut sid,
+            &mut state,
+            &mut runtime,
+        )
+        .await
+        .expect("attach file");
+
+        assert!(!state.streaming);
+        assert_eq!(state.input, "check @src/fuzzy.rs ");
+        assert!(!state.autocomplete.is_visible());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn esc_dismisses_inline_menu_and_cancels_picker() {
+        let (config, factory, store, mut sid, mut state, mut runtime) =
+            make_test_harness(Vec::new());
+
+        type_str(
+            "/",
+            &config,
+            &factory,
+            &store,
+            Path::new("/tmp"),
+            &mut sid,
+            &mut state,
+            &mut runtime,
+        )
+        .await;
+        assert!(state.autocomplete.is_visible());
+
+        handle_key_event(
+            KeyEvent::from(KeyCode::Esc),
+            &config,
+            &factory,
+            &store,
+            Path::new("/tmp"),
+            &mut sid,
+            &mut state,
+            &mut runtime,
+        )
+        .await
+        .expect("esc dismiss");
+        assert!(!state.autocomplete.is_visible());
+        assert_eq!(state.input, "/");
+
+        // Open approval picker and cancel with Esc.
+        handle_slash_command(
+            SlashCommand::Approval(None),
+            &config,
+            &factory,
+            &store,
+            Path::new("/tmp"),
+            &mut sid,
+            &mut state,
+            &mut runtime,
+        )
+        .await
+        .expect("open approval picker");
+        assert!(state.picker.is_some());
+
+        handle_key_event(
+            KeyEvent::from(KeyCode::Esc),
+            &config,
+            &factory,
+            &store,
+            Path::new("/tmp"),
+            &mut sid,
+            &mut state,
+            &mut runtime,
+        )
+        .await
+        .expect("esc cancel picker");
+        assert!(state.picker.is_none());
     }
 }

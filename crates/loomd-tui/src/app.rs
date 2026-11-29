@@ -1,6 +1,15 @@
 use std::path::Path;
 
-use loomd_core::{ApprovalMode, ApprovalRequest, ToolCallStatus, UsageStats};
+use loomd_core::{
+    ApprovalMode, ApprovalRequest, ModelInfo, ProviderHealth, SessionRecord, SessionStore,
+    ToolCallStatus, UsageStats,
+};
+
+use crate::menu::{
+    AutocompleteState, AutocompleteTrigger, PickerState, SlashArgKind, approval_items,
+    collect_workspace_files, detect_trigger, file_items, filter_menu_items, model_items,
+    provider_items, session_items, slash_command_items,
+};
 
 /// Single entry displayed in the TUI transcript.
 #[derive(Debug, Clone)]
@@ -31,12 +40,12 @@ pub enum TranscriptItem {
 pub enum SlashCommand {
     Help,
     Providers,
-    SwitchProvider(String),
-    Handoff(String),
+    SwitchProvider(Option<String>),
+    Handoff(Option<String>),
     Model(Option<String>),
     Approval(Option<String>),
     Sessions,
-    Resume(String),
+    Resume(Option<String>),
     Clear,
     Quit,
     Unknown(String),
@@ -55,21 +64,12 @@ pub fn parse_slash_command(input: &str) -> Option<SlashCommand> {
     Some(match cmd.as_str() {
         "help" | "?" => SlashCommand::Help,
         "providers" | "list" => SlashCommand::Providers,
-        "provider" | "switch" | "use" => match opt_arg {
-            Some(name) => SlashCommand::SwitchProvider(name),
-            None => SlashCommand::Providers,
-        },
-        "handoff" | "transfer" => match opt_arg {
-            Some(name) => SlashCommand::Handoff(name),
-            None => SlashCommand::Help,
-        },
+        "provider" | "switch" | "use" => SlashCommand::SwitchProvider(opt_arg),
+        "handoff" | "transfer" => SlashCommand::Handoff(opt_arg),
         "model" | "models" => SlashCommand::Model(opt_arg),
         "approval" | "mode" => SlashCommand::Approval(opt_arg),
         "sessions" | "history" => SlashCommand::Sessions,
-        "resume" | "load" => match opt_arg {
-            Some(id) => SlashCommand::Resume(id),
-            None => SlashCommand::Sessions,
-        },
+        "resume" | "load" => SlashCommand::Resume(opt_arg),
         "clear" | "new" => SlashCommand::Clear,
         "quit" | "exit" | "q" => SlashCommand::Quit,
         other => SlashCommand::Unknown(other.to_owned()),
@@ -127,6 +127,14 @@ pub struct AppState {
     pub last_usage: Option<UsageStats>,
     pub spinner_tick: usize,
     pub status_hint: String,
+    pub autocomplete: AutocompleteState,
+    pub picker: Option<PickerState>,
+    pub cached_models: Vec<ModelInfo>,
+    pub models_loaded: bool,
+    pub cached_providers: Vec<ProviderHealth>,
+    pub cached_files: Vec<String>,
+    pub files_loaded: bool,
+    pub cached_sessions: Vec<SessionRecord>,
 }
 
 impl AppState {
@@ -143,7 +151,7 @@ impl AppState {
             approval,
             session_id,
             items: vec![TranscriptItem::System {
-                text: "Connected. Type a prompt, @file to attach context, or /help for commands."
+                text: "Connected. Type a prompt, @file to attach context, or / for commands."
                     .to_owned(),
                 is_error: false,
             }],
@@ -158,12 +166,21 @@ impl AppState {
             last_usage: None,
             spinner_tick: 0,
             status_hint: "Ready".to_owned(),
+            autocomplete: AutocompleteState::default(),
+            picker: None,
+            cached_models: Vec::new(),
+            models_loaded: false,
+            cached_providers: Vec::new(),
+            cached_files: Vec::new(),
+            files_loaded: false,
+            cached_sessions: Vec::new(),
         }
     }
 
     pub fn insert_char(&mut self, c: char) {
         self.input.insert(self.cursor, c);
         self.cursor += c.len_utf8();
+        self.autocomplete.on_input_changed(&self.input);
     }
 
     pub fn backspace(&mut self) {
@@ -176,6 +193,7 @@ impl AppState {
             .map_or(0, |(idx, _)| idx);
         self.input.drain(prev..self.cursor);
         self.cursor = prev;
+        self.autocomplete.on_input_changed(&self.input);
     }
 
     pub fn delete_forward(&mut self) {
@@ -184,7 +202,28 @@ impl AppState {
         }
         if let Some(ch) = self.input[self.cursor..].chars().next() {
             self.input.drain(self.cursor..self.cursor + ch.len_utf8());
+            self.autocomplete.on_input_changed(&self.input);
         }
+    }
+
+    pub fn clear_input(&mut self) {
+        self.input.clear();
+        self.cursor = 0;
+        self.autocomplete.on_input_changed(&self.input);
+    }
+
+    pub fn delete_word_back(&mut self) {
+        if self.cursor == 0 {
+            return;
+        }
+        let before = &self.input[..self.cursor];
+        let trimmed_len = before.trim_end().len();
+        let new_cursor = before[..trimmed_len]
+            .rfind(char::is_whitespace)
+            .map_or(0, |idx| idx + 1);
+        self.input.drain(new_cursor..self.cursor);
+        self.cursor = new_cursor;
+        self.autocomplete.on_input_changed(&self.input);
     }
 
     pub fn move_left(&mut self) {
@@ -210,6 +249,7 @@ impl AppState {
         let text = std::mem::take(&mut self.input);
         self.cursor = 0;
         self.history_idx = None;
+        self.autocomplete = AutocompleteState::default();
         if !text.trim().is_empty() {
             self.history.push(text.clone());
         }
@@ -228,6 +268,7 @@ impl AppState {
         self.history_idx = Some(next);
         self.input = self.history[next].clone();
         self.cursor = self.input.len();
+        self.autocomplete.on_input_changed(&self.input);
     }
 
     pub fn history_down(&mut self) {
@@ -243,6 +284,106 @@ impl AppState {
             self.history_idx = Some(next);
             self.input = self.history[next].clone();
             self.cursor = self.input.len();
+        }
+        self.autocomplete.on_input_changed(&self.input);
+    }
+
+    /// Recompute the inline autocomplete menu below the prompt from current input & cursor.
+    pub fn refresh_autocomplete(&mut self, cwd: &Path, store: &SessionStore) {
+        self.autocomplete.on_input_changed(&self.input);
+        if self.autocomplete.dismissed {
+            return;
+        }
+
+        let trigger = detect_trigger(&self.input, self.cursor);
+        let Some(trig) = trigger else {
+            self.autocomplete.update(None, Vec::new());
+            return;
+        };
+
+        let items = match &trig {
+            AutocompleteTrigger::SlashCommand { query } => {
+                filter_menu_items(&slash_command_items(), query)
+            }
+            AutocompleteTrigger::SlashArg { kind, query, .. } => match kind {
+                SlashArgKind::Provider | SlashArgKind::Handoff => {
+                    let base = provider_items(&self.cached_providers, &self.provider);
+                    filter_menu_items(&base, query)
+                }
+                SlashArgKind::Model => {
+                    let base = model_items(&self.cached_models, self.model.as_deref());
+                    filter_menu_items(&base, query)
+                }
+                SlashArgKind::Approval => {
+                    let base = approval_items(self.approval);
+                    filter_menu_items(&base, query)
+                }
+                SlashArgKind::Resume => {
+                    self.cached_sessions = store.list_sessions(50).unwrap_or_default();
+                    let base = session_items(&self.cached_sessions, &self.session_id);
+                    filter_menu_items(&base, query)
+                }
+            },
+            AutocompleteTrigger::AtFile { query, .. } => {
+                if !self.files_loaded {
+                    self.cached_files = collect_workspace_files(cwd, 4_000);
+                    self.files_loaded = true;
+                }
+                let base = file_items(&self.cached_files);
+                filter_menu_items(&base, query)
+            }
+        };
+
+        self.autocomplete.update(Some(trig), items);
+    }
+
+    /// Apply the currently highlighted inline autocomplete suggestion into `self.input` (Tab behavior).
+    /// Returns `true` if the input was updated.
+    pub fn accept_autocomplete_completion(&mut self, cwd: &Path, store: &SessionStore) -> bool {
+        let Some(trigger) = self.autocomplete.trigger.clone() else {
+            return false;
+        };
+        let Some(selected) = self.autocomplete.selected_item().cloned() else {
+            return false;
+        };
+
+        match trigger {
+            AutocompleteTrigger::SlashCommand { .. } => {
+                let mut completed = format!("/{}", selected.item.value);
+                if selected.item.accepts_arg {
+                    completed.push(' ');
+                }
+                self.input = completed;
+                self.cursor = self.input.len();
+                self.autocomplete.on_input_changed(&self.input);
+                if selected.item.accepts_arg {
+                    self.refresh_autocomplete(cwd, store);
+                } else {
+                    self.autocomplete.dismiss(&self.input);
+                }
+                true
+            }
+            AutocompleteTrigger::SlashArg { arg_start, .. } => {
+                let prefix = self.input[..arg_start.min(self.input.len())].to_owned();
+                self.input = format!("{prefix}{}", selected.item.value);
+                self.cursor = self.input.len();
+                self.autocomplete.dismiss(&self.input);
+                true
+            }
+            AutocompleteTrigger::AtFile {
+                token_start,
+                token_end,
+                ..
+            } => {
+                let start = token_start.min(self.input.len());
+                let end = token_end.min(self.input.len());
+                let replacement = format!("@{} ", selected.item.value);
+                self.input.replace_range(start..end, &replacement);
+                self.cursor = start + replacement.len();
+                self.autocomplete.on_input_changed(&self.input);
+                self.refresh_autocomplete(cwd, store);
+                true
+            }
         }
     }
 
@@ -323,15 +464,27 @@ mod tests {
         assert_eq!(parse_slash_command("/help"), Some(SlashCommand::Help));
         assert_eq!(
             parse_slash_command("/handoff codex"),
-            Some(SlashCommand::Handoff("codex".to_owned()))
+            Some(SlashCommand::Handoff(Some("codex".to_owned())))
+        );
+        assert_eq!(
+            parse_slash_command("/handoff"),
+            Some(SlashCommand::Handoff(None))
         );
         assert_eq!(
             parse_slash_command("/provider gemini"),
-            Some(SlashCommand::SwitchProvider("gemini".to_owned()))
+            Some(SlashCommand::SwitchProvider(Some("gemini".to_owned())))
+        );
+        assert_eq!(
+            parse_slash_command("/provider"),
+            Some(SlashCommand::SwitchProvider(None))
         );
         assert_eq!(
             parse_slash_command("/model gpt-6.1-sol"),
             Some(SlashCommand::Model(Some("gpt-6.1-sol".to_owned())))
+        );
+        assert_eq!(
+            parse_slash_command("/resume"),
+            Some(SlashCommand::Resume(None))
         );
         assert_eq!(parse_slash_command("hello"), None);
     }
