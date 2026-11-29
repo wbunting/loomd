@@ -1,19 +1,21 @@
 //! Interactive Ratatui + Crossterm TUI for `loomd`.
 
 pub mod app;
+pub mod editor;
 pub mod fuzzy;
 pub mod markdown;
 pub mod menu;
+pub mod selection;
 pub mod theme;
 
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crossterm::event::{
-    DisableMouseCapture, EnableMouseCapture, Event, EventStream, KeyCode, KeyEvent, KeyModifiers,
-    MouseEventKind,
+    DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture, Event,
+    EventStream, KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
 use crossterm::execute;
 use crossterm::terminal::{
@@ -51,6 +53,9 @@ use crate::menu::{
     AutocompleteState, AutocompleteTrigger, FilteredItem, INLINE_MENU_MAX_VISIBLE,
     PICKER_MAX_VISIBLE, PickerKind, PickerState, approval_items, model_items, provider_items,
     session_items,
+};
+use crate::selection::{
+    ScreenSnapshot, apply_selection_highlight, copy_to_clipboard, render_copied_badge,
 };
 use crate::theme::UiTheme;
 
@@ -259,7 +264,12 @@ pub async fn run_tui(
     // Enter terminal raw mode with RAII guard so terminal always restores cleanly.
     enable_raw_mode()?;
     let mut stdout = io::stdout();
-    execute!(stdout, EnterAlternateScreen, EnableMouseCapture)?;
+    execute!(
+        stdout,
+        EnterAlternateScreen,
+        EnableMouseCapture,
+        EnableBracketedPaste
+    )?;
     let backend = CrosstermBackend::new(stdout);
     let mut terminal = Terminal::new(backend)?;
 
@@ -284,7 +294,8 @@ pub async fn run_tui(
     let _ = execute!(
         terminal.backend_mut(),
         LeaveAlternateScreen,
-        DisableMouseCapture
+        DisableMouseCapture,
+        DisableBracketedPaste
     );
     let _ = terminal.show_cursor();
 
@@ -322,6 +333,7 @@ async fn tui_event_loop(
                 if state.streaming {
                     state.spinner_tick = state.spinner_tick.wrapping_add(1);
                 }
+                state.expire_copied_badge(Instant::now());
             }
             models_res = async {
                 match runtime.models_rx.as_mut() {
@@ -402,23 +414,17 @@ async fn tui_event_loop(
                             break;
                         }
                     }
-                    Some(Ok(Event::Mouse(mouse))) => match mouse.kind {
-                        MouseEventKind::ScrollUp => {
-                            if let Some(picker) = state.picker.as_mut() {
-                                picker.move_up();
-                            } else {
-                                state.scroll_from_bottom = state.scroll_from_bottom.saturating_add(3);
-                            }
+                    Some(Ok(Event::Paste(text))) => {
+                        handle_paste_event(&text, cwd, store, state);
+                    }
+                    Some(Ok(Event::Mouse(mouse))) => {
+                        if let Some(copied) = handle_mouse_event(mouse, state, Instant::now()) {
+                            copy_to_clipboard(terminal.backend_mut(), &copied);
                         }
-                        MouseEventKind::ScrollDown => {
-                            if let Some(picker) = state.picker.as_mut() {
-                                picker.move_down();
-                            } else {
-                                state.scroll_from_bottom = state.scroll_from_bottom.saturating_sub(3);
-                            }
-                        }
-                        _ => {}
-                    },
+                    }
+                    Some(Ok(Event::Resize(_, _))) => {
+                        state.clear_selection();
+                    }
                     Some(Err(err)) => return Err(err.into()),
                     None => break,
                     _ => {}
@@ -428,6 +434,44 @@ async fn tui_event_loop(
     }
 
     Ok(())
+}
+
+/// Handle a terminal mouse event (wheel scroll or click-and-drag text selection).
+/// Returns `Some(text)` when a drag or multi-click finishes over non-empty text and should be
+/// copied to the clipboard.
+fn handle_mouse_event(mouse: MouseEvent, state: &mut AppState, now: Instant) -> Option<String> {
+    match mouse.kind {
+        MouseEventKind::ScrollUp => {
+            state.clear_idle_selection();
+            if let Some(picker) = state.picker.as_mut() {
+                picker.move_up();
+            } else {
+                state.scroll_from_bottom = state.scroll_from_bottom.saturating_add(3);
+            }
+            None
+        }
+        MouseEventKind::ScrollDown => {
+            state.clear_idle_selection();
+            if let Some(picker) = state.picker.as_mut() {
+                picker.move_down();
+            } else {
+                state.scroll_from_bottom = state.scroll_from_bottom.saturating_sub(3);
+            }
+            None
+        }
+        MouseEventKind::Down(MouseButton::Left) => {
+            state.begin_selection(mouse.column, mouse.row, now);
+            None
+        }
+        MouseEventKind::Drag(MouseButton::Left) => {
+            state.update_selection(mouse.column, mouse.row);
+            None
+        }
+        MouseEventKind::Up(MouseButton::Left) => {
+            state.finish_selection(mouse.column, mouse.row, now)
+        }
+        _ => None,
+    }
 }
 
 fn handle_runtime_event(
@@ -458,10 +502,16 @@ fn handle_runtime_event(
             );
         }
         RuntimeEvent::TextDelta { text } => {
+            if state.scroll_from_bottom == 0 {
+                state.clear_idle_selection();
+            }
             runtime.assistant_buf.push_str(&text);
             state.append_text_delta(&text);
         }
         RuntimeEvent::ThinkingDelta { text } => {
+            if state.scroll_from_bottom == 0 {
+                state.clear_idle_selection();
+            }
             state.append_thinking_delta(&text);
         }
         RuntimeEvent::ToolCall {
@@ -558,6 +608,9 @@ fn handle_runtime_event(
         RuntimeEvent::SetEditorText { text } => {
             state.input = text;
             state.cursor = state.input.len();
+            state.composer_scroll = 0;
+            state.preferred_col = None;
+            state.history_idx = None;
         }
         RuntimeEvent::UiDialogRequested(req) => {
             let initial_text = req.prefill.clone().unwrap_or_default();
@@ -609,6 +662,45 @@ fn handle_runtime_event(
     }
 }
 
+fn sanitize_paste(text: &str, multiline: bool) -> String {
+    let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+    let trimmed = normalized.trim_end_matches('\n');
+    let mut out = String::with_capacity(trimmed.len());
+    for ch in trimmed.chars() {
+        if ch == '\n' && multiline {
+            out.push(ch);
+        } else if ch == '\n' || ch == '\t' {
+            out.push(' ');
+        } else if !ch.is_control() {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+fn handle_paste_event(text: &str, cwd: &Path, store: &SessionStore, state: &mut AppState) {
+    if state.pending_approval.is_some() {
+        return;
+    }
+    if let Some(dlg) = state.pending_dialog.as_mut() {
+        if matches!(dlg.request.kind, UiDialogKind::Input | UiDialogKind::Editor) {
+            let cleaned = sanitize_paste(text, matches!(dlg.request.kind, UiDialogKind::Editor));
+            dlg.text_input.push_str(&cleaned);
+        }
+        return;
+    }
+    let cleaned = sanitize_paste(text, state.picker.is_none());
+    if cleaned.is_empty() {
+        return;
+    }
+    if let Some(picker) = state.picker.as_mut() {
+        picker.insert_str(&cleaned);
+        return;
+    }
+    state.insert_str(&cleaned);
+    state.refresh_autocomplete(cwd, store);
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn handle_key_event(
     key: KeyEvent,
@@ -620,6 +712,8 @@ async fn handle_key_event(
     state: &mut AppState,
     runtime: &mut ActiveRuntime,
 ) -> Result<bool> {
+    state.clear_idle_selection();
+
     // Extension UI dialog modal takes priority over composer input.
     if let Some(mut dlg) = state.pending_dialog.take() {
         let mut response: Option<UiDialogResponse> = None;
@@ -736,7 +830,7 @@ async fn handle_key_event(
                     .respond_approval(&req.request_id, decision)
                     .await;
                 state.pending_approval = None;
-                "Streaming...".clone_into(&mut state.status_hint);
+                state.status_hint.clear();
                 runtime
                     .herdr
                     .report_state(HerdrAgentState::Working, Some(session_id), None);
@@ -750,7 +844,7 @@ async fn handle_key_event(
                     )
                     .await;
                 state.pending_approval = None;
-                "Streaming...".clone_into(&mut state.status_hint);
+                state.status_hint.clear();
                 runtime
                     .herdr
                     .report_state(HerdrAgentState::Working, Some(session_id), None);
@@ -764,7 +858,7 @@ async fn handle_key_event(
                     )
                     .await;
                 state.pending_approval = None;
-                "Streaming...".clone_into(&mut state.status_hint);
+                state.status_hint.clear();
                 runtime
                     .herdr
                     .report_state(HerdrAgentState::Working, Some(session_id), None);
@@ -781,7 +875,7 @@ async fn handle_key_event(
                     )
                     .await;
                 state.pending_approval = None;
-                "Streaming...".clone_into(&mut state.status_hint);
+                state.status_hint.clear();
                 runtime
                     .herdr
                     .report_state(HerdrAgentState::Working, Some(session_id), None);
@@ -921,6 +1015,8 @@ async fn handle_key_event(
 
     // Ctrl+C interrupts active turn, or quits when idle.
     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+    let alt = key.modifiers.contains(KeyModifiers::ALT);
+    let shift = key.modifiers.contains(KeyModifiers::SHIFT);
     if ctrl && key.code == KeyCode::Char('c') {
         if state.streaming {
             let _ = runtime.driver.interrupt().await;
@@ -960,7 +1056,7 @@ async fn handle_key_event(
                 state.accept_autocomplete_completion(cwd, store);
                 return Ok(false);
             }
-            KeyCode::Enter => {
+            KeyCode::Enter if !shift && !alt && !ctrl => {
                 let trigger = state.autocomplete.trigger.clone();
                 let selected = state.autocomplete.selected_item().cloned();
                 if let (Some(trig), Some(sel)) = (trigger, selected) {
@@ -1016,11 +1112,19 @@ async fn handle_key_event(
             state.scroll_from_bottom = state.scroll_from_bottom.saturating_sub(8);
         }
         KeyCode::Up => {
-            state.history_up();
+            state.handle_up_arrow();
             state.refresh_autocomplete(cwd, store);
         }
         KeyCode::Down => {
-            state.history_down();
+            state.handle_down_arrow();
+            state.refresh_autocomplete(cwd, store);
+        }
+        KeyCode::Left if ctrl || alt => {
+            state.move_word_left();
+            state.refresh_autocomplete(cwd, store);
+        }
+        KeyCode::Right if ctrl || alt => {
+            state.move_word_right();
             state.refresh_autocomplete(cwd, store);
         }
         KeyCode::Left => {
@@ -1032,11 +1136,35 @@ async fn handle_key_event(
             state.refresh_autocomplete(cwd, store);
         }
         KeyCode::Home => {
-            state.cursor = 0;
+            state.move_line_start();
             state.refresh_autocomplete(cwd, store);
         }
         KeyCode::End => {
-            state.cursor = state.input.len();
+            state.move_line_end();
+            state.refresh_autocomplete(cwd, store);
+        }
+        KeyCode::Char('a') if ctrl => {
+            state.move_line_start();
+            state.refresh_autocomplete(cwd, store);
+        }
+        KeyCode::Char('e') if ctrl => {
+            state.move_line_end();
+            state.refresh_autocomplete(cwd, store);
+        }
+        KeyCode::Char('b') if alt => {
+            state.move_word_left();
+            state.refresh_autocomplete(cwd, store);
+        }
+        KeyCode::Char('f') if alt => {
+            state.move_word_right();
+            state.refresh_autocomplete(cwd, store);
+        }
+        KeyCode::Char('k') if ctrl => {
+            state.kill_to_line_end();
+            state.refresh_autocomplete(cwd, store);
+        }
+        KeyCode::Backspace if alt => {
+            state.delete_word_back();
             state.refresh_autocomplete(cwd, store);
         }
         KeyCode::Backspace => {
@@ -1053,6 +1181,14 @@ async fn handle_key_event(
         }
         KeyCode::Char('w') if ctrl => {
             state.delete_word_back();
+            state.refresh_autocomplete(cwd, store);
+        }
+        KeyCode::Char('j') if ctrl => {
+            state.insert_char('\n');
+            state.refresh_autocomplete(cwd, store);
+        }
+        KeyCode::Enter if shift || alt => {
+            state.insert_char('\n');
             state.refresh_autocomplete(cwd, store);
         }
         KeyCode::Enter => {
@@ -1072,7 +1208,7 @@ async fn handle_key_event(
 
             submit_prompt_text(trimmed, trimmed, cwd, store, session_id, state, runtime).await;
         }
-        KeyCode::Char(c) if !ctrl && !key.modifiers.contains(KeyModifiers::ALT) => {
+        KeyCode::Char(c) if !ctrl && !alt => {
             state.insert_char(c);
             state.refresh_autocomplete(cwd, store);
         }
@@ -1137,7 +1273,7 @@ async fn submit_prompt_text(
     );
 
     state.streaming = true;
-    "Streaming...".clone_into(&mut state.status_hint);
+    state.status_hint.clear();
     runtime.assistant_buf.clear();
     runtime.turn_blocked_by_error = false;
     runtime
@@ -1265,17 +1401,21 @@ async fn handle_slash_command(
         }
         SlashCommand::Model(Some(model_id)) => match runtime.driver.set_model(&model_id).await {
             Ok(()) => {
-                state.model = Some(model_id.clone());
+                let effective_model = runtime
+                    .driver
+                    .current_model()
+                    .unwrap_or_else(|| model_id.clone());
+                state.model = Some(effective_model.clone());
                 let _ = store.update_session_runtime(
                     session_id,
                     &state.provider,
-                    Some(&model_id),
+                    Some(&effective_model),
                     None,
                 );
                 runtime
                     .herdr
                     .report_metadata(&state.provider, state.model.as_deref());
-                state.push_system(format!("Switched model to {model_id}"), false);
+                state.push_system(format!("Switched model to {effective_model}"), false);
             }
             Err(err) => state.push_system(format!("Model switch failed: {err}"), true),
         },
@@ -1703,38 +1843,36 @@ async fn switch_provider(
     Ok(())
 }
 
-fn draw_ui(frame: &mut Frame<'_>, state: &AppState) {
+fn draw_ui(frame: &mut Frame<'_>, state: &mut AppState) {
     let area = frame.area();
-    let t = &state.theme;
+    let badge_text_color = state.theme.text;
 
-    let above_lines: Vec<Line<'static>> = state
-        .above_widgets
-        .values()
-        .flatten()
-        .map(|l| Line::from(Span::styled(format!("  {l}"), Style::default().fg(t.muted))))
-        .collect();
-    let below_lines: Vec<Line<'static>> = state
-        .below_widgets
-        .values()
-        .flatten()
-        .map(|l| Line::from(Span::styled(format!("  {l}"), Style::default().fg(t.muted))))
-        .collect();
-    let above_h = (above_lines.len() as u16).min(6);
+    let above_count: usize = state.above_widgets.values().map(Vec::len).sum();
+    let below_count: usize = state.below_widgets.values().map(Vec::len).sum();
+    let above_h = (above_count as u16).min(6);
     let below_h = if state.picker.is_some() || state.autocomplete.is_visible() {
         0
     } else {
-        (below_lines.len() as u16).min(6)
+        (below_count as u16).min(6)
     };
+
+    let composer_layout = editor::layout_text(
+        &state.input,
+        state.cursor,
+        editor::content_width(area.width),
+    );
 
     // Compute dynamic vertical regions:
     // - Interactive picker replaces composer + autocomplete below the transcript (Pi style).
     // - Inline fzf autocomplete sits directly BELOW the prompt composer, above the footer (Pi style).
+    // - Prompt composer expands dynamically as text wraps/grows up to Pi's max height, then scrolls.
     // - Pi extension above/below-editor widgets render cleanly around the composer.
     let (
         header_area,
         transcript_area,
         above_area,
         composer_area,
+        composer_viewport,
         menu_area,
         below_area,
         picker_area,
@@ -1765,23 +1903,29 @@ fn draw_ui(frame: &mut Frame<'_>, state: &AppState) {
             None,
             None,
             None,
+            None,
             Some(chunks[2]),
             chunks[3],
         )
     } else if state.autocomplete.is_visible() {
-        let available_for_menu = area.height.saturating_sub(9 + above_h);
-        if available_for_menu >= 2 {
+        // Reserve header (1), footer (1), min transcript (4), and above widgets.
+        let budget = area.height.saturating_sub(6 + above_h);
+        if budget >= 5 {
             let max_rows =
-                INLINE_MENU_MAX_VISIBLE.min(usize::from(available_for_menu.saturating_sub(1)));
+                INLINE_MENU_MAX_VISIBLE.min(usize::from(budget.saturating_sub(4)));
             let visible_rows = state.autocomplete.items.len().min(max_rows);
             let menu_h = visible_rows as u16 + 1; // rows + "(i/N)" counter line
+            let composer_budget = budget.saturating_sub(menu_h).max(3);
+            let max_vis = editor::max_visible_lines(area.height, composer_budget);
+            let vp = editor::compute_viewport(&composer_layout, state.composer_scroll, max_vis);
+            let composer_h = (vp.visible_lines as u16 + 2).min(composer_budget);
             let chunks = Layout::default()
                 .direction(Direction::Vertical)
                 .constraints([
                     Constraint::Length(1),
                     Constraint::Min(4),
                     Constraint::Length(above_h),
-                    Constraint::Length(3),
+                    Constraint::Length(composer_h),
                     Constraint::Length(menu_h),
                     Constraint::Length(1),
                 ])
@@ -1791,19 +1935,24 @@ fn draw_ui(frame: &mut Frame<'_>, state: &AppState) {
                 chunks[1],
                 (above_h > 0).then_some(chunks[2]),
                 Some(chunks[3]),
+                Some(vp),
                 Some(chunks[4]),
                 None,
                 None,
                 chunks[5],
             )
         } else {
+            let composer_budget = budget.max(3);
+            let max_vis = editor::max_visible_lines(area.height, composer_budget);
+            let vp = editor::compute_viewport(&composer_layout, state.composer_scroll, max_vis);
+            let composer_h = (vp.visible_lines as u16 + 2).min(composer_budget);
             let chunks = Layout::default()
                 .direction(Direction::Vertical)
                 .constraints([
                     Constraint::Length(1),
-                    Constraint::Min(5),
+                    Constraint::Min(4),
                     Constraint::Length(above_h),
-                    Constraint::Length(3),
+                    Constraint::Length(composer_h),
                     Constraint::Length(1),
                 ])
                 .split(area);
@@ -1812,6 +1961,7 @@ fn draw_ui(frame: &mut Frame<'_>, state: &AppState) {
                 chunks[1],
                 (above_h > 0).then_some(chunks[2]),
                 Some(chunks[3]),
+                Some(vp),
                 None,
                 None,
                 None,
@@ -1819,13 +1969,17 @@ fn draw_ui(frame: &mut Frame<'_>, state: &AppState) {
             )
         }
     } else {
+        let composer_budget = area.height.saturating_sub(6 + above_h + below_h).max(3);
+        let max_vis = editor::max_visible_lines(area.height, composer_budget);
+        let vp = editor::compute_viewport(&composer_layout, state.composer_scroll, max_vis);
+        let composer_h = (vp.visible_lines as u16 + 2).min(composer_budget);
         let chunks = Layout::default()
             .direction(Direction::Vertical)
             .constraints([
                 Constraint::Length(1),
-                Constraint::Min(5),
+                Constraint::Min(4),
                 Constraint::Length(above_h),
-                Constraint::Length(3),
+                Constraint::Length(composer_h),
                 Constraint::Length(below_h),
                 Constraint::Length(1),
             ])
@@ -1835,6 +1989,7 @@ fn draw_ui(frame: &mut Frame<'_>, state: &AppState) {
             chunks[1],
             (above_h > 0).then_some(chunks[2]),
             Some(chunks[3]),
+            Some(vp),
             None,
             (below_h > 0).then_some(chunks[4]),
             None,
@@ -1842,16 +1997,26 @@ fn draw_ui(frame: &mut Frame<'_>, state: &AppState) {
         )
     };
 
+    if let (Some(c_area), Some(vp)) = (composer_area, composer_viewport) {
+        state.composer_width = c_area.width;
+        state.composer_scroll = vp.scroll_offset;
+    }
+
+    let t = &state.theme;
+    let above_lines: Vec<Line<'static>> = state
+        .above_widgets
+        .values()
+        .flatten()
+        .map(|l| Line::from(Span::styled(format!("  {l}"), Style::default().fg(t.muted))))
+        .collect();
+    let below_lines: Vec<Line<'static>> = state
+        .below_widgets
+        .values()
+        .flatten()
+        .map(|l| Line::from(Span::styled(format!("  {l}"), Style::default().fg(t.muted))))
+        .collect();
+
     // 1. Header Bar
-    let spinner_frames = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
-    let status_badge = if state.streaming {
-        format!(
-            " {} streaming ",
-            spinner_frames[state.spinner_tick % spinner_frames.len()]
-        )
-    } else {
-        " ● ready ".to_owned()
-    };
     let short_sid = &state.session_id[..8.min(state.session_id.len())];
     let header = Line::from(vec![
         Span::styled(
@@ -1882,14 +2047,9 @@ fn draw_ui(frame: &mut Frame<'_>, state: &AppState) {
             format!("sid:{short_sid}"),
             Style::default().fg(t.dim),
         ),
-        Span::raw("  "),
         Span::styled(
-            status_badge,
-            if state.streaming {
-                Style::default().fg(Color::Black).bg(t.warning)
-            } else {
-                Style::default().fg(t.success)
-            },
+            if state.streaming { "" } else { "   ● ready " },
+            Style::default().fg(t.success),
         ),
     ]);
     frame.render_widget(Paragraph::new(header), header_area);
@@ -1899,6 +2059,8 @@ fn draw_ui(frame: &mut Frame<'_>, state: &AppState) {
     for item in &state.items {
         match item {
             TranscriptItem::User { text } => {
+                let mut user_lines = text.split('\n');
+                let first = user_lines.next().unwrap_or("");
                 lines.push(Line::from(vec![
                     Span::styled(
                         "You › ",
@@ -1906,8 +2068,14 @@ fn draw_ui(frame: &mut Frame<'_>, state: &AppState) {
                             .fg(t.accent)
                             .add_modifier(Modifier::BOLD),
                     ),
-                    Span::styled(text.clone(), Style::default().fg(t.text)),
+                    Span::styled(first.to_owned(), Style::default().fg(t.text)),
                 ]));
+                for cont in user_lines {
+                    lines.push(Line::from(vec![
+                        Span::raw("      "),
+                        Span::styled(cont.to_owned(), Style::default().fg(t.text)),
+                    ]));
+                }
                 lines.push(Line::from(""));
             }
             TranscriptItem::Assistant {
@@ -2024,23 +2192,21 @@ fn draw_ui(frame: &mut Frame<'_>, state: &AppState) {
             picker,
             state.pending_approval.is_none() && state.pending_dialog.is_none(),
         );
-    } else if let Some(c_area) = composer_area {
-        let composer = Paragraph::new(state.input.as_str())
-            .style(Style::default().fg(t.text))
-            .block(
-                Block::default()
-                    .borders(Borders::ALL)
-                    .border_style(Style::default().fg(t.border))
-                    .title(" Prompt (/help · /provider · /handoff · /extensions · /theme · @file) "),
-            );
-        frame.render_widget(composer, c_area);
-
-        if state.pending_approval.is_none() && state.pending_dialog.is_none() && c_area.width >= 3 {
-            let cursor_x = c_area.x + 1 + state.input[..state.cursor].chars().count() as u16;
-            let cursor_y = c_area.y + 1;
-            let max_x = c_area.x + c_area.width.saturating_sub(2);
-            frame.set_cursor_position((cursor_x.min(max_x), cursor_y));
-        }
+    } else if let (Some(c_area), Some(vp)) = (composer_area, composer_viewport) {
+        let working_badge = state.streaming.then(|| {
+            const FRAMES: [char; 10] = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
+            format!(" {} Working ", FRAMES[state.spinner_tick % FRAMES.len()])
+        });
+        editor::render_composer(
+            frame,
+            c_area,
+            &state.input,
+            &composer_layout,
+            vp,
+            t,
+            working_badge.as_deref(),
+            state.pending_approval.is_none() && state.pending_dialog.is_none(),
+        );
 
         if let Some(m_area) = menu_area {
             render_inline_autocomplete(frame, m_area, &state.autocomplete);
@@ -2072,16 +2238,17 @@ fn draw_ui(frame: &mut Frame<'_>, state: &AppState) {
             _ => "↑/↓ select · Tab complete · Enter run · Esc dismiss",
         }
     } else {
-        "Enter send · / commands · @ file · PgUp/PgDn scroll · Ctrl+C stop/quit"
+        "Enter send · Shift+Enter newline · / commands · @ file · PgUp/PgDn scroll · Ctrl+C stop/quit"
     };
-    let mut footer_spans = vec![
-        Span::styled(
+    let mut footer_spans = Vec::new();
+    if !state.status_hint.is_empty() {
+        footer_spans.push(Span::styled(
             format!(" {} ", state.status_hint),
             Style::default().fg(t.muted),
-        ),
-        Span::raw("  │  "),
-        Span::styled(key_hints, Style::default().fg(t.dim)),
-    ];
+        ));
+        footer_spans.push(Span::raw("  │  "));
+    }
+    footer_spans.push(Span::styled(key_hints, Style::default().fg(t.dim)));
     for badge in state.status_badges.values() {
         footer_spans.push(Span::raw("  │  "));
         footer_spans.push(Span::styled(badge.clone(), Style::default().fg(t.accent)));
@@ -2095,8 +2262,10 @@ fn draw_ui(frame: &mut Frame<'_>, state: &AppState) {
     frame.render_widget(Paragraph::new(Line::from(footer_spans)), footer_area);
 
     // 5. Approval Modal Overlay
+    let mut modal_outer: Option<Rect> = None;
     if let Some(ref req) = state.pending_approval {
         let popup = centered_rect(72, 46, area);
+        modal_outer = Some(popup);
         frame.render_widget(Clear, popup);
 
         let mut modal_lines = vec![
@@ -2155,6 +2324,7 @@ fn draw_ui(frame: &mut Frame<'_>, state: &AppState) {
     } else if let Some(ref dlg) = state.pending_dialog {
         // 6. Pi Extension UI Dialog Modal Overlay (select / confirm / input / editor)
         let popup = centered_rect(72, 46, area);
+        modal_outer = Some(popup);
         frame.render_widget(Clear, popup);
 
         let mut modal_lines = vec![
@@ -2252,6 +2422,26 @@ fn draw_ui(frame: &mut Frame<'_>, state: &AppState) {
             )
             .wrap(Wrap { trim: false });
         frame.render_widget(modal, popup);
+    }
+
+    // 7. Snapshot clean rendered screen for click-and-drag text extraction, then apply overlays.
+    let bordered = Block::default().borders(Borders::ALL);
+    state.screen = ScreenSnapshot {
+        area,
+        transcript_outer: transcript_area,
+        transcript_inner: bordered.inner(transcript_area),
+        composer_outer: composer_area,
+        composer_inner: composer_area.map(|r| bordered.inner(r)),
+        modal_outer,
+        modal_inner: modal_outer.map(|r| bordered.inner(r)),
+        buffer: frame.buffer_mut().clone(),
+    };
+
+    if let Some(sel) = state.selection {
+        apply_selection_highlight(frame.buffer_mut(), &sel);
+    }
+    if state.is_copied_badge_visible(Instant::now()) {
+        render_copied_badge(frame.buffer_mut(), area, badge_text_color);
     }
 }
 
@@ -3133,6 +3323,7 @@ mod pi_menu_ux_tests {
         provider: String,
         model: Mutex<Option<String>>,
         models: Vec<ModelInfo>,
+        sent_prompts: Arc<Mutex<Vec<String>>>,
     }
 
     #[async_trait]
@@ -3153,7 +3344,8 @@ mod pi_menu_ux_tests {
             DriverCapabilities::default()
         }
 
-        async fn send_prompt(&self, _prompt: &str) -> Result<()> {
+        async fn send_prompt(&self, prompt: &str) -> Result<()> {
+            self.sent_prompts.lock().await.push(prompt.to_owned());
             Ok(())
         }
 
@@ -3202,6 +3394,7 @@ mod pi_menu_ux_tests {
                     provider: provider_name.to_owned(),
                     model: Mutex::new(opts.model),
                     models: Vec::new(),
+                    sent_prompts: Arc::new(Mutex::new(Vec::new())),
                 }),
                 rx,
             ))
@@ -3240,6 +3433,7 @@ mod pi_menu_ux_tests {
                 provider: "pi".to_owned(),
                 model: Mutex::new(Some("ai-router/gpt-6.1-sol".to_owned())),
                 models,
+                sent_prompts: Arc::new(Mutex::new(Vec::new())),
             }),
             events_rx: rx,
             models_rx: None,
@@ -3256,7 +3450,7 @@ mod pi_menu_ux_tests {
         (config, factory, store, session_id, state, runtime)
     }
 
-    fn render_to_lines(state: &AppState, width: u16, height: u16) -> Vec<String> {
+    fn render_to_lines(state: &mut AppState, width: u16, height: u16) -> Vec<String> {
         let backend = TestBackend::new(width, height);
         let mut terminal = Terminal::new(backend).expect("test terminal");
         terminal
@@ -3266,6 +3460,24 @@ mod pi_menu_ux_tests {
         (0..height)
             .map(|y| (0..width).map(|x| buf[(x, y)].symbol()).collect::<String>())
             .collect()
+    }
+
+    fn render_with_cursor(
+        state: &mut AppState,
+        width: u16,
+        height: u16,
+    ) -> (Vec<String>, (u16, u16)) {
+        let backend = TestBackend::new(width, height);
+        let mut terminal = Terminal::new(backend).expect("test terminal");
+        terminal
+            .draw(|frame| draw_ui(frame, state))
+            .expect("draw ui");
+        let cursor_pos = terminal.get_cursor_position().expect("cursor pos");
+        let buf = terminal.backend().buffer();
+        let lines = (0..height)
+            .map(|y| (0..width).map(|x| buf[(x, y)].symbol()).collect::<String>())
+            .collect();
+        (lines, (cursor_pos.x, cursor_pos.y))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3296,6 +3508,27 @@ mod pi_menu_ux_tests {
     }
 
     #[tokio::test]
+    async fn active_turn_shows_working_only_in_prompt_border() {
+        let (_, _, store, id, mut state, mut runtime) = make_test_harness(vec![]);
+        submit_prompt_text(
+            "hello",
+            "hello",
+            Path::new("."),
+            &store,
+            &id,
+            &mut state,
+            &mut runtime,
+        )
+        .await;
+        let lines = render_to_lines(&mut state, 120, 20);
+        let screen = lines.join("\n");
+        assert!(lines.iter().any(|line| line.starts_with("─ ⠋ Working ─")));
+        assert_eq!(screen.matches("Working").count(), 1);
+        assert!(!screen.to_lowercase().contains("streaming"));
+        assert!(lines.last().unwrap().starts_with("Enter send"));
+    }
+
+    #[tokio::test]
     async fn slash_menu_renders_below_prompt_and_fuzzy_filters() {
         let (config, factory, store, mut sid, mut state, mut runtime) =
             make_test_harness(Vec::new());
@@ -3313,11 +3546,20 @@ mod pi_menu_ux_tests {
         .await;
         assert!(state.autocomplete.is_visible());
 
-        let lines = render_to_lines(&state, 100, 24);
-        let prompt_row = lines
+        let lines = render_to_lines(&mut state, 100, 24);
+        let prompt_content_row = lines
             .iter()
-            .position(|l| l.contains("Prompt ("))
-            .expect("prompt box visible");
+            .position(|l| l.trim() == "/")
+            .expect("prompt content row visible");
+        let prompt_row = prompt_content_row.saturating_sub(1);
+        assert!(
+            lines[prompt_row].starts_with("───"),
+            "Pi-style horizontal top border above prompt"
+        );
+        assert!(
+            lines[prompt_content_row + 1].starts_with("───"),
+            "Pi-style horizontal bottom border below prompt"
+        );
         let menu_row = lines
             .iter()
             .position(|l| l.contains("→ model"))
@@ -3424,7 +3666,7 @@ mod pi_menu_ux_tests {
         .expect("open model picker");
 
         assert!(state.picker.is_some());
-        let lines = render_to_lines(&state, 96, 26);
+        let lines = render_to_lines(&mut state, 96, 26);
         let joined = lines.join("\n");
         assert!(joined.contains("Select model (pi)"));
         assert!(joined.contains("✓ gpt-6.1-sol [ai-router]"));
@@ -3442,7 +3684,7 @@ mod pi_menu_ux_tests {
             &mut runtime,
         )
         .await;
-        let filtered_lines = render_to_lines(&state, 96, 26).join("\n");
+        let filtered_lines = render_to_lines(&mut state, 96, 26).join("\n");
         assert!(filtered_lines.contains("claude-fable-5-1 [ai-router]"));
         assert!(filtered_lines.contains("Model Name: Claude Fable 5.1"));
 
@@ -3580,5 +3822,674 @@ mod pi_menu_ux_tests {
         .await
         .expect("esc cancel picker");
         assert!(state.picker.is_none());
+    }
+
+    #[tokio::test]
+    async fn composer_auto_expands_caps_at_max_and_shows_more_indicators() {
+        let (config, factory, store, mut sid, mut state, mut runtime) =
+            make_test_harness(Vec::new());
+
+        // 1. Short input renders a 1-line composer (3 rows including top/bottom rules).
+        type_str(
+            "hello",
+            &config,
+            &factory,
+            &store,
+            Path::new("/tmp"),
+            &mut sid,
+            &mut state,
+            &mut runtime,
+        )
+        .await;
+        let (short_lines, short_cursor) = render_with_cursor(&mut state, 60, 24);
+        let short_top = short_lines
+            .iter()
+            .position(|l| l.starts_with("───"))
+            .expect("top border");
+        let short_bottom = short_lines
+            .iter()
+            .rposition(|l| l.starts_with("───"))
+            .expect("bottom border");
+        assert_eq!(short_bottom - short_top, 2, "1 content row + 2 border rows");
+        assert_eq!(short_cursor, (6, short_top as u16 + 1)); // 1 pad + 5 chars ("hello")
+
+        // 2. Long wrapped prompt expands smoothly without horizontal clipping.
+        state.clear_input();
+        let long_path = "/home/will/dl/screenshots/screenshot-2026-11-29_22-17-07-349592.png that is a tailnet service on this machine";
+        handle_paste_event(long_path, Path::new("/tmp"), &store, &mut state);
+        let wrapped_lines = render_to_lines(&mut state, 50, 24);
+        let wrap_top = wrapped_lines
+            .iter()
+            .position(|l| l.starts_with("───"))
+            .expect("wrap top");
+        let wrap_bottom = wrapped_lines
+            .iter()
+            .rposition(|l| l.starts_with("───"))
+            .expect("wrap bottom");
+        assert!(
+            wrap_bottom - wrap_top >= 4,
+            "long path should expand to at least 3 content lines"
+        );
+        let joined_wrap: String = wrapped_lines[wrap_top + 1..wrap_bottom]
+            .iter()
+            .map(|l| l.trim())
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(joined_wrap.contains("tailnet service on this machine"));
+
+        // 3. Overflowing prompt caps at Pi's max visible lines (floor(24 * 0.30) = 7) and shows `↑ 5 more`.
+        state.clear_input();
+        let twelve_lines = (1..=12)
+            .map(|i| format!("prompt line {i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        handle_paste_event(&twelve_lines, Path::new("/tmp"), &store, &mut state);
+        let (overflow_lines, overflow_cursor) = render_with_cursor(&mut state, 60, 24);
+        let top_idx = overflow_lines
+            .iter()
+            .position(|l| l.contains("↑ 5 more"))
+            .expect("top border should show ↑ 5 more");
+        let bottom_idx = overflow_lines
+            .iter()
+            .rposition(|l| l.starts_with("───"))
+            .expect("bottom border");
+        assert_eq!(bottom_idx - top_idx, 8, "7 visible lines + 2 border rows");
+        assert!(
+            overflow_lines[top_idx + 1].contains("prompt line 6"),
+            "first visible line should be line 6"
+        );
+        assert!(
+            overflow_lines[bottom_idx - 1].contains("prompt line 12"),
+            "last visible line should be line 12"
+        );
+        assert!(
+            !overflow_lines[bottom_idx].contains("↓ "),
+            "no ↓ indicator when scrolled to bottom"
+        );
+        assert_eq!(overflow_cursor.1, (bottom_idx - 1) as u16);
+
+        // 4. Moving cursor Up scrolls upward and reveals both `↑` and `↓` indicators.
+        for _ in 0..8 {
+            handle_key_event(
+                KeyEvent::from(KeyCode::Up),
+                &config,
+                &factory,
+                &store,
+                Path::new("/tmp"),
+                &mut sid,
+                &mut state,
+                &mut runtime,
+            )
+            .await
+            .expect("up arrow");
+        }
+        let scrolled_mid = render_to_lines(&mut state, 60, 24);
+        let mid_top = scrolled_mid
+            .iter()
+            .position(|l| l.contains("↑ 3 more"))
+            .expect("scrolled up should show ↑ 3 more");
+        let mid_bottom = scrolled_mid
+            .iter()
+            .position(|l| l.contains("↓ 2 more"))
+            .expect("scrolled up should show ↓ 2 more");
+        assert_eq!(mid_bottom - mid_top, 8);
+        assert!(scrolled_mid[mid_top + 1].contains("prompt line 4"));
+
+        // 5. Moving to the very top clears `↑` and shows `↓ 5 more` on bottom border.
+        for _ in 0..5 {
+            handle_key_event(
+                KeyEvent::from(KeyCode::Up),
+                &config,
+                &factory,
+                &store,
+                Path::new("/tmp"),
+                &mut sid,
+                &mut state,
+                &mut runtime,
+            )
+            .await
+            .expect("up to top");
+        }
+        let scrolled_top = render_to_lines(&mut state, 60, 24);
+        assert!(
+            !scrolled_top.iter().any(|l| l.contains("↑ ")),
+            "no ↑ indicator at top"
+        );
+        assert!(
+            scrolled_top.iter().any(|l| l.contains("↓ 5 more")),
+            "bottom border should show ↓ 5 more at top"
+        );
+        assert!(
+            state.input.starts_with("prompt line 1"),
+            "pressing Up at row 0 of unsent draft must not wipe prompt with history"
+        );
+    }
+
+    #[tokio::test]
+    async fn shift_enter_and_ctrl_j_insert_newlines_and_submit_shrinks_composer() {
+        let (config, factory, store, mut sid, mut state, mut runtime) =
+            make_test_harness(Vec::new());
+
+        type_str(
+            "first line",
+            &config,
+            &factory,
+            &store,
+            Path::new("/tmp"),
+            &mut sid,
+            &mut state,
+            &mut runtime,
+        )
+        .await;
+        handle_key_event(
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::SHIFT),
+            &config,
+            &factory,
+            &store,
+            Path::new("/tmp"),
+            &mut sid,
+            &mut state,
+            &mut runtime,
+        )
+        .await
+        .expect("shift+enter newline");
+        type_str(
+            "second line",
+            &config,
+            &factory,
+            &store,
+            Path::new("/tmp"),
+            &mut sid,
+            &mut state,
+            &mut runtime,
+        )
+        .await;
+        handle_key_event(
+            KeyEvent::new(KeyCode::Char('j'), KeyModifiers::CONTROL),
+            &config,
+            &factory,
+            &store,
+            Path::new("/tmp"),
+            &mut sid,
+            &mut state,
+            &mut runtime,
+        )
+        .await
+        .expect("ctrl+j newline");
+        type_str(
+            "third line",
+            &config,
+            &factory,
+            &store,
+            Path::new("/tmp"),
+            &mut sid,
+            &mut state,
+            &mut runtime,
+        )
+        .await;
+
+        assert!(!state.streaming);
+        assert_eq!(state.input, "first line\nsecond line\nthird line");
+
+        let expanded = render_to_lines(&mut state, 60, 24);
+        let top = expanded
+            .iter()
+            .position(|l| l.starts_with("───"))
+            .expect("top");
+        let bottom = expanded
+            .iter()
+            .rposition(|l| l.starts_with("───"))
+            .expect("bottom");
+        assert_eq!(bottom - top, 4, "3 content rows + 2 border rows");
+
+        // Plain Enter submits and shrinks composer back to 1 content line.
+        handle_key_event(
+            KeyEvent::from(KeyCode::Enter),
+            &config,
+            &factory,
+            &store,
+            Path::new("/tmp"),
+            &mut sid,
+            &mut state,
+            &mut runtime,
+        )
+        .await
+        .expect("submit");
+        assert!(state.streaming);
+        assert_eq!(state.input, "");
+
+        let after_submit = render_to_lines(&mut state, 60, 24);
+        let joined = after_submit.join("\n");
+        assert!(joined.contains("You › first line"));
+        assert!(joined.contains("      second line"));
+        assert!(joined.contains("      third line"));
+        let top2 = after_submit
+            .iter()
+            .position(|l| l.starts_with("─ ⠋ Working ─"))
+            .expect("top2 with Working badge");
+        let bottom2 = after_submit
+            .iter()
+            .rposition(|l| l.starts_with("───"))
+            .expect("bottom2");
+        assert_eq!(bottom2 - top2, 2, "shrunk back to 1 content row + 2 borders");
+
+        // Pressing Up on empty input recalls the multiline prompt from history.
+        handle_key_event(
+            KeyEvent::from(KeyCode::Up),
+            &config,
+            &factory,
+            &store,
+            Path::new("/tmp"),
+            &mut sid,
+            &mut state,
+            &mut runtime,
+        )
+        .await
+        .expect("history up");
+        assert_eq!(state.input, "first line\nsecond line\nthird line");
+    }
+
+    #[tokio::test]
+    async fn pasted_or_typed_image_path_submits_as_prompt_never_as_command() {
+        let img_path = "/home/will/dl/screenshots/screenshot-2026-11-29_22-19-35-856666.png";
+        for driver_kind in [DriverKind::ClaudeStreamJson, DriverKind::PiRpc] {
+            let (config, factory, store, mut sid, mut state, mut runtime) =
+                make_test_harness(Vec::new());
+            let sent = Arc::new(Mutex::new(Vec::new()));
+            runtime.driver = Arc::new(ModelStubSession {
+                provider: "test".to_owned(),
+                model: Mutex::new(None),
+                models: Vec::new(),
+                sent_prompts: Arc::clone(&sent),
+            });
+            runtime.driver_kind = driver_kind;
+
+            // 1. Bracketed paste with trailing newline inserts path cleanly without submitting or opening slash menu.
+            handle_paste_event(
+                &format!("{img_path}\n"),
+                Path::new("/tmp"),
+                &store,
+                &mut state,
+            );
+            assert_eq!(state.input, img_path);
+            assert!(!state.streaming);
+            assert!(!state.autocomplete.is_visible());
+
+            // Pressing Enter submits the image path as a prompt, NOT an unknown slash command.
+            handle_key_event(
+                KeyEvent::from(KeyCode::Enter),
+                &config,
+                &factory,
+                &store,
+                Path::new("/tmp"),
+                &mut sid,
+                &mut state,
+                &mut runtime,
+            )
+            .await
+            .expect("submit pasted image path");
+
+            assert!(state.streaming);
+            assert_eq!(sent.lock().await.as_slice(), &[img_path.to_owned()]);
+            assert!(
+                !state.items.iter().any(|item| matches!(
+                    item,
+                    TranscriptItem::System { text, is_error: true } if text.contains("Unknown command")
+                )),
+                "image path must never emit Unknown command error (driver={driver_kind:?})"
+            );
+
+            // 2. Typing a single-segment root image path + prompt text also submits as a prompt.
+            state.streaming = false;
+            type_str(
+                "/screenshot.png explain this",
+                &config,
+                &factory,
+                &store,
+                Path::new("/tmp"),
+                &mut sid,
+                &mut state,
+                &mut runtime,
+            )
+            .await;
+            assert!(!state.autocomplete.is_visible());
+            handle_key_event(
+                KeyEvent::from(KeyCode::Enter),
+                &config,
+                &factory,
+                &store,
+                Path::new("/tmp"),
+                &mut sid,
+                &mut state,
+                &mut runtime,
+            )
+            .await
+            .expect("submit typed image path");
+
+            assert!(state.streaming);
+            assert_eq!(
+                sent.lock().await.last().map(String::as_str),
+                Some("/screenshot.png explain this")
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn genuine_unknown_slash_command_still_reports_error_on_non_pi_drivers() {
+        let (config, factory, store, mut sid, mut state, mut runtime) =
+            make_test_harness(Vec::new());
+        let sent = Arc::new(Mutex::new(Vec::new()));
+        runtime.driver = Arc::new(ModelStubSession {
+            provider: "claude".to_owned(),
+            model: Mutex::new(None),
+            models: Vec::new(),
+            sent_prompts: Arc::clone(&sent),
+        });
+        runtime.driver_kind = DriverKind::ClaudeStreamJson;
+
+        type_str(
+            "/notarealcommand",
+            &config,
+            &factory,
+            &store,
+            Path::new("/tmp"),
+            &mut sid,
+            &mut state,
+            &mut runtime,
+        )
+        .await;
+        handle_key_event(
+            KeyEvent::from(KeyCode::Enter),
+            &config,
+            &factory,
+            &store,
+            Path::new("/tmp"),
+            &mut sid,
+            &mut state,
+            &mut runtime,
+        )
+        .await
+        .expect("submit unknown command");
+
+        assert!(!state.streaming);
+        assert!(sent.lock().await.is_empty());
+        assert!(state.items.iter().any(|item| matches!(
+            item,
+            TranscriptItem::System { text, is_error: true } if text.contains("Unknown command '/notarealcommand'")
+        )));
+    }
+}
+
+#[cfg(test)]
+mod mouse_selection_tests {
+    use super::*;
+    use crate::selection::{COPIED_BADGE_DURATION, COPIED_BADGE_LABEL};
+    use ratatui::backend::TestBackend;
+    use ratatui::buffer::Buffer;
+
+    fn render_buffer(state: &mut AppState, width: u16, height: u16) -> Buffer {
+        let backend = TestBackend::new(width, height);
+        let mut terminal = Terminal::new(backend).expect("test terminal");
+        terminal
+            .draw(|frame| draw_ui(frame, state))
+            .expect("draw ui");
+        terminal.backend().buffer().clone()
+    }
+
+    fn mouse_event(kind: MouseEventKind, column: u16, row: u16) -> MouseEvent {
+        MouseEvent {
+            kind,
+            column,
+            row,
+            modifiers: KeyModifiers::NONE,
+        }
+    }
+
+    fn sample_state() -> AppState {
+        let mut state = AppState::new(
+            "pi".to_owned(),
+            Some("ai-router/gpt-6.1-sol".to_owned()),
+            ApprovalMode::Ask,
+            "12345678-session".to_owned(),
+        );
+        state.items = vec![
+            TranscriptItem::System {
+                text: "✓ New session started".to_owned(),
+                is_error: false,
+            },
+            TranscriptItem::User {
+                text: "hello".to_owned(),
+            },
+            TranscriptItem::Assistant {
+                provider: "pi".to_owned(),
+                model: None,
+                thinking: String::new(),
+                text: "Hey! What can I help with?".to_owned(),
+            },
+        ];
+        state
+    }
+
+    #[test]
+    fn drag_select_highlights_copies_without_borders_and_shows_copied_badge() {
+        let mut state = sample_state();
+        let initial = render_buffer(&mut state, 80, 20);
+        let rows: Vec<String> = (0..20)
+            .map(|y| (0..80).map(|x| initial[(x, y)].symbol()).collect())
+            .collect();
+
+        let user_row = rows
+            .iter()
+            .position(|r| r.contains("You › hello"))
+            .expect("user message row") as u16;
+        let reply_row = rows
+            .iter()
+            .position(|r| r.contains("Hey! What can I help with?"))
+            .expect("assistant reply row") as u16;
+        assert!(reply_row > user_row);
+
+        let now = Instant::now();
+        // Start drag on the far-left Conversation border (col 0) and drag past right edge.
+        assert_eq!(
+            handle_mouse_event(
+                mouse_event(MouseEventKind::Down(MouseButton::Left), 0, user_row),
+                &mut state,
+                now,
+            ),
+            None
+        );
+        assert_eq!(
+            handle_mouse_event(
+                mouse_event(MouseEventKind::Drag(MouseButton::Left), 79, reply_row),
+                &mut state,
+                now,
+            ),
+            None
+        );
+
+        // During drag, selected inner cells are reversed, borders are NOT reversed, and no badge yet.
+        let mid_drag = render_buffer(&mut state, 80, 20);
+        assert!(!mid_drag[(0, user_row)].modifier.contains(Modifier::REVERSED));
+        assert!(mid_drag[(1, user_row)].modifier.contains(Modifier::REVERSED));
+        assert!(mid_drag[(78, user_row)].modifier.contains(Modifier::REVERSED));
+        assert!(!mid_drag[(79, user_row)].modifier.contains(Modifier::REVERSED));
+        assert!(mid_drag[(1, reply_row)].modifier.contains(Modifier::REVERSED));
+        let top_mid: String = (0..80).map(|x| mid_drag[(x, 0)].symbol()).collect();
+        assert!(!top_mid.contains("Copied!"));
+
+        // Releasing mouse copies the highlighted text (excluding box borders) and shows ` Copied! `.
+        let copied = handle_mouse_event(
+            mouse_event(MouseEventKind::Up(MouseButton::Left), 79, reply_row),
+            &mut state,
+            now,
+        )
+        .expect("drag release should copy text");
+        assert!(copied.contains("You › hello"));
+        assert!(copied.contains("Hey! What can I help with?"));
+        assert!(!copied.contains('│'));
+
+        let after_copy = render_buffer(&mut state, 80, 20);
+        let top_after: String = (0..80).map(|x| after_copy[(x, 0)].symbol()).collect();
+        assert!(
+            top_after.ends_with(COPIED_BADGE_LABEL),
+            "expected upper-right Copied! badge, got top row: {top_after:?}"
+        );
+        // Selection highlight remains visible alongside the Copied! badge.
+        assert!(after_copy[(1, user_row)].modifier.contains(Modifier::REVERSED));
+        assert!(after_copy[(79, 0)].modifier.contains(Modifier::REVERSED));
+
+        // After duration elapses, ` Copied! ` expires automatically.
+        state.expire_copied_badge(now + COPIED_BADGE_DURATION + Duration::from_millis(1));
+        let after_expire = render_buffer(&mut state, 80, 20);
+        let top_expired: String = (0..80).map(|x| after_expire[(x, 0)].symbol()).collect();
+        assert!(!top_expired.contains("Copied!"));
+
+        // Plain click clears the previous selection without copying.
+        assert_eq!(
+            handle_mouse_event(
+                mouse_event(MouseEventKind::Down(MouseButton::Left), 10, user_row),
+                &mut state,
+                now + Duration::from_secs(3),
+            ),
+            None
+        );
+        assert_eq!(
+            handle_mouse_event(
+                mouse_event(MouseEventKind::Up(MouseButton::Left), 10, user_row),
+                &mut state,
+                now + Duration::from_secs(3),
+            ),
+            None
+        );
+        assert!(state.selection.is_none());
+    }
+
+    #[test]
+    fn blank_drag_does_not_copy_or_show_badge() {
+        let mut state = sample_state();
+        let _ = render_buffer(&mut state, 80, 20);
+        let blank_row = state.screen.transcript_inner.bottom() - 1;
+        let now = Instant::now();
+
+        handle_mouse_event(
+            mouse_event(MouseEventKind::Down(MouseButton::Left), 5, blank_row),
+            &mut state,
+            now,
+        );
+        handle_mouse_event(
+            mouse_event(MouseEventKind::Drag(MouseButton::Left), 30, blank_row),
+            &mut state,
+            now,
+        );
+        let copied = handle_mouse_event(
+            mouse_event(MouseEventKind::Up(MouseButton::Left), 30, blank_row),
+            &mut state,
+            now,
+        );
+        assert_eq!(copied, None);
+        assert!(state.copied_badge_until.is_none());
+        assert!(state.selection.is_none());
+    }
+
+    #[test]
+    fn double_click_copies_word_and_triple_click_copies_line() {
+        let mut state = sample_state();
+        let buf = render_buffer(&mut state, 80, 20);
+        let rows: Vec<String> = (0..20)
+            .map(|y| (0..80).map(|x| buf[(x, y)].symbol()).collect())
+            .collect();
+        let reply_row = rows
+            .iter()
+            .position(|r| r.contains("Hey! What can I help with?"))
+            .expect("reply row") as u16;
+        let help_col = rows[usize::from(reply_row)]
+            .find("help")
+            .expect("help word") as u16;
+
+        let t0 = Instant::now();
+        // 1st click (plain)
+        handle_mouse_event(
+            mouse_event(MouseEventKind::Down(MouseButton::Left), help_col, reply_row),
+            &mut state,
+            t0,
+        );
+        assert_eq!(
+            handle_mouse_event(
+                mouse_event(MouseEventKind::Up(MouseButton::Left), help_col, reply_row),
+                &mut state,
+                t0 + Duration::from_millis(20),
+            ),
+            None
+        );
+
+        // 2nd click (double-click) -> copies "help"
+        let t1 = t0 + Duration::from_millis(120);
+        handle_mouse_event(
+            mouse_event(MouseEventKind::Down(MouseButton::Left), help_col, reply_row),
+            &mut state,
+            t1,
+        );
+        let word = handle_mouse_event(
+            mouse_event(MouseEventKind::Up(MouseButton::Left), help_col, reply_row),
+            &mut state,
+            t1 + Duration::from_millis(20),
+        );
+        assert_eq!(word.as_deref(), Some("help"));
+
+        // 3rd click (triple-click) -> copies full line
+        let t2 = t1 + Duration::from_millis(120);
+        handle_mouse_event(
+            mouse_event(MouseEventKind::Down(MouseButton::Left), help_col, reply_row),
+            &mut state,
+            t2,
+        );
+        let line = handle_mouse_event(
+            mouse_event(MouseEventKind::Up(MouseButton::Left), help_col, reply_row),
+            &mut state,
+            t2 + Duration::from_millis(20),
+        );
+        assert_eq!(line.as_deref(), Some("Hey! What can I help with?"));
+    }
+
+    #[test]
+    fn scroll_clears_idle_selection() {
+        let mut state = sample_state();
+        let buf = render_buffer(&mut state, 80, 20);
+        let rows: Vec<String> = (0..20)
+            .map(|y| (0..80).map(|x| buf[(x, y)].symbol()).collect())
+            .collect();
+        let reply_row = rows
+            .iter()
+            .position(|r| r.contains("Hey! What can I help with?"))
+            .expect("reply row") as u16;
+
+        let now = Instant::now();
+        handle_mouse_event(
+            mouse_event(MouseEventKind::Down(MouseButton::Left), 1, reply_row),
+            &mut state,
+            now,
+        );
+        handle_mouse_event(
+            mouse_event(MouseEventKind::Drag(MouseButton::Left), 10, reply_row),
+            &mut state,
+            now,
+        );
+        assert!(
+            handle_mouse_event(
+                mouse_event(MouseEventKind::Up(MouseButton::Left), 10, reply_row),
+                &mut state,
+                now,
+            )
+            .is_some()
+        );
+        assert!(state.selection.is_some());
+
+        handle_mouse_event(
+            mouse_event(MouseEventKind::ScrollUp, 10, reply_row),
+            &mut state,
+            now,
+        );
+        assert!(state.selection.is_none());
+        assert_eq!(state.scroll_from_bottom, 3);
     }
 }

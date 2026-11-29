@@ -5,6 +5,7 @@ use std::process::Command;
 
 use loomd_core::{ApprovalMode, ModelInfo, ProviderHealth, SessionRecord};
 
+use crate::app::looks_like_slash_path;
 use crate::fuzzy::fuzzy_match;
 
 /// Maximum rows shown in the inline autocomplete menu below the prompt.
@@ -315,6 +316,15 @@ impl PickerState {
         self.refilter();
     }
 
+    pub fn insert_str(&mut self, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        self.query.insert_str(self.cursor, text);
+        self.cursor += text.len();
+        self.refilter();
+    }
+
     pub fn backspace(&mut self) {
         if self.cursor == 0 {
             return;
@@ -450,35 +460,42 @@ pub fn detect_trigger(input: &str, cursor: usize) -> Option<AutocompleteTrigger>
     let cursor = cursor.min(input.len());
     let before = &input[..cursor];
 
-    // 1. Slash command / slash command argument (when input begins with `/`, allowing leading spaces).
+    // 1. Slash command / slash command argument (first line only, when input begins with `/`).
     let leading_ws = input.len() - input.trim_start().len();
-    if let Some(after_slash_all) = input[leading_ws..].strip_prefix('/')
+    if !before.contains('\n')
+        && let Some(after_slash_all) = input[leading_ws..].strip_prefix('/')
         && cursor > leading_ws
     {
-        let slash_end = leading_ws + 1;
-        let rel_cursor = cursor.saturating_sub(slash_end);
-        let typed = &after_slash_all[..rel_cursor.min(after_slash_all.len())];
+        let first_token = after_slash_all
+            .split_whitespace()
+            .next()
+            .unwrap_or_default();
+        if !looks_like_slash_path(first_token) {
+            let slash_end = leading_ws + 1;
+            let rel_cursor = cursor.saturating_sub(slash_end);
+            let typed = &after_slash_all[..rel_cursor.min(after_slash_all.len())];
 
-        if let Some(ws_offset) = typed.find(char::is_whitespace) {
-            let cmd_token = &typed[..ws_offset];
-            if let Some(kind) = slash_arg_kind(cmd_token) {
-                let after_cmd = &typed[ws_offset..];
-                let arg_ws = after_cmd.len() - after_cmd.trim_start().len();
-                let arg_start = slash_end + ws_offset + arg_ws;
-                let query = after_cmd[arg_ws..].to_owned();
-                return Some(AutocompleteTrigger::SlashArg {
-                    cmd_name: cmd_token.to_owned(),
-                    kind,
-                    arg_start,
-                    query,
+            if let Some(ws_offset) = typed.find(char::is_whitespace) {
+                let cmd_token = &typed[..ws_offset];
+                if let Some(kind) = slash_arg_kind(cmd_token) {
+                    let after_cmd = &typed[ws_offset..];
+                    let arg_ws = after_cmd.len() - after_cmd.trim_start().len();
+                    let arg_start = slash_end + ws_offset + arg_ws;
+                    let query = after_cmd[arg_ws..].to_owned();
+                    return Some(AutocompleteTrigger::SlashArg {
+                        cmd_name: cmd_token.to_owned(),
+                        kind,
+                        arg_start,
+                        query,
+                    });
+                }
+                // Commands without structured arg completion don't show slash menu after space,
+                // fall through to check for `@file`.
+            } else {
+                return Some(AutocompleteTrigger::SlashCommand {
+                    query: typed.to_owned(),
                 });
             }
-            // Commands without structured arg completion don't show slash menu after space,
-            // fall through to check for `@file`.
-        } else {
-            return Some(AutocompleteTrigger::SlashCommand {
-                query: typed.to_owned(),
-            });
         }
     }
 
@@ -896,6 +913,25 @@ mod tests {
             })
         );
         assert_eq!(detect_trigger("/help foo", 9), None);
+    }
+
+    #[test]
+    fn image_and_file_paths_do_not_trigger_slash_autocomplete() {
+        let img = "/home/will/dl/screenshots/screenshot-2026-11-29_22-19-35-856666.png";
+        assert_eq!(detect_trigger(img, img.len()), None);
+        // Even with cursor moved inside the leading segment (`/ho|me/...`), it is still a path.
+        assert_eq!(detect_trigger(img, 3), None);
+        assert_eq!(detect_trigger("/screenshot.png", 15), None);
+        // `@file` completion after a leading image path still triggers normally.
+        let with_at = "/home/will/dl/screenshots/shot.png compare with @app";
+        assert_eq!(
+            detect_trigger(with_at, with_at.len()),
+            Some(AutocompleteTrigger::AtFile {
+                token_start: with_at.len() - 4,
+                token_end: with_at.len(),
+                query: "app".to_owned(),
+            })
+        );
     }
 
     #[test]
