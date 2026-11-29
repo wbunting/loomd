@@ -91,6 +91,9 @@ impl ProviderDriver for PiRpcDriver {
             args.push("--model".to_owned());
             args.push(model.clone());
         }
+        if let Some(level) = &opts.effort {
+            args.extend(["--thinking".into(), level.clone()]);
+        }
         if let Some(ref resume_id) = opts.resume_native_id {
             args.push("--session".to_owned());
             args.push(resume_id.clone());
@@ -315,6 +318,14 @@ impl ProviderDriver for PiRpcDriver {
             state.ok()
         };
         if let Some(state) = state {
+            if let Some(level) = opts.effort.as_deref()
+                && state.get("thinkingLevel").and_then(Value::as_str) != Some(level)
+            {
+                return Err(CoreError::Protocol {
+                    provider: opts.provider_name,
+                    message: format!("Pi did not select requested thinking level {level}"),
+                });
+            }
             if let Some(model_id) = state.pointer("/model/id").and_then(Value::as_str) {
                 let provider_prefix = state
                     .pointer("/model/provider")

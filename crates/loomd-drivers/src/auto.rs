@@ -92,17 +92,22 @@ impl Chain {
             opts.model = entry.model.clone().or_else(|| cfg.model.clone());
             opts.resume_native_id = None;
             opts.require_model = true;
+            opts.effort.clone_from(&entry.effort);
             // Auto sessions can change harnesses mid-turn. Keep portable declarative
             // resources, but don't start a frontend-bound JS sidecar for a transient child.
             self.compat
                 .prepare_session(&self.config.pi_compat, cfg.driver, &mut opts)
                 .await;
             let label = format!(
-                "{}{}",
+                "{}{}{}",
                 entry.provider,
                 opts.model
                     .as_ref()
-                    .map_or(String::new(), |m| format!(" ({m})"))
+                    .map_or(String::new(), |m| format!(" ({m})")),
+                entry
+                    .effort
+                    .as_ref()
+                    .map_or(String::new(), |e| format!(" [{e}]"))
             );
             match tokio::time::timeout(
                 Duration::from_secs(45),

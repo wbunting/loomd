@@ -342,6 +342,29 @@ impl ProviderDriver for AcpDriver {
             *session.current_model.write().await = Some(model);
         }
 
+        if let Some(level) = opts.effort.as_deref() {
+            let updated = session
+                .rpc_call(
+                    "session/set_config_option",
+                    json!({"sessionId":sid,"configId":"thought_level","value":level}),
+                )
+                .await?;
+            if !updated
+                .get("configOptions")
+                .and_then(Value::as_array)
+                .is_some_and(|options| {
+                    options
+                        .iter()
+                        .any(|o| o["id"] == "thought_level" && o["currentValue"] == level)
+                })
+            {
+                return Err(CoreError::Protocol {
+                    provider: opts.provider_name,
+                    message: format!("ACP did not confirm requested thought_level {level}"),
+                });
+            }
+        }
+
         let _ = events_tx.send(RuntimeEvent::SessionStarted {
             provider: opts.provider_name,
             native_session_id: Some(sid),

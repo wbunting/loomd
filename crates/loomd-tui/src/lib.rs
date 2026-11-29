@@ -4102,7 +4102,7 @@ mod pi_menu_ux_tests {
                 models: Vec::new(),
                 sent_prompts: Arc::clone(&sent),
             });
-            runtime.driver_kind = driver_kind;
+            runtime.driver_kind = Some(driver_kind);
 
             // 1. Bracketed paste with trailing newline inserts path cleanly without submitting or opening slash menu.
             handle_paste_event(
@@ -4185,7 +4185,7 @@ mod pi_menu_ux_tests {
             models: Vec::new(),
             sent_prompts: Arc::clone(&sent),
         });
-        runtime.driver_kind = DriverKind::ClaudeStreamJson;
+        runtime.driver_kind = Some(DriverKind::ClaudeStreamJson);
 
         type_str(
             "/notarealcommand",

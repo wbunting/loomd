@@ -18,8 +18,14 @@ impl Project {
             NEXT.fetch_add(1, Ordering::Relaxed)
         ));
         fs::create_dir_all(&dir).unwrap();
-        fs::write(dir.join("first.sh"),r#"
+        fs::write(dir.join("handshake.sh"), r#"
+read -r init || exit 1
+rid=$(printf '%s' "$init" | sed -n 's/.*"request_id":"\([^"]*\)".*/\1/p')
+printf '{"type":"control_response","response":{"subtype":"success","request_id":"%s","response":{}}}\n' "$rid"
 read -r prompt || exit 1
+"#).unwrap();
+        fs::write(dir.join("first.sh"),r#"
+. ./handshake.sh
 printf '%s\n' '{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"partial finding"}}}'
 printf '%s\n' '{"type":"assistant","message":{"content":[{"type":"tool_use","id":"call-42","name":"Write","input":{"path":"note.md"}}]}}'
 printf '%s\n' '{"type":"rate_limit_event","rate_limit_info":{"status":"allowed_warning"}}'
@@ -28,7 +34,7 @@ printf '%s\n' '{"type":"result","is_error":true,"result":"Individual quota reach
         fs::write(
             dir.join("backup.sh"),
             r#"
-read -r prompt || exit 1
+. ./handshake.sh
 printf '%s\n' "$prompt" > received.json
 printf '%s\n' "$@" > args
 printf '%s\n' '{"type":"result","is_error":false}'
@@ -157,7 +163,7 @@ fn explicit_provider_stays_pinned_and_unrelated_errors_do_not_retry() {
     let project = Project::new();
     project.prompt(&["--provider", "first"]);
     assert!(!project.0.join("received.json").exists());
-    fs::write(project.0.join("first.sh"),"read -r prompt\necho '{\"type\":\"result\",\"is_error\":true,\"result\":\"invalid request\"}'\n").unwrap();
+    fs::write(project.0.join("first.sh"),". ./handshake.sh\necho '{\"type\":\"result\",\"is_error\":true,\"result\":\"invalid request\"}'\n").unwrap();
     let out = project.prompt(&[]);
     assert!(!out.status.success());
     assert!(String::from_utf8_lossy(&out.stdout).contains("invalid request"));

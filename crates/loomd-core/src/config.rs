@@ -92,6 +92,7 @@ impl std::fmt::Display for DriverKind {
 pub struct RankedProvider {
     pub provider: String,
     pub model: Option<String>,
+    pub effort: Option<String>,
 }
 
 /// Global defaults section in `config.toml`.
@@ -554,9 +555,24 @@ impl Config {
         let mut candidates = std::collections::HashSet::new();
         for entry in &self.defaults.ranking {
             let cfg = self.provider(&entry.provider)?;
+            if let Some(level) = entry.effort.as_deref()
+                && (!matches!(cfg.driver, DriverKind::PiRpc | DriverKind::Acp)
+                    || !matches!(
+                        level,
+                        "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max"
+                    ))
+            {
+                return Err(CoreError::Config(format!(
+                    "unsupported ranked effort {level:?} for {}",
+                    entry.provider
+                )));
+            }
             if entry.model.as_ref().is_some_and(|m| m.trim().is_empty())
-                || !candidates
-                    .insert((&entry.provider, entry.model.as_ref().or(cfg.model.as_ref())))
+                || !candidates.insert((
+                    &entry.provider,
+                    entry.model.as_ref().or(cfg.model.as_ref()),
+                    entry.effort.as_ref(),
+                ))
             {
                 return Err(CoreError::Config(format!(
                     "invalid or duplicate defaults.ranking entry: {entry:?}"

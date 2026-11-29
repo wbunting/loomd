@@ -42,6 +42,7 @@ pub struct SessionStartOptions {
     pub resume_native_id: Option<String>,
     /// Ranked candidates must not silently substitute another model.
     pub require_model: bool,
+    pub effort: Option<String>,
     /// Additional system-level context (e.g. Pi Agent Skills catalog and tool guidelines)
     /// injected into the underlying harness when supported.
     pub system_context: Option<String>,
@@ -72,6 +73,7 @@ impl SessionStartOptions {
             model,
             resume_native_id,
             require_model: false,
+            effort: None,
             system_context: None,
             mcp_servers: Vec::new(),
             extra_pi_skills: Vec::new(),
