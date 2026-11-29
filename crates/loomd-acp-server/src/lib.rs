@@ -579,7 +579,12 @@ impl ServerState {
                     self.send_error(id, -32000, err.to_string());
                     return;
                 }
-                guard.model = Some(value.to_owned());
+                guard.model = Some(
+                    guard
+                        .driver
+                        .current_model()
+                        .unwrap_or_else(|| value.to_owned()),
+                );
             }
             "approval" => match value.parse::<ApprovalMode>() {
                 Ok(mode) => {
