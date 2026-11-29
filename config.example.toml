@@ -1,10 +1,10 @@
-# uagent configuration (~/.config/uagent/config.toml)
-# Project overrides can be placed in .uagent.toml in any repository root.
+# loomd configuration (~/.config/loomd/config.toml)
+# Project overrides can be placed in .loomd.toml in any repository root.
 
 [defaults]
 provider = "pi"
 approval = "ask" # ask | auto-edit | yolo | plan
-# store = "~/.local/share/uagent/sessions.db"
+# store = "~/.local/share/loomd/sessions.db"
 
 [providers.agy]
 driver = "acp"

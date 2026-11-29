@@ -1,11 +1,11 @@
 [workspace]
 resolver = "3"
 members = [
-    "crates/uagent-core",
-    "crates/uagent-drivers",
-    "crates/uagent-acp-server",
-    "crates/uagent-tui",
-    "crates/uagent-cli",
+    "crates/loomd-core",
+    "crates/loomd-drivers",
+    "crates/loomd-acp-server",
+    "crates/loomd-tui",
+    "crates/loomd-cli",
 ]
 
 [workspace.package]
@@ -50,7 +50,7 @@ tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 uuid = { version = "1.16", features = ["v4", "serde"] }
 which = "7.0"
 
-uagent-core = { path = "crates/uagent-core" }
-uagent-drivers = { path = "crates/uagent-drivers" }
-uagent-acp-server = { path = "crates/uagent-acp-server" }
-uagent-tui = { path = "crates/uagent-tui" }
+loomd-core = { path = "crates/loomd-core" }
+loomd-drivers = { path = "crates/loomd-drivers" }
+loomd-acp-server = { path = "crates/loomd-acp-server" }
+loomd-tui = { path = "crates/loomd-tui" }

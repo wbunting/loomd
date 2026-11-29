@@ -1,0 +1,334 @@
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use async_trait::async_trait;
+use loomd_acp_server::{AcpServerOptions, serve_io};
+use loomd_core::{
+    ApprovalDecision, ApprovalMode, ApprovalOption, ApprovalOptionKind, ApprovalRequest, Config,
+    DriverCapabilities, DriverFactory, DriverSession, ModelInfo, ProviderConfig, Result,
+    RuntimeEvent, SessionStartOptions, StopReason, ToolCallStatus,
+};
+use serde_json::{Value, json};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::sync::{Mutex, mpsc};
+
+struct MockSession {
+    provider: String,
+    model: Mutex<Option<String>>,
+    events_tx: mpsc::UnboundedSender<RuntimeEvent>,
+    approved: Arc<AtomicBool>,
+    interrupted: Arc<AtomicBool>,
+}
+
+#[async_trait]
+impl DriverSession for MockSession {
+    fn provider_name(&self) -> &str {
+        &self.provider
+    }
+
+    fn native_session_id(&self) -> Option<String> {
+        Some(format!("native-{}", self.provider))
+    }
+
+    fn current_model(&self) -> Option<String> {
+        self.model.try_lock().ok().and_then(|g| g.clone())
+    }
+
+    fn capabilities(&self) -> DriverCapabilities {
+        DriverCapabilities {
+            supports_streaming: true,
+            supports_thinking: true,
+            supports_approvals: true,
+            supports_cancel: true,
+            supports_session_resume: true,
+            supports_model_switch: true,
+        }
+    }
+
+    async fn send_prompt(&self, prompt: &str) -> Result<()> {
+        let tx = self.events_tx.clone();
+        let provider = self.provider.clone();
+        let prompt_owned = prompt.to_owned();
+
+        if prompt_owned.trim() == "NEED_APPROVAL" {
+            let _ = tx.send(RuntimeEvent::ToolCall {
+                id: "tc-1".to_owned(),
+                title: "bash".to_owned(),
+                kind: Some("execute".to_owned()),
+                status: ToolCallStatus::Pending,
+                input: Some(json!({ "cmd": "echo hi" })),
+                output: None,
+            });
+            let _ = tx.send(RuntimeEvent::ApprovalRequested(ApprovalRequest {
+                request_id: "req-1".to_owned(),
+                title: "Run shell command".to_owned(),
+                tool_name: Some("execute".to_owned()),
+                detail: Some("echo hi".to_owned()),
+                raw_input: Some(json!({ "cmd": "echo hi" })),
+                options: vec![
+                    ApprovalOption {
+                        id: "allow_once".to_owned(),
+                        label: "Allow once".to_owned(),
+                        kind: ApprovalOptionKind::AllowOnce,
+                    },
+                    ApprovalOption {
+                        id: "reject_once".to_owned(),
+                        label: "Deny".to_owned(),
+                        kind: ApprovalOptionKind::RejectOnce,
+                    },
+                ],
+            }));
+            return Ok(());
+        }
+
+        let _ = tx.send(RuntimeEvent::ThinkingDelta {
+            text: "analyzing".to_owned(),
+        });
+        let _ = tx.send(RuntimeEvent::TextDelta {
+            text: format!("[{provider}] echo: {prompt_owned}"),
+        });
+        let _ = tx.send(RuntimeEvent::TurnCompleted {
+            stop_reason: StopReason::EndTurn,
+            usage: None,
+        });
+        Ok(())
+    }
+
+    async fn interrupt(&self) -> Result<()> {
+        self.interrupted.store(true, Ordering::SeqCst);
+        Ok(())
+    }
+
+    async fn respond_approval(&self, _request_id: &str, decision: ApprovalDecision) -> Result<()> {
+        let allowed = matches!(
+            decision,
+            ApprovalDecision::AllowOnce { .. } | ApprovalDecision::AllowSession { .. }
+        );
+        self.approved.store(allowed, Ordering::SeqCst);
+        let _ = self.events_tx.send(RuntimeEvent::ToolCall {
+            id: "tc-1".to_owned(),
+            title: "bash".to_owned(),
+            kind: Some("execute".to_owned()),
+            status: if allowed {
+                ToolCallStatus::Completed
+            } else {
+                ToolCallStatus::Failed
+            },
+            input: None,
+            output: Some(if allowed { "hi" } else { "denied" }.to_owned()),
+        });
+        let _ = self.events_tx.send(RuntimeEvent::TextDelta {
+            text: if allowed { "APPROVED_OK" } else { "DENIED_OK" }.to_owned(),
+        });
+        let _ = self.events_tx.send(RuntimeEvent::TurnCompleted {
+            stop_reason: StopReason::EndTurn,
+            usage: None,
+        });
+        Ok(())
+    }
+
+    async fn set_model(&self, model: &str) -> Result<()> {
+        *self.model.lock().await = Some(model.to_owned());
+        Ok(())
+    }
+
+    async fn list_models(&self) -> Result<Vec<ModelInfo>> {
+        Ok(vec![ModelInfo {
+            id: format!("{}/default", self.provider),
+            name: "Default".to_owned(),
+            provider: Some(self.provider.clone()),
+        }])
+    }
+
+    async fn close(&self) -> Result<()> {
+        Ok(())
+    }
+}
+
+struct MockFactory {
+    approved: Arc<AtomicBool>,
+    interrupted: Arc<AtomicBool>,
+}
+
+#[async_trait]
+impl DriverFactory for MockFactory {
+    async fn start(
+        &self,
+        provider_name: &str,
+        _provider_cfg: &ProviderConfig,
+        opts: SessionStartOptions,
+    ) -> Result<(
+        Arc<dyn DriverSession>,
+        mpsc::UnboundedReceiver<RuntimeEvent>,
+    )> {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let session = Arc::new(MockSession {
+            provider: provider_name.to_owned(),
+            model: Mutex::new(
+                opts.model
+                    .or_else(|| Some(format!("{provider_name}/default"))),
+            ),
+            events_tx: tx,
+            approved: Arc::clone(&self.approved),
+            interrupted: Arc::clone(&self.interrupted),
+        });
+        Ok((session, rx))
+    }
+}
+
+async fn send_json(w: &mut tokio::io::DuplexStream, val: &Value) {
+    let mut line = val.to_string();
+    line.push('\n');
+    w.write_all(line.as_bytes()).await.unwrap();
+    w.flush().await.unwrap();
+}
+
+async fn read_json(r: &mut tokio::io::Lines<BufReader<tokio::io::DuplexStream>>) -> Value {
+    let line = r.next_line().await.unwrap().expect("unexpected EOF");
+    serde_json::from_str(&line).unwrap()
+}
+
+#[tokio::test]
+async fn acp_server_full_protocol_permissions_and_handoff() {
+    let (mut client_w, server_r) = tokio::io::duplex(64 * 1024);
+    let (server_w, client_r) = tokio::io::duplex(64 * 1024);
+
+    let approved = Arc::new(AtomicBool::new(false));
+    let interrupted = Arc::new(AtomicBool::new(false));
+    let factory: Arc<dyn DriverFactory> = Arc::new(MockFactory {
+        approved: Arc::clone(&approved),
+        interrupted: Arc::clone(&interrupted),
+    });
+
+    let server = tokio::spawn(serve_io(
+        server_r,
+        server_w,
+        Config::default(),
+        factory,
+        AcpServerOptions {
+            pinned_provider: Some("pi".to_owned()),
+            default_model: None,
+            approval: ApprovalMode::Ask,
+            cwd: PathBuf::from("/tmp"),
+            ephemeral: true,
+        },
+    ));
+
+    let mut lines = BufReader::new(client_r).lines();
+
+    // 1. initialize
+    send_json(
+        &mut client_w,
+        &json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1,"clientCapabilities":{}}}),
+    )
+    .await;
+    let init = read_json(&mut lines).await;
+    assert_eq!(init["id"], 1);
+    assert_eq!(init["result"]["agentInfo"]["name"], "loomd");
+
+    // 2. session/new
+    send_json(
+        &mut client_w,
+        &json!({"jsonrpc":"2.0","id":2,"method":"session/new","params":{"cwd":"/tmp","mcpServers":[]}}),
+    )
+    .await;
+    let created = read_json(&mut lines).await;
+    let sid = created["result"]["sessionId"].as_str().unwrap().to_owned();
+    assert_eq!(created["result"]["modes"]["currentModeId"], "pi");
+
+    // 3. session/prompt with bidirectional session/request_permission
+    send_json(
+        &mut client_w,
+        &json!({"jsonrpc":"2.0","id":3,"method":"session/prompt","params":{"sessionId":sid,"prompt":[{"type":"text","text":"NEED_APPROVAL"}]}}),
+    )
+    .await;
+
+    let mut saw_tool = false;
+    let mut saw_approved_text = false;
+    loop {
+        let msg = read_json(&mut lines).await;
+        if msg.get("method").and_then(Value::as_str) == Some("session/request_permission") {
+            let req_id = msg["id"].clone();
+            send_json(
+                &mut client_w,
+                &json!({"jsonrpc":"2.0","id":req_id,"result":{"outcome":{"outcome":"selected","optionId":"allow_once"}}}),
+            )
+            .await;
+        } else if msg.get("method").and_then(Value::as_str) == Some("session/update") {
+            let upd = &msg["params"]["update"];
+            if upd["sessionUpdate"] == "tool_call" {
+                saw_tool = true;
+            }
+            if upd["sessionUpdate"] == "agent_message_chunk"
+                && upd["content"]["text"] == "APPROVED_OK"
+            {
+                saw_approved_text = true;
+            }
+        } else if msg.get("id") == Some(&json!(3)) {
+            assert_eq!(msg["result"]["stopReason"], "end_turn");
+            break;
+        }
+    }
+    assert!(saw_tool);
+    assert!(saw_approved_text);
+    assert!(approved.load(Ordering::SeqCst));
+
+    // 4. session/set_mode -> codex (cross-provider handoff!)
+    send_json(
+        &mut client_w,
+        &json!({"jsonrpc":"2.0","id":4,"method":"session/set_mode","params":{"sessionId":sid,"modeId":"codex"}}),
+    )
+    .await;
+    let mut saw_mode_update = false;
+    loop {
+        let msg = read_json(&mut lines).await;
+        if msg.get("method").and_then(Value::as_str) == Some("session/update")
+            && msg["params"]["update"]["sessionUpdate"] == "current_mode_update"
+        {
+            assert_eq!(msg["params"]["update"]["currentModeId"], "codex");
+            saw_mode_update = true;
+        } else if msg.get("id") == Some(&json!(4)) {
+            break;
+        }
+    }
+    assert!(saw_mode_update);
+
+    // 5. Next prompt on codex receives <loomd_handoff> with prior transcript!
+    send_json(
+        &mut client_w,
+        &json!({"jsonrpc":"2.0","id":5,"method":"session/prompt","params":{"sessionId":sid,"prompt":[{"type":"text","text":"Follow up"}]}}),
+    )
+    .await;
+    let mut codex_reply = String::new();
+    loop {
+        let msg = read_json(&mut lines).await;
+        if msg.get("method").and_then(Value::as_str) == Some("session/update")
+            && msg["params"]["update"]["sessionUpdate"] == "agent_message_chunk"
+        {
+            codex_reply.push_str(msg["params"]["update"]["content"]["text"].as_str().unwrap());
+        } else if msg.get("id") == Some(&json!(5)) {
+            break;
+        }
+    }
+    assert!(codex_reply.contains("[codex]"));
+    assert!(codex_reply.contains("<loomd_handoff"));
+    assert!(codex_reply.contains("APPROVED_OK"));
+
+    // 6. session/cancel + session/close
+    send_json(
+        &mut client_w,
+        &json!({"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":sid}}),
+    )
+    .await;
+    send_json(
+        &mut client_w,
+        &json!({"jsonrpc":"2.0","id":6,"method":"session/close","params":{"sessionId":sid}}),
+    )
+    .await;
+    let closed = read_json(&mut lines).await;
+    assert_eq!(closed["id"], 6);
+
+    drop(client_w);
+    server.await.unwrap().unwrap();
+}

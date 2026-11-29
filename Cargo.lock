@@ -646,6 +646,83 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
 
 [[package]]
+name = "loomd-acp-server"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "loomd-core",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
+name = "loomd-cli"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "loomd-acp-server",
+ "loomd-core",
+ "loomd-drivers",
+ "loomd-tui",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
+name = "loomd-core"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "chrono",
+ "dirs",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tokio",
+ "toml",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
+name = "loomd-drivers"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "loomd-core",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "uuid",
+ "which",
+]
+
+[[package]]
+name = "loomd-tui"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "crossterm",
+ "futures",
+ "loomd-core",
+ "loomd-drivers",
+ "ratatui",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
 name = "lru"
 version = "0.12.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1230,83 +1307,6 @@ dependencies = [
  "tracing",
  "tracing-core",
  "tracing-log",
-]
-
-[[package]]
-name = "uagent-acp-server"
-version = "0.1.0"
-dependencies = [
- "async-trait",
- "serde",
- "serde_json",
- "tokio",
- "tracing",
- "uagent-core",
- "uuid",
-]
-
-[[package]]
-name = "uagent-cli"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "clap",
- "serde",
- "serde_json",
- "tokio",
- "tracing",
- "tracing-subscriber",
- "uagent-acp-server",
- "uagent-core",
- "uagent-drivers",
- "uagent-tui",
-]
-
-[[package]]
-name = "uagent-core"
-version = "0.1.0"
-dependencies = [
- "async-trait",
- "chrono",
- "dirs",
- "rusqlite",
- "serde",
- "serde_json",
- "thiserror",
- "tokio",
- "toml",
- "tracing",
- "uuid",
-]
-
-[[package]]
-name = "uagent-drivers"
-version = "0.1.0"
-dependencies = [
- "async-trait",
- "serde",
- "serde_json",
- "tokio",
- "tracing",
- "uagent-core",
- "uuid",
- "which",
-]
-
-[[package]]
-name = "uagent-tui"
-version = "0.1.0"
-dependencies = [
- "async-trait",
- "crossterm",
- "futures",
- "ratatui",
- "serde_json",
- "tokio",
- "tracing",
- "uagent-core",
- "uagent-drivers",
- "uuid",
 ]
 
 [[package]]
