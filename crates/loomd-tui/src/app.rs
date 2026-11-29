@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 use std::path::Path;
+use std::time::Instant;
 
 use loomd_core::{
     ApprovalMode, ApprovalRequest, ModelInfo, ProviderHealth, SessionRecord, SessionStore,
@@ -10,6 +11,9 @@ use crate::menu::{
     AutocompleteState, AutocompleteTrigger, PickerState, SlashArgKind, approval_items,
     collect_workspace_files, detect_trigger, file_items, filter_menu_items, model_items,
     provider_items, session_items, slash_command_items,
+};
+use crate::selection::{
+    COPIED_BADGE_DURATION, ClickRecord, ScreenPos, ScreenSnapshot, TextSelection, clamp_pos,
 };
 use crate::theme::UiTheme;
 
@@ -180,6 +184,10 @@ pub struct AppState {
     pub cached_files: Vec<String>,
     pub files_loaded: bool,
     pub cached_sessions: Vec<SessionRecord>,
+    pub screen: ScreenSnapshot,
+    pub selection: Option<TextSelection>,
+    pub last_click: Option<ClickRecord>,
+    pub copied_badge_until: Option<Instant>,
 }
 
 impl AppState {
@@ -225,7 +233,132 @@ impl AppState {
             cached_files: Vec::new(),
             files_loaded: false,
             cached_sessions: Vec::new(),
+            screen: ScreenSnapshot::default(),
+            selection: None,
+            last_click: None,
+            copied_badge_until: None,
         }
+    }
+
+    /// Start a left-button click/drag (or double-/triple-click) text selection at `(col, row)`.
+    pub fn begin_selection(&mut self, col: u16, row: u16, now: Instant) {
+        let Some((bounds, pos)) = self.screen.resolve_bounds_and_pos(col, row) else {
+            self.selection = None;
+            return;
+        };
+        let count = ScreenSnapshot::next_click_count(self.last_click, pos, now);
+        self.last_click = Some(ClickRecord { at: now, pos, count });
+
+        let selection = match count {
+            2 => {
+                let (anchor, focus) = self.screen.word_bounds_at(bounds, pos);
+                TextSelection {
+                    bounds,
+                    anchor,
+                    focus,
+                    dragging: true,
+                    has_moved: true,
+                }
+            }
+            3 => TextSelection {
+                bounds,
+                anchor: ScreenPos {
+                    col: bounds.left(),
+                    row: pos.row,
+                },
+                focus: ScreenPos {
+                    col: bounds.right().saturating_sub(1).max(bounds.left()),
+                    row: pos.row,
+                },
+                dragging: true,
+                has_moved: true,
+            },
+            _ => TextSelection {
+                bounds,
+                anchor: pos,
+                focus: pos,
+                dragging: true,
+                has_moved: false,
+            },
+        };
+        self.selection = Some(selection);
+    }
+
+    /// Extend the active drag selection to `(col, row)`.
+    pub fn update_selection(&mut self, col: u16, row: u16) {
+        let Some(sel) = self.selection.as_mut() else {
+            return;
+        };
+        if !sel.dragging {
+            return;
+        }
+        let pos = clamp_pos(sel.bounds, col, row);
+        if self.last_click.is_some_and(|c| c.count > 1 && c.pos == pos) {
+            return;
+        }
+        if pos != sel.anchor {
+            sel.has_moved = true;
+        }
+        sel.focus = pos;
+    }
+
+    /// Finalize an active drag selection on mouse release.
+    /// Returns the non-empty selected text to copy and arms the ` Copied! ` badge, or `None` for
+    /// a plain click / blank drag.
+    pub fn finish_selection(&mut self, col: u16, row: u16, now: Instant) -> Option<String> {
+        let mut sel = self.selection?;
+        if !sel.dragging {
+            return None;
+        }
+        let pos = clamp_pos(sel.bounds, col, row);
+        let is_unmoved_multiclick = self.last_click.is_some_and(|c| c.count > 1 && c.pos == pos);
+        if !is_unmoved_multiclick {
+            if pos != sel.anchor {
+                sel.has_moved = true;
+            }
+            sel.focus = pos;
+        }
+        sel.dragging = false;
+
+        if !sel.is_visible() {
+            self.selection = None;
+            return None;
+        }
+
+        let text = self.screen.extract_text(&sel);
+        if text.trim().is_empty() {
+            self.selection = None;
+            return None;
+        }
+
+        self.selection = Some(sel);
+        self.copied_badge_until = Some(now + COPIED_BADGE_DURATION);
+        Some(text)
+    }
+
+    /// Clear any selection highlight.
+    pub fn clear_selection(&mut self) {
+        self.selection = None;
+    }
+
+    /// Clear a completed selection highlight (leaving an in-progress drag intact).
+    pub fn clear_idle_selection(&mut self) {
+        if self.selection.as_ref().is_some_and(|s| !s.dragging) {
+            self.selection = None;
+        }
+    }
+
+    /// Clear the ` Copied! ` badge once its display duration has elapsed.
+    pub fn expire_copied_badge(&mut self, now: Instant) {
+        if self.copied_badge_until.is_some_and(|until| now >= until) {
+            self.copied_badge_until = None;
+        }
+    }
+
+    /// Returns `true` while the upper-right ` Copied! ` badge should be rendered.
+    #[must_use]
+    pub fn is_copied_badge_visible(&self, now: Instant) -> bool {
+        self.copied_badge_until.is_some_and(|until| now < until)
     }
 
     pub fn insert_char(&mut self, c: char) {

@@ -4,16 +4,17 @@ pub mod app;
 pub mod fuzzy;
 pub mod markdown;
 pub mod menu;
+pub mod selection;
 pub mod theme;
 
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crossterm::event::{
     DisableMouseCapture, EnableMouseCapture, Event, EventStream, KeyCode, KeyEvent, KeyModifiers,
-    MouseEventKind,
+    MouseButton, MouseEvent, MouseEventKind,
 };
 use crossterm::execute;
 use crossterm::terminal::{
@@ -51,6 +52,9 @@ use crate::menu::{
     AutocompleteState, AutocompleteTrigger, FilteredItem, INLINE_MENU_MAX_VISIBLE,
     PICKER_MAX_VISIBLE, PickerKind, PickerState, approval_items, model_items, provider_items,
     session_items,
+};
+use crate::selection::{
+    ScreenSnapshot, apply_selection_highlight, copy_to_clipboard, render_copied_badge,
 };
 use crate::theme::UiTheme;
 
@@ -323,6 +327,7 @@ async fn tui_event_loop(
                 if state.streaming {
                     state.spinner_tick = state.spinner_tick.wrapping_add(1);
                 }
+                state.expire_copied_badge(Instant::now());
             }
             models_res = async {
                 match runtime.models_rx.as_mut() {
@@ -403,23 +408,14 @@ async fn tui_event_loop(
                             break;
                         }
                     }
-                    Some(Ok(Event::Mouse(mouse))) => match mouse.kind {
-                        MouseEventKind::ScrollUp => {
-                            if let Some(picker) = state.picker.as_mut() {
-                                picker.move_up();
-                            } else {
-                                state.scroll_from_bottom = state.scroll_from_bottom.saturating_add(3);
-                            }
+                    Some(Ok(Event::Mouse(mouse))) => {
+                        if let Some(copied) = handle_mouse_event(mouse, state, Instant::now()) {
+                            copy_to_clipboard(terminal.backend_mut(), &copied);
                         }
-                        MouseEventKind::ScrollDown => {
-                            if let Some(picker) = state.picker.as_mut() {
-                                picker.move_down();
-                            } else {
-                                state.scroll_from_bottom = state.scroll_from_bottom.saturating_sub(3);
-                            }
-                        }
-                        _ => {}
-                    },
+                    }
+                    Some(Ok(Event::Resize(_, _))) => {
+                        state.clear_selection();
+                    }
                     Some(Err(err)) => return Err(err.into()),
                     None => break,
                     _ => {}
@@ -429,6 +425,44 @@ async fn tui_event_loop(
     }
 
     Ok(())
+}
+
+/// Handle a terminal mouse event (wheel scroll or click-and-drag text selection).
+/// Returns `Some(text)` when a drag or multi-click finishes over non-empty text and should be
+/// copied to the clipboard.
+fn handle_mouse_event(mouse: MouseEvent, state: &mut AppState, now: Instant) -> Option<String> {
+    match mouse.kind {
+        MouseEventKind::ScrollUp => {
+            state.clear_idle_selection();
+            if let Some(picker) = state.picker.as_mut() {
+                picker.move_up();
+            } else {
+                state.scroll_from_bottom = state.scroll_from_bottom.saturating_add(3);
+            }
+            None
+        }
+        MouseEventKind::ScrollDown => {
+            state.clear_idle_selection();
+            if let Some(picker) = state.picker.as_mut() {
+                picker.move_down();
+            } else {
+                state.scroll_from_bottom = state.scroll_from_bottom.saturating_sub(3);
+            }
+            None
+        }
+        MouseEventKind::Down(MouseButton::Left) => {
+            state.begin_selection(mouse.column, mouse.row, now);
+            None
+        }
+        MouseEventKind::Drag(MouseButton::Left) => {
+            state.update_selection(mouse.column, mouse.row);
+            None
+        }
+        MouseEventKind::Up(MouseButton::Left) => {
+            state.finish_selection(mouse.column, mouse.row, now)
+        }
+        _ => None,
+    }
 }
 
 fn handle_runtime_event(
@@ -459,10 +493,16 @@ fn handle_runtime_event(
             );
         }
         RuntimeEvent::TextDelta { text } => {
+            if state.scroll_from_bottom == 0 {
+                state.clear_idle_selection();
+            }
             runtime.assistant_buf.push_str(&text);
             state.append_text_delta(&text);
         }
         RuntimeEvent::ThinkingDelta { text } => {
+            if state.scroll_from_bottom == 0 {
+                state.clear_idle_selection();
+            }
             state.append_thinking_delta(&text);
         }
         RuntimeEvent::ToolCall {
@@ -621,6 +661,8 @@ async fn handle_key_event(
     state: &mut AppState,
     runtime: &mut ActiveRuntime,
 ) -> Result<bool> {
+    state.clear_idle_selection();
+
     // Extension UI dialog modal takes priority over composer input.
     if let Some(mut dlg) = state.pending_dialog.take() {
         let mut response: Option<UiDialogResponse> = None;
@@ -1708,9 +1750,10 @@ async fn switch_provider(
     Ok(())
 }
 
-fn draw_ui(frame: &mut Frame<'_>, state: &AppState) {
+fn draw_ui(frame: &mut Frame<'_>, state: &mut AppState) {
     let area = frame.area();
     let t = &state.theme;
+    let badge_text_color = t.text;
 
     let above_lines: Vec<Line<'static>> = state
         .above_widgets
@@ -2100,8 +2143,10 @@ fn draw_ui(frame: &mut Frame<'_>, state: &AppState) {
     frame.render_widget(Paragraph::new(Line::from(footer_spans)), footer_area);
 
     // 5. Approval Modal Overlay
+    let mut modal_outer: Option<Rect> = None;
     if let Some(ref req) = state.pending_approval {
         let popup = centered_rect(72, 46, area);
+        modal_outer = Some(popup);
         frame.render_widget(Clear, popup);
 
         let mut modal_lines = vec![
@@ -2160,6 +2205,7 @@ fn draw_ui(frame: &mut Frame<'_>, state: &AppState) {
     } else if let Some(ref dlg) = state.pending_dialog {
         // 6. Pi Extension UI Dialog Modal Overlay (select / confirm / input / editor)
         let popup = centered_rect(72, 46, area);
+        modal_outer = Some(popup);
         frame.render_widget(Clear, popup);
 
         let mut modal_lines = vec![
@@ -2257,6 +2303,26 @@ fn draw_ui(frame: &mut Frame<'_>, state: &AppState) {
             )
             .wrap(Wrap { trim: false });
         frame.render_widget(modal, popup);
+    }
+
+    // 7. Snapshot clean rendered screen for click-and-drag text extraction, then apply overlays.
+    let bordered = Block::default().borders(Borders::ALL);
+    state.screen = ScreenSnapshot {
+        area,
+        transcript_outer: transcript_area,
+        transcript_inner: bordered.inner(transcript_area),
+        composer_outer: composer_area,
+        composer_inner: composer_area.map(|r| bordered.inner(r)),
+        modal_outer,
+        modal_inner: modal_outer.map(|r| bordered.inner(r)),
+        buffer: frame.buffer_mut().clone(),
+    };
+
+    if let Some(sel) = state.selection {
+        apply_selection_highlight(frame.buffer_mut(), &sel);
+    }
+    if state.is_copied_badge_visible(Instant::now()) {
+        render_copied_badge(frame.buffer_mut(), area, badge_text_color);
     }
 }
 
@@ -3261,7 +3327,7 @@ mod pi_menu_ux_tests {
         (config, factory, store, session_id, state, runtime)
     }
 
-    fn render_to_lines(state: &AppState, width: u16, height: u16) -> Vec<String> {
+    fn render_to_lines(state: &mut AppState, width: u16, height: u16) -> Vec<String> {
         let backend = TestBackend::new(width, height);
         let mut terminal = Terminal::new(backend).expect("test terminal");
         terminal
@@ -3318,7 +3384,7 @@ mod pi_menu_ux_tests {
         .await;
         assert!(state.autocomplete.is_visible());
 
-        let lines = render_to_lines(&state, 100, 24);
+        let lines = render_to_lines(&mut state, 100, 24);
         let prompt_row = lines
             .iter()
             .position(|l| l.contains("Prompt ("))
@@ -3429,7 +3495,7 @@ mod pi_menu_ux_tests {
         .expect("open model picker");
 
         assert!(state.picker.is_some());
-        let lines = render_to_lines(&state, 96, 26);
+        let lines = render_to_lines(&mut state, 96, 26);
         let joined = lines.join("\n");
         assert!(joined.contains("Select model (pi)"));
         assert!(joined.contains("✓ gpt-6.1-sol [ai-router]"));
@@ -3447,7 +3513,7 @@ mod pi_menu_ux_tests {
             &mut runtime,
         )
         .await;
-        let filtered_lines = render_to_lines(&state, 96, 26).join("\n");
+        let filtered_lines = render_to_lines(&mut state, 96, 26).join("\n");
         assert!(filtered_lines.contains("claude-fable-5-1 [ai-router]"));
         assert!(filtered_lines.contains("Model Name: Claude Fable 5.1"));
 
@@ -3585,5 +3651,279 @@ mod pi_menu_ux_tests {
         .await
         .expect("esc cancel picker");
         assert!(state.picker.is_none());
+    }
+}
+
+#[cfg(test)]
+mod mouse_selection_tests {
+    use super::*;
+    use crate::selection::{COPIED_BADGE_DURATION, COPIED_BADGE_LABEL};
+    use ratatui::backend::TestBackend;
+    use ratatui::buffer::Buffer;
+
+    fn render_buffer(state: &mut AppState, width: u16, height: u16) -> Buffer {
+        let backend = TestBackend::new(width, height);
+        let mut terminal = Terminal::new(backend).expect("test terminal");
+        terminal
+            .draw(|frame| draw_ui(frame, state))
+            .expect("draw ui");
+        terminal.backend().buffer().clone()
+    }
+
+    fn mouse_event(kind: MouseEventKind, column: u16, row: u16) -> MouseEvent {
+        MouseEvent {
+            kind,
+            column,
+            row,
+            modifiers: KeyModifiers::NONE,
+        }
+    }
+
+    fn sample_state() -> AppState {
+        let mut state = AppState::new(
+            "pi".to_owned(),
+            Some("ai-router/gpt-6.1-sol".to_owned()),
+            ApprovalMode::Ask,
+            "12345678-session".to_owned(),
+        );
+        state.items = vec![
+            TranscriptItem::System {
+                text: "✓ New session started".to_owned(),
+                is_error: false,
+            },
+            TranscriptItem::User {
+                text: "hello".to_owned(),
+            },
+            TranscriptItem::Assistant {
+                provider: "pi".to_owned(),
+                model: None,
+                thinking: String::new(),
+                text: "Hey! What can I help with?".to_owned(),
+            },
+        ];
+        state
+    }
+
+    #[test]
+    fn drag_select_highlights_copies_without_borders_and_shows_copied_badge() {
+        let mut state = sample_state();
+        let initial = render_buffer(&mut state, 80, 20);
+        let rows: Vec<String> = (0..20)
+            .map(|y| (0..80).map(|x| initial[(x, y)].symbol()).collect())
+            .collect();
+
+        let user_row = rows
+            .iter()
+            .position(|r| r.contains("You › hello"))
+            .expect("user message row") as u16;
+        let reply_row = rows
+            .iter()
+            .position(|r| r.contains("Hey! What can I help with?"))
+            .expect("assistant reply row") as u16;
+        assert!(reply_row > user_row);
+
+        let now = Instant::now();
+        // Start drag on the far-left Conversation border (col 0) and drag past right edge.
+        assert_eq!(
+            handle_mouse_event(
+                mouse_event(MouseEventKind::Down(MouseButton::Left), 0, user_row),
+                &mut state,
+                now,
+            ),
+            None
+        );
+        assert_eq!(
+            handle_mouse_event(
+                mouse_event(MouseEventKind::Drag(MouseButton::Left), 79, reply_row),
+                &mut state,
+                now,
+            ),
+            None
+        );
+
+        // During drag, selected inner cells are reversed, borders are NOT reversed, and no badge yet.
+        let mid_drag = render_buffer(&mut state, 80, 20);
+        assert!(!mid_drag[(0, user_row)].modifier.contains(Modifier::REVERSED));
+        assert!(mid_drag[(1, user_row)].modifier.contains(Modifier::REVERSED));
+        assert!(mid_drag[(78, user_row)].modifier.contains(Modifier::REVERSED));
+        assert!(!mid_drag[(79, user_row)].modifier.contains(Modifier::REVERSED));
+        assert!(mid_drag[(1, reply_row)].modifier.contains(Modifier::REVERSED));
+        let top_mid: String = (0..80).map(|x| mid_drag[(x, 0)].symbol()).collect();
+        assert!(!top_mid.contains("Copied!"));
+
+        // Releasing mouse copies the highlighted text (excluding box borders) and shows ` Copied! `.
+        let copied = handle_mouse_event(
+            mouse_event(MouseEventKind::Up(MouseButton::Left), 79, reply_row),
+            &mut state,
+            now,
+        )
+        .expect("drag release should copy text");
+        assert!(copied.contains("You › hello"));
+        assert!(copied.contains("Hey! What can I help with?"));
+        assert!(!copied.contains('│'));
+
+        let after_copy = render_buffer(&mut state, 80, 20);
+        let top_after: String = (0..80).map(|x| after_copy[(x, 0)].symbol()).collect();
+        assert!(
+            top_after.ends_with(COPIED_BADGE_LABEL),
+            "expected upper-right Copied! badge, got top row: {top_after:?}"
+        );
+        // Selection highlight remains visible alongside the Copied! badge.
+        assert!(after_copy[(1, user_row)].modifier.contains(Modifier::REVERSED));
+        assert!(after_copy[(79, 0)].modifier.contains(Modifier::REVERSED));
+
+        // After duration elapses, ` Copied! ` expires automatically.
+        state.expire_copied_badge(now + COPIED_BADGE_DURATION + Duration::from_millis(1));
+        let after_expire = render_buffer(&mut state, 80, 20);
+        let top_expired: String = (0..80).map(|x| after_expire[(x, 0)].symbol()).collect();
+        assert!(!top_expired.contains("Copied!"));
+
+        // Plain click clears the previous selection without copying.
+        assert_eq!(
+            handle_mouse_event(
+                mouse_event(MouseEventKind::Down(MouseButton::Left), 10, user_row),
+                &mut state,
+                now + Duration::from_secs(3),
+            ),
+            None
+        );
+        assert_eq!(
+            handle_mouse_event(
+                mouse_event(MouseEventKind::Up(MouseButton::Left), 10, user_row),
+                &mut state,
+                now + Duration::from_secs(3),
+            ),
+            None
+        );
+        assert!(state.selection.is_none());
+    }
+
+    #[test]
+    fn blank_drag_does_not_copy_or_show_badge() {
+        let mut state = sample_state();
+        let _ = render_buffer(&mut state, 80, 20);
+        let blank_row = state.screen.transcript_inner.bottom() - 1;
+        let now = Instant::now();
+
+        handle_mouse_event(
+            mouse_event(MouseEventKind::Down(MouseButton::Left), 5, blank_row),
+            &mut state,
+            now,
+        );
+        handle_mouse_event(
+            mouse_event(MouseEventKind::Drag(MouseButton::Left), 30, blank_row),
+            &mut state,
+            now,
+        );
+        let copied = handle_mouse_event(
+            mouse_event(MouseEventKind::Up(MouseButton::Left), 30, blank_row),
+            &mut state,
+            now,
+        );
+        assert_eq!(copied, None);
+        assert!(state.copied_badge_until.is_none());
+        assert!(state.selection.is_none());
+    }
+
+    #[test]
+    fn double_click_copies_word_and_triple_click_copies_line() {
+        let mut state = sample_state();
+        let buf = render_buffer(&mut state, 80, 20);
+        let rows: Vec<String> = (0..20)
+            .map(|y| (0..80).map(|x| buf[(x, y)].symbol()).collect())
+            .collect();
+        let reply_row = rows
+            .iter()
+            .position(|r| r.contains("Hey! What can I help with?"))
+            .expect("reply row") as u16;
+        let help_col = rows[usize::from(reply_row)]
+            .find("help")
+            .expect("help word") as u16;
+
+        let t0 = Instant::now();
+        // 1st click (plain)
+        handle_mouse_event(
+            mouse_event(MouseEventKind::Down(MouseButton::Left), help_col, reply_row),
+            &mut state,
+            t0,
+        );
+        assert_eq!(
+            handle_mouse_event(
+                mouse_event(MouseEventKind::Up(MouseButton::Left), help_col, reply_row),
+                &mut state,
+                t0 + Duration::from_millis(20),
+            ),
+            None
+        );
+
+        // 2nd click (double-click) -> copies "help"
+        let t1 = t0 + Duration::from_millis(120);
+        handle_mouse_event(
+            mouse_event(MouseEventKind::Down(MouseButton::Left), help_col, reply_row),
+            &mut state,
+            t1,
+        );
+        let word = handle_mouse_event(
+            mouse_event(MouseEventKind::Up(MouseButton::Left), help_col, reply_row),
+            &mut state,
+            t1 + Duration::from_millis(20),
+        );
+        assert_eq!(word.as_deref(), Some("help"));
+
+        // 3rd click (triple-click) -> copies full line
+        let t2 = t1 + Duration::from_millis(120);
+        handle_mouse_event(
+            mouse_event(MouseEventKind::Down(MouseButton::Left), help_col, reply_row),
+            &mut state,
+            t2,
+        );
+        let line = handle_mouse_event(
+            mouse_event(MouseEventKind::Up(MouseButton::Left), help_col, reply_row),
+            &mut state,
+            t2 + Duration::from_millis(20),
+        );
+        assert_eq!(line.as_deref(), Some("Hey! What can I help with?"));
+    }
+
+    #[test]
+    fn scroll_clears_idle_selection() {
+        let mut state = sample_state();
+        let buf = render_buffer(&mut state, 80, 20);
+        let rows: Vec<String> = (0..20)
+            .map(|y| (0..80).map(|x| buf[(x, y)].symbol()).collect())
+            .collect();
+        let reply_row = rows
+            .iter()
+            .position(|r| r.contains("Hey! What can I help with?"))
+            .expect("reply row") as u16;
+
+        let now = Instant::now();
+        handle_mouse_event(
+            mouse_event(MouseEventKind::Down(MouseButton::Left), 1, reply_row),
+            &mut state,
+            now,
+        );
+        handle_mouse_event(
+            mouse_event(MouseEventKind::Drag(MouseButton::Left), 10, reply_row),
+            &mut state,
+            now,
+        );
+        assert!(
+            handle_mouse_event(
+                mouse_event(MouseEventKind::Up(MouseButton::Left), 10, reply_row),
+                &mut state,
+                now,
+            )
+            .is_some()
+        );
+        assert!(state.selection.is_some());
+
+        handle_mouse_event(
+            mouse_event(MouseEventKind::ScrollUp, 10, reply_row),
+            &mut state,
+            now,
+        );
+        assert!(state.selection.is_none());
+        assert_eq!(state.scroll_from_bottom, 3);
     }
 }
