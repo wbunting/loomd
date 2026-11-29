@@ -1,6 +1,7 @@
 //! Interactive Ratatui + Crossterm TUI for `loomd`.
 
 pub mod app;
+pub mod editor;
 pub mod fuzzy;
 pub mod markdown;
 pub mod menu;
@@ -608,6 +609,9 @@ fn handle_runtime_event(
         RuntimeEvent::SetEditorText { text } => {
             state.input = text;
             state.cursor = state.input.len();
+            state.composer_scroll = 0;
+            state.preferred_col = None;
+            state.history_idx = None;
         }
         RuntimeEvent::UiDialogRequested(req) => {
             let initial_text = req.prefill.clone().unwrap_or_default();
@@ -659,12 +663,14 @@ fn handle_runtime_event(
     }
 }
 
-fn sanitize_single_line_paste(text: &str) -> String {
+fn sanitize_paste(text: &str, multiline: bool) -> String {
     let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
     let trimmed = normalized.trim_end_matches('\n');
     let mut out = String::with_capacity(trimmed.len());
     for ch in trimmed.chars() {
-        if ch == '\n' || ch == '\t' {
+        if ch == '\n' && multiline {
+            out.push(ch);
+        } else if ch == '\n' || ch == '\t' {
             out.push(' ');
         } else if !ch.is_control() {
             out.push(ch);
@@ -679,12 +685,12 @@ fn handle_paste_event(text: &str, cwd: &Path, store: &SessionStore, state: &mut 
     }
     if let Some(dlg) = state.pending_dialog.as_mut() {
         if matches!(dlg.request.kind, UiDialogKind::Input | UiDialogKind::Editor) {
-            let cleaned = sanitize_single_line_paste(text);
+            let cleaned = sanitize_paste(text, matches!(dlg.request.kind, UiDialogKind::Editor));
             dlg.text_input.push_str(&cleaned);
         }
         return;
     }
-    let cleaned = sanitize_single_line_paste(text);
+    let cleaned = sanitize_paste(text, state.picker.is_none());
     if cleaned.is_empty() {
         return;
     }
@@ -1010,6 +1016,8 @@ async fn handle_key_event(
 
     // Ctrl+C interrupts active turn, or quits when idle.
     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+    let alt = key.modifiers.contains(KeyModifiers::ALT);
+    let shift = key.modifiers.contains(KeyModifiers::SHIFT);
     if ctrl && key.code == KeyCode::Char('c') {
         if state.streaming {
             let _ = runtime.driver.interrupt().await;
@@ -1049,7 +1057,7 @@ async fn handle_key_event(
                 state.accept_autocomplete_completion(cwd, store);
                 return Ok(false);
             }
-            KeyCode::Enter => {
+            KeyCode::Enter if !shift && !alt && !ctrl => {
                 let trigger = state.autocomplete.trigger.clone();
                 let selected = state.autocomplete.selected_item().cloned();
                 if let (Some(trig), Some(sel)) = (trigger, selected) {
@@ -1105,11 +1113,19 @@ async fn handle_key_event(
             state.scroll_from_bottom = state.scroll_from_bottom.saturating_sub(8);
         }
         KeyCode::Up => {
-            state.history_up();
+            state.handle_up_arrow();
             state.refresh_autocomplete(cwd, store);
         }
         KeyCode::Down => {
-            state.history_down();
+            state.handle_down_arrow();
+            state.refresh_autocomplete(cwd, store);
+        }
+        KeyCode::Left if ctrl || alt => {
+            state.move_word_left();
+            state.refresh_autocomplete(cwd, store);
+        }
+        KeyCode::Right if ctrl || alt => {
+            state.move_word_right();
             state.refresh_autocomplete(cwd, store);
         }
         KeyCode::Left => {
@@ -1121,11 +1137,35 @@ async fn handle_key_event(
             state.refresh_autocomplete(cwd, store);
         }
         KeyCode::Home => {
-            state.cursor = 0;
+            state.move_line_start();
             state.refresh_autocomplete(cwd, store);
         }
         KeyCode::End => {
-            state.cursor = state.input.len();
+            state.move_line_end();
+            state.refresh_autocomplete(cwd, store);
+        }
+        KeyCode::Char('a') if ctrl => {
+            state.move_line_start();
+            state.refresh_autocomplete(cwd, store);
+        }
+        KeyCode::Char('e') if ctrl => {
+            state.move_line_end();
+            state.refresh_autocomplete(cwd, store);
+        }
+        KeyCode::Char('b') if alt => {
+            state.move_word_left();
+            state.refresh_autocomplete(cwd, store);
+        }
+        KeyCode::Char('f') if alt => {
+            state.move_word_right();
+            state.refresh_autocomplete(cwd, store);
+        }
+        KeyCode::Char('k') if ctrl => {
+            state.kill_to_line_end();
+            state.refresh_autocomplete(cwd, store);
+        }
+        KeyCode::Backspace if alt => {
+            state.delete_word_back();
             state.refresh_autocomplete(cwd, store);
         }
         KeyCode::Backspace => {
@@ -1142,6 +1182,14 @@ async fn handle_key_event(
         }
         KeyCode::Char('w') if ctrl => {
             state.delete_word_back();
+            state.refresh_autocomplete(cwd, store);
+        }
+        KeyCode::Char('j') if ctrl => {
+            state.insert_char('\n');
+            state.refresh_autocomplete(cwd, store);
+        }
+        KeyCode::Enter if shift || alt => {
+            state.insert_char('\n');
             state.refresh_autocomplete(cwd, store);
         }
         KeyCode::Enter => {
@@ -1161,7 +1209,7 @@ async fn handle_key_event(
 
             submit_prompt_text(trimmed, trimmed, cwd, store, session_id, state, runtime).await;
         }
-        KeyCode::Char(c) if !ctrl && !key.modifiers.contains(KeyModifiers::ALT) => {
+        KeyCode::Char(c) if !ctrl && !alt => {
             state.insert_char(c);
             state.refresh_autocomplete(cwd, store);
         }
@@ -1802,37 +1850,34 @@ async fn switch_provider(
 
 fn draw_ui(frame: &mut Frame<'_>, state: &mut AppState) {
     let area = frame.area();
-    let t = &state.theme;
-    let badge_text_color = t.text;
+    let badge_text_color = state.theme.text;
 
-    let above_lines: Vec<Line<'static>> = state
-        .above_widgets
-        .values()
-        .flatten()
-        .map(|l| Line::from(Span::styled(format!("  {l}"), Style::default().fg(t.muted))))
-        .collect();
-    let below_lines: Vec<Line<'static>> = state
-        .below_widgets
-        .values()
-        .flatten()
-        .map(|l| Line::from(Span::styled(format!("  {l}"), Style::default().fg(t.muted))))
-        .collect();
-    let above_h = (above_lines.len() as u16).min(6);
+    let above_count: usize = state.above_widgets.values().map(Vec::len).sum();
+    let below_count: usize = state.below_widgets.values().map(Vec::len).sum();
+    let above_h = (above_count as u16).min(6);
     let below_h = if state.picker.is_some() || state.autocomplete.is_visible() {
         0
     } else {
-        (below_lines.len() as u16).min(6)
+        (below_count as u16).min(6)
     };
+
+    let composer_layout = editor::layout_text(
+        &state.input,
+        state.cursor,
+        editor::content_width(area.width),
+    );
 
     // Compute dynamic vertical regions:
     // - Interactive picker replaces composer + autocomplete below the transcript (Pi style).
     // - Inline fzf autocomplete sits directly BELOW the prompt composer, above the footer (Pi style).
+    // - Prompt composer expands dynamically as text wraps/grows up to Pi's max height, then scrolls.
     // - Pi extension above/below-editor widgets render cleanly around the composer.
     let (
         header_area,
         transcript_area,
         above_area,
         composer_area,
+        composer_viewport,
         menu_area,
         below_area,
         picker_area,
@@ -1863,23 +1908,29 @@ fn draw_ui(frame: &mut Frame<'_>, state: &mut AppState) {
             None,
             None,
             None,
+            None,
             Some(chunks[2]),
             chunks[3],
         )
     } else if state.autocomplete.is_visible() {
-        let available_for_menu = area.height.saturating_sub(9 + above_h);
-        if available_for_menu >= 2 {
+        // Reserve header (1), footer (1), min transcript (4), and above widgets.
+        let budget = area.height.saturating_sub(6 + above_h);
+        if budget >= 5 {
             let max_rows =
-                INLINE_MENU_MAX_VISIBLE.min(usize::from(available_for_menu.saturating_sub(1)));
+                INLINE_MENU_MAX_VISIBLE.min(usize::from(budget.saturating_sub(4)));
             let visible_rows = state.autocomplete.items.len().min(max_rows);
             let menu_h = visible_rows as u16 + 1; // rows + "(i/N)" counter line
+            let composer_budget = budget.saturating_sub(menu_h).max(3);
+            let max_vis = editor::max_visible_lines(area.height, composer_budget);
+            let vp = editor::compute_viewport(&composer_layout, state.composer_scroll, max_vis);
+            let composer_h = (vp.visible_lines as u16 + 2).min(composer_budget);
             let chunks = Layout::default()
                 .direction(Direction::Vertical)
                 .constraints([
                     Constraint::Length(1),
                     Constraint::Min(4),
                     Constraint::Length(above_h),
-                    Constraint::Length(3),
+                    Constraint::Length(composer_h),
                     Constraint::Length(menu_h),
                     Constraint::Length(1),
                 ])
@@ -1889,19 +1940,24 @@ fn draw_ui(frame: &mut Frame<'_>, state: &mut AppState) {
                 chunks[1],
                 (above_h > 0).then_some(chunks[2]),
                 Some(chunks[3]),
+                Some(vp),
                 Some(chunks[4]),
                 None,
                 None,
                 chunks[5],
             )
         } else {
+            let composer_budget = budget.max(3);
+            let max_vis = editor::max_visible_lines(area.height, composer_budget);
+            let vp = editor::compute_viewport(&composer_layout, state.composer_scroll, max_vis);
+            let composer_h = (vp.visible_lines as u16 + 2).min(composer_budget);
             let chunks = Layout::default()
                 .direction(Direction::Vertical)
                 .constraints([
                     Constraint::Length(1),
-                    Constraint::Min(5),
+                    Constraint::Min(4),
                     Constraint::Length(above_h),
-                    Constraint::Length(3),
+                    Constraint::Length(composer_h),
                     Constraint::Length(1),
                 ])
                 .split(area);
@@ -1910,6 +1966,7 @@ fn draw_ui(frame: &mut Frame<'_>, state: &mut AppState) {
                 chunks[1],
                 (above_h > 0).then_some(chunks[2]),
                 Some(chunks[3]),
+                Some(vp),
                 None,
                 None,
                 None,
@@ -1917,13 +1974,17 @@ fn draw_ui(frame: &mut Frame<'_>, state: &mut AppState) {
             )
         }
     } else {
+        let composer_budget = area.height.saturating_sub(6 + above_h + below_h).max(3);
+        let max_vis = editor::max_visible_lines(area.height, composer_budget);
+        let vp = editor::compute_viewport(&composer_layout, state.composer_scroll, max_vis);
+        let composer_h = (vp.visible_lines as u16 + 2).min(composer_budget);
         let chunks = Layout::default()
             .direction(Direction::Vertical)
             .constraints([
                 Constraint::Length(1),
-                Constraint::Min(5),
+                Constraint::Min(4),
                 Constraint::Length(above_h),
-                Constraint::Length(3),
+                Constraint::Length(composer_h),
                 Constraint::Length(below_h),
                 Constraint::Length(1),
             ])
@@ -1933,12 +1994,32 @@ fn draw_ui(frame: &mut Frame<'_>, state: &mut AppState) {
             chunks[1],
             (above_h > 0).then_some(chunks[2]),
             Some(chunks[3]),
+            Some(vp),
             None,
             (below_h > 0).then_some(chunks[4]),
             None,
             chunks[5],
         )
     };
+
+    if let (Some(c_area), Some(vp)) = (composer_area, composer_viewport) {
+        state.composer_width = c_area.width;
+        state.composer_scroll = vp.scroll_offset;
+    }
+
+    let t = &state.theme;
+    let above_lines: Vec<Line<'static>> = state
+        .above_widgets
+        .values()
+        .flatten()
+        .map(|l| Line::from(Span::styled(format!("  {l}"), Style::default().fg(t.muted))))
+        .collect();
+    let below_lines: Vec<Line<'static>> = state
+        .below_widgets
+        .values()
+        .flatten()
+        .map(|l| Line::from(Span::styled(format!("  {l}"), Style::default().fg(t.muted))))
+        .collect();
 
     // 1. Header Bar
     let short_sid = &state.session_id[..8.min(state.session_id.len())];
@@ -1983,6 +2064,8 @@ fn draw_ui(frame: &mut Frame<'_>, state: &mut AppState) {
     for item in &state.items {
         match item {
             TranscriptItem::User { text } => {
+                let mut user_lines = text.split('\n');
+                let first = user_lines.next().unwrap_or("");
                 lines.push(Line::from(vec![
                     Span::styled(
                         "You › ",
@@ -1990,8 +2073,14 @@ fn draw_ui(frame: &mut Frame<'_>, state: &mut AppState) {
                             .fg(t.accent)
                             .add_modifier(Modifier::BOLD),
                     ),
-                    Span::styled(text.clone(), Style::default().fg(t.text)),
+                    Span::styled(first.to_owned(), Style::default().fg(t.text)),
                 ]));
+                for cont in user_lines {
+                    lines.push(Line::from(vec![
+                        Span::raw("      "),
+                        Span::styled(cont.to_owned(), Style::default().fg(t.text)),
+                    ]));
+                }
                 lines.push(Line::from(""));
             }
             TranscriptItem::Assistant {
@@ -2108,32 +2197,21 @@ fn draw_ui(frame: &mut Frame<'_>, state: &mut AppState) {
             picker,
             state.pending_approval.is_none() && state.pending_dialog.is_none(),
         );
-    } else if let Some(c_area) = composer_area {
-        let title = if state.streaming {
+    } else if let (Some(c_area), Some(vp)) = (composer_area, composer_viewport) {
+        let working_badge = state.streaming.then(|| {
             const FRAMES: [char; 10] = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
-            Span::raw(format!(
-                " {} Working ",
-                FRAMES[state.spinner_tick % FRAMES.len()]
-            ))
-        } else {
-            Span::raw(" Prompt (/help · /provider · /handoff · /extensions · /theme · @file) ")
-        };
-        let composer = Paragraph::new(state.input.as_str())
-            .style(Style::default().fg(t.text))
-            .block(
-                Block::default()
-                    .borders(Borders::ALL)
-                    .border_style(Style::default().fg(t.border))
-                    .title(title),
-            );
-        frame.render_widget(composer, c_area);
-
-        if state.pending_approval.is_none() && state.pending_dialog.is_none() && c_area.width >= 3 {
-            let cursor_x = c_area.x + 1 + state.input[..state.cursor].chars().count() as u16;
-            let cursor_y = c_area.y + 1;
-            let max_x = c_area.x + c_area.width.saturating_sub(2);
-            frame.set_cursor_position((cursor_x.min(max_x), cursor_y));
-        }
+            format!(" {} Working ", FRAMES[state.spinner_tick % FRAMES.len()])
+        });
+        editor::render_composer(
+            frame,
+            c_area,
+            &state.input,
+            &composer_layout,
+            vp,
+            t,
+            working_badge.as_deref(),
+            state.pending_approval.is_none() && state.pending_dialog.is_none(),
+        );
 
         if let Some(m_area) = menu_area {
             render_inline_autocomplete(frame, m_area, &state.autocomplete);
@@ -2165,7 +2243,7 @@ fn draw_ui(frame: &mut Frame<'_>, state: &mut AppState) {
             _ => "↑/↓ select · Tab complete · Enter run · Esc dismiss",
         }
     } else {
-        "Enter send · / commands · @ file · PgUp/PgDn scroll · Ctrl+C stop/quit"
+        "Enter send · Shift+Enter newline · / commands · @ file · PgUp/PgDn scroll · Ctrl+C stop/quit"
     };
     let mut footer_spans = Vec::new();
     if !state.status_hint.is_empty() {
@@ -3389,6 +3467,24 @@ mod pi_menu_ux_tests {
             .collect()
     }
 
+    fn render_with_cursor(
+        state: &mut AppState,
+        width: u16,
+        height: u16,
+    ) -> (Vec<String>, (u16, u16)) {
+        let backend = TestBackend::new(width, height);
+        let mut terminal = Terminal::new(backend).expect("test terminal");
+        terminal
+            .draw(|frame| draw_ui(frame, state))
+            .expect("draw ui");
+        let cursor_pos = terminal.get_cursor_position().expect("cursor pos");
+        let buf = terminal.backend().buffer();
+        let lines = (0..height)
+            .map(|y| (0..width).map(|x| buf[(x, y)].symbol()).collect::<String>())
+            .collect();
+        (lines, (cursor_pos.x, cursor_pos.y))
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn type_str(
         text: &str,
@@ -3431,7 +3527,7 @@ mod pi_menu_ux_tests {
         .await;
         let lines = render_to_lines(&mut state, 120, 20);
         let screen = lines.join("\n");
-        assert!(lines.iter().any(|line| line.starts_with("┌ ⠋ Working ─")));
+        assert!(lines.iter().any(|line| line.starts_with("─ ⠋ Working ─")));
         assert_eq!(screen.matches("Working").count(), 1);
         assert!(!screen.to_lowercase().contains("streaming"));
         assert!(lines.last().unwrap().starts_with("Enter send"));
@@ -3456,10 +3552,19 @@ mod pi_menu_ux_tests {
         assert!(state.autocomplete.is_visible());
 
         let lines = render_to_lines(&mut state, 100, 24);
-        let prompt_row = lines
+        let prompt_content_row = lines
             .iter()
-            .position(|l| l.contains("Prompt ("))
-            .expect("prompt box visible");
+            .position(|l| l.trim() == "/")
+            .expect("prompt content row visible");
+        let prompt_row = prompt_content_row.saturating_sub(1);
+        assert!(
+            lines[prompt_row].starts_with("───"),
+            "Pi-style horizontal top border above prompt"
+        );
+        assert!(
+            lines[prompt_content_row + 1].starts_with("───"),
+            "Pi-style horizontal bottom border below prompt"
+        );
         let menu_row = lines
             .iter()
             .position(|l| l.contains("→ model"))
@@ -3722,6 +3827,271 @@ mod pi_menu_ux_tests {
         .await
         .expect("esc cancel picker");
         assert!(state.picker.is_none());
+    }
+
+    #[tokio::test]
+    async fn composer_auto_expands_caps_at_max_and_shows_more_indicators() {
+        let (config, factory, store, mut sid, mut state, mut runtime) =
+            make_test_harness(Vec::new());
+
+        // 1. Short input renders a 1-line composer (3 rows including top/bottom rules).
+        type_str(
+            "hello",
+            &config,
+            &factory,
+            &store,
+            Path::new("/tmp"),
+            &mut sid,
+            &mut state,
+            &mut runtime,
+        )
+        .await;
+        let (short_lines, short_cursor) = render_with_cursor(&mut state, 60, 24);
+        let short_top = short_lines
+            .iter()
+            .position(|l| l.starts_with("───"))
+            .expect("top border");
+        let short_bottom = short_lines
+            .iter()
+            .rposition(|l| l.starts_with("───"))
+            .expect("bottom border");
+        assert_eq!(short_bottom - short_top, 2, "1 content row + 2 border rows");
+        assert_eq!(short_cursor, (6, short_top as u16 + 1)); // 1 pad + 5 chars ("hello")
+
+        // 2. Long wrapped prompt expands smoothly without horizontal clipping.
+        state.clear_input();
+        let long_path = "/home/will/dl/screenshots/screenshot-2026-11-29_22-17-07-349592.png that is a tailnet service on this machine";
+        handle_paste_event(long_path, Path::new("/tmp"), &store, &mut state);
+        let wrapped_lines = render_to_lines(&mut state, 50, 24);
+        let wrap_top = wrapped_lines
+            .iter()
+            .position(|l| l.starts_with("───"))
+            .expect("wrap top");
+        let wrap_bottom = wrapped_lines
+            .iter()
+            .rposition(|l| l.starts_with("───"))
+            .expect("wrap bottom");
+        assert!(
+            wrap_bottom - wrap_top >= 4,
+            "long path should expand to at least 3 content lines"
+        );
+        let joined_wrap: String = wrapped_lines[wrap_top + 1..wrap_bottom]
+            .iter()
+            .map(|l| l.trim())
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(joined_wrap.contains("tailnet service on this machine"));
+
+        // 3. Overflowing prompt caps at Pi's max visible lines (floor(24 * 0.30) = 7) and shows `↑ 5 more`.
+        state.clear_input();
+        let twelve_lines = (1..=12)
+            .map(|i| format!("prompt line {i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        handle_paste_event(&twelve_lines, Path::new("/tmp"), &store, &mut state);
+        let (overflow_lines, overflow_cursor) = render_with_cursor(&mut state, 60, 24);
+        let top_idx = overflow_lines
+            .iter()
+            .position(|l| l.contains("↑ 5 more"))
+            .expect("top border should show ↑ 5 more");
+        let bottom_idx = overflow_lines
+            .iter()
+            .rposition(|l| l.starts_with("───"))
+            .expect("bottom border");
+        assert_eq!(bottom_idx - top_idx, 8, "7 visible lines + 2 border rows");
+        assert!(
+            overflow_lines[top_idx + 1].contains("prompt line 6"),
+            "first visible line should be line 6"
+        );
+        assert!(
+            overflow_lines[bottom_idx - 1].contains("prompt line 12"),
+            "last visible line should be line 12"
+        );
+        assert!(
+            !overflow_lines[bottom_idx].contains("↓ "),
+            "no ↓ indicator when scrolled to bottom"
+        );
+        assert_eq!(overflow_cursor.1, (bottom_idx - 1) as u16);
+
+        // 4. Moving cursor Up scrolls upward and reveals both `↑` and `↓` indicators.
+        for _ in 0..8 {
+            handle_key_event(
+                KeyEvent::from(KeyCode::Up),
+                &config,
+                &factory,
+                &store,
+                Path::new("/tmp"),
+                &mut sid,
+                &mut state,
+                &mut runtime,
+            )
+            .await
+            .expect("up arrow");
+        }
+        let scrolled_mid = render_to_lines(&mut state, 60, 24);
+        let mid_top = scrolled_mid
+            .iter()
+            .position(|l| l.contains("↑ 3 more"))
+            .expect("scrolled up should show ↑ 3 more");
+        let mid_bottom = scrolled_mid
+            .iter()
+            .position(|l| l.contains("↓ 2 more"))
+            .expect("scrolled up should show ↓ 2 more");
+        assert_eq!(mid_bottom - mid_top, 8);
+        assert!(scrolled_mid[mid_top + 1].contains("prompt line 4"));
+
+        // 5. Moving to the very top clears `↑` and shows `↓ 5 more` on bottom border.
+        for _ in 0..5 {
+            handle_key_event(
+                KeyEvent::from(KeyCode::Up),
+                &config,
+                &factory,
+                &store,
+                Path::new("/tmp"),
+                &mut sid,
+                &mut state,
+                &mut runtime,
+            )
+            .await
+            .expect("up to top");
+        }
+        let scrolled_top = render_to_lines(&mut state, 60, 24);
+        assert!(
+            !scrolled_top.iter().any(|l| l.contains("↑ ")),
+            "no ↑ indicator at top"
+        );
+        assert!(
+            scrolled_top.iter().any(|l| l.contains("↓ 5 more")),
+            "bottom border should show ↓ 5 more at top"
+        );
+        assert!(
+            state.input.starts_with("prompt line 1"),
+            "pressing Up at row 0 of unsent draft must not wipe prompt with history"
+        );
+    }
+
+    #[tokio::test]
+    async fn shift_enter_and_ctrl_j_insert_newlines_and_submit_shrinks_composer() {
+        let (config, factory, store, mut sid, mut state, mut runtime) =
+            make_test_harness(Vec::new());
+
+        type_str(
+            "first line",
+            &config,
+            &factory,
+            &store,
+            Path::new("/tmp"),
+            &mut sid,
+            &mut state,
+            &mut runtime,
+        )
+        .await;
+        handle_key_event(
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::SHIFT),
+            &config,
+            &factory,
+            &store,
+            Path::new("/tmp"),
+            &mut sid,
+            &mut state,
+            &mut runtime,
+        )
+        .await
+        .expect("shift+enter newline");
+        type_str(
+            "second line",
+            &config,
+            &factory,
+            &store,
+            Path::new("/tmp"),
+            &mut sid,
+            &mut state,
+            &mut runtime,
+        )
+        .await;
+        handle_key_event(
+            KeyEvent::new(KeyCode::Char('j'), KeyModifiers::CONTROL),
+            &config,
+            &factory,
+            &store,
+            Path::new("/tmp"),
+            &mut sid,
+            &mut state,
+            &mut runtime,
+        )
+        .await
+        .expect("ctrl+j newline");
+        type_str(
+            "third line",
+            &config,
+            &factory,
+            &store,
+            Path::new("/tmp"),
+            &mut sid,
+            &mut state,
+            &mut runtime,
+        )
+        .await;
+
+        assert!(!state.streaming);
+        assert_eq!(state.input, "first line\nsecond line\nthird line");
+
+        let expanded = render_to_lines(&mut state, 60, 24);
+        let top = expanded
+            .iter()
+            .position(|l| l.starts_with("───"))
+            .expect("top");
+        let bottom = expanded
+            .iter()
+            .rposition(|l| l.starts_with("───"))
+            .expect("bottom");
+        assert_eq!(bottom - top, 4, "3 content rows + 2 border rows");
+
+        // Plain Enter submits and shrinks composer back to 1 content line.
+        handle_key_event(
+            KeyEvent::from(KeyCode::Enter),
+            &config,
+            &factory,
+            &store,
+            Path::new("/tmp"),
+            &mut sid,
+            &mut state,
+            &mut runtime,
+        )
+        .await
+        .expect("submit");
+        assert!(state.streaming);
+        assert_eq!(state.input, "");
+
+        let after_submit = render_to_lines(&mut state, 60, 24);
+        let joined = after_submit.join("\n");
+        assert!(joined.contains("You › first line"));
+        assert!(joined.contains("      second line"));
+        assert!(joined.contains("      third line"));
+        let top2 = after_submit
+            .iter()
+            .position(|l| l.starts_with("─ ⠋ Working ─"))
+            .expect("top2 with Working badge");
+        let bottom2 = after_submit
+            .iter()
+            .rposition(|l| l.starts_with("───"))
+            .expect("bottom2");
+        assert_eq!(bottom2 - top2, 2, "shrunk back to 1 content row + 2 borders");
+
+        // Pressing Up on empty input recalls the multiline prompt from history.
+        handle_key_event(
+            KeyEvent::from(KeyCode::Up),
+            &config,
+            &factory,
+            &store,
+            Path::new("/tmp"),
+            &mut sid,
+            &mut state,
+            &mut runtime,
+        )
+        .await
+        .expect("history up");
+        assert_eq!(state.input, "first line\nsecond line\nthird line");
     }
 
     #[tokio::test]

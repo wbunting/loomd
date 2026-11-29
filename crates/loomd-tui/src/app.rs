@@ -7,6 +7,7 @@ use loomd_core::{
     ToolCallStatus, UiDialogRequest, UsageStats,
 };
 
+use crate::editor;
 use crate::menu::{
     AutocompleteState, AutocompleteTrigger, PickerState, SlashArgKind, approval_items,
     collect_workspace_files, detect_trigger, file_items, filter_menu_items, model_items,
@@ -249,6 +250,9 @@ pub struct AppState {
     pub items: Vec<TranscriptItem>,
     pub input: String,
     pub cursor: usize,
+    pub composer_scroll: usize,
+    pub composer_width: u16,
+    pub preferred_col: Option<usize>,
     pub history: Vec<String>,
     pub history_idx: Option<usize>,
     pub streaming: bool,
@@ -298,6 +302,9 @@ impl AppState {
             }],
             input: String::new(),
             cursor: 0,
+            composer_scroll: 0,
+            composer_width: 0,
+            preferred_col: None,
             history: Vec::new(),
             history_idx: None,
             streaming: false,
@@ -449,9 +456,21 @@ impl AppState {
         self.copied_badge_until.is_some_and(|until| now < until)
     }
 
+    #[must_use]
+    pub fn composer_content_width(&self) -> usize {
+        let width = if self.composer_width > 0 {
+            self.composer_width
+        } else {
+            80
+        };
+        editor::content_width(width)
+    }
+
     pub fn insert_char(&mut self, c: char) {
         self.input.insert(self.cursor, c);
         self.cursor += c.len_utf8();
+        self.preferred_col = None;
+        self.history_idx = None;
         self.autocomplete.on_input_changed(&self.input);
     }
 
@@ -461,6 +480,8 @@ impl AppState {
         }
         self.input.insert_str(self.cursor, text);
         self.cursor += text.len();
+        self.preferred_col = None;
+        self.history_idx = None;
         self.autocomplete.on_input_changed(&self.input);
     }
 
@@ -474,6 +495,8 @@ impl AppState {
             .map_or(0, |(idx, _)| idx);
         self.input.drain(prev..self.cursor);
         self.cursor = prev;
+        self.preferred_col = None;
+        self.history_idx = None;
         self.autocomplete.on_input_changed(&self.input);
     }
 
@@ -483,6 +506,8 @@ impl AppState {
         }
         if let Some(ch) = self.input[self.cursor..].chars().next() {
             self.input.drain(self.cursor..self.cursor + ch.len_utf8());
+            self.preferred_col = None;
+            self.history_idx = None;
             self.autocomplete.on_input_changed(&self.input);
         }
     }
@@ -490,6 +515,25 @@ impl AppState {
     pub fn clear_input(&mut self) {
         self.input.clear();
         self.cursor = 0;
+        self.composer_scroll = 0;
+        self.preferred_col = None;
+        self.history_idx = None;
+        self.autocomplete.on_input_changed(&self.input);
+    }
+
+    pub fn kill_to_line_end(&mut self) {
+        if self.cursor >= self.input.len() {
+            return;
+        }
+        let rest = &self.input[self.cursor..];
+        let end = match rest.find('\n') {
+            Some(0) => self.cursor + 1,
+            Some(off) => self.cursor + off,
+            None => self.input.len(),
+        };
+        self.input.drain(self.cursor..end);
+        self.preferred_col = None;
+        self.history_idx = None;
         self.autocomplete.on_input_changed(&self.input);
     }
 
@@ -501,9 +545,13 @@ impl AppState {
         let trimmed_len = before.trim_end().len();
         let new_cursor = before[..trimmed_len]
             .rfind(char::is_whitespace)
-            .map_or(0, |idx| idx + 1);
+            .map_or(0, |idx| {
+                idx + before[idx..].chars().next().map_or(1, char::len_utf8)
+            });
         self.input.drain(new_cursor..self.cursor);
         self.cursor = new_cursor;
+        self.preferred_col = None;
+        self.history_idx = None;
         self.autocomplete.on_input_changed(&self.input);
     }
 
@@ -515,6 +563,7 @@ impl AppState {
             .char_indices()
             .next_back()
             .map_or(0, |(idx, _)| idx);
+        self.preferred_col = None;
     }
 
     pub fn move_right(&mut self) {
@@ -524,11 +573,118 @@ impl AppState {
         if let Some(ch) = self.input[self.cursor..].chars().next() {
             self.cursor += ch.len_utf8();
         }
+        self.preferred_col = None;
+    }
+
+    pub fn move_word_left(&mut self) {
+        if self.cursor == 0 {
+            return;
+        }
+        let before = &self.input[..self.cursor];
+        let trimmed_len = before.trim_end().len();
+        self.cursor = before[..trimmed_len]
+            .rfind(char::is_whitespace)
+            .map_or(0, |idx| {
+                idx + before[idx..].chars().next().map_or(1, char::len_utf8)
+            });
+        self.preferred_col = None;
+    }
+
+    pub fn move_word_right(&mut self) {
+        if self.cursor >= self.input.len() {
+            return;
+        }
+        let rest = &self.input[self.cursor..];
+        let mut iter = rest.char_indices().peekable();
+        // Skip current non-whitespace word (if any), then skip following whitespace.
+        while let Some(&(_, ch)) = iter.peek() {
+            if ch.is_whitespace() {
+                break;
+            }
+            iter.next();
+        }
+        while let Some(&(_, ch)) = iter.peek() {
+            if !ch.is_whitespace() {
+                break;
+            }
+            iter.next();
+        }
+        self.cursor = match iter.peek() {
+            Some(&(off, _)) => self.cursor + off,
+            None => self.input.len(),
+        };
+        self.preferred_col = None;
+    }
+
+    pub fn move_line_start(&mut self) {
+        let before = &self.input[..self.cursor.min(self.input.len())];
+        self.cursor = before.rfind('\n').map_or(0, |idx| idx + 1);
+        self.preferred_col = None;
+    }
+
+    pub fn move_line_end(&mut self) {
+        let cur = self.cursor.min(self.input.len());
+        self.cursor = self.input[cur..]
+            .find('\n')
+            .map_or(self.input.len(), |off| cur + off);
+        self.preferred_col = None;
+    }
+
+    /// Move cursor up one wrapped visual line inside the prompt composer.
+    /// Returns `true` if the cursor moved within the prompt, or `false` if already on row 0.
+    pub fn move_cursor_up(&mut self) -> bool {
+        let layout = editor::layout_text(&self.input, self.cursor, self.composer_content_width());
+        if layout.cursor_row == 0 {
+            return false;
+        }
+        let target_col = self.preferred_col.unwrap_or(layout.cursor_col);
+        self.preferred_col = Some(target_col);
+        let prev_line = &layout.lines[layout.cursor_row - 1];
+        self.cursor = editor::byte_offset_for_col(&self.input, prev_line, target_col);
+        true
+    }
+
+    /// Move cursor down one wrapped visual line inside the prompt composer.
+    /// Returns `true` if the cursor moved within the prompt, or `false` if already on the last row.
+    pub fn move_cursor_down(&mut self) -> bool {
+        let layout = editor::layout_text(&self.input, self.cursor, self.composer_content_width());
+        if layout.cursor_row + 1 >= layout.lines.len() {
+            return false;
+        }
+        let target_col = self.preferred_col.unwrap_or(layout.cursor_col);
+        self.preferred_col = Some(target_col);
+        let next_line = &layout.lines[layout.cursor_row + 1];
+        self.cursor = editor::byte_offset_for_col(&self.input, next_line, target_col);
+        true
+    }
+
+    /// Handle Up arrow in the prompt composer: move up visual lines first, then browse history
+    /// when empty or already navigating history (matching Pi's `Editor`).
+    pub fn handle_up_arrow(&mut self) {
+        if self.move_cursor_up() {
+            return;
+        }
+        if self.input.is_empty() || self.history_idx.is_some() {
+            self.history_up();
+        }
+    }
+
+    /// Handle Down arrow in the prompt composer: move down visual lines first, then step
+    /// forward in history when browsing history (matching Pi's `Editor`).
+    pub fn handle_down_arrow(&mut self) {
+        if self.move_cursor_down() {
+            return;
+        }
+        if self.history_idx.is_some() {
+            self.history_down();
+        }
     }
 
     pub fn take_input(&mut self) -> String {
         let text = std::mem::take(&mut self.input);
         self.cursor = 0;
+        self.composer_scroll = 0;
+        self.preferred_col = None;
         self.history_idx = None;
         self.autocomplete = AutocompleteState::default();
         if !text.trim().is_empty() {
@@ -549,6 +705,8 @@ impl AppState {
         self.history_idx = Some(next);
         self.input = self.history[next].clone();
         self.cursor = self.input.len();
+        self.composer_scroll = 0;
+        self.preferred_col = None;
         self.autocomplete.on_input_changed(&self.input);
     }
 
@@ -566,6 +724,8 @@ impl AppState {
             self.input = self.history[next].clone();
             self.cursor = self.input.len();
         }
+        self.composer_scroll = 0;
+        self.preferred_col = None;
         self.autocomplete.on_input_changed(&self.input);
     }
 
@@ -628,6 +788,8 @@ impl AppState {
             return false;
         };
 
+        self.preferred_col = None;
+        self.history_idx = None;
         match trigger {
             AutocompleteTrigger::SlashCommand { .. } => {
                 let mut completed = format!("/{}", selected.item.value);

@@ -460,9 +460,10 @@ pub fn detect_trigger(input: &str, cursor: usize) -> Option<AutocompleteTrigger>
     let cursor = cursor.min(input.len());
     let before = &input[..cursor];
 
-    // 1. Slash command / slash command argument (when input begins with `/`, allowing leading spaces).
+    // 1. Slash command / slash command argument (first line only, when input begins with `/`).
     let leading_ws = input.len() - input.trim_start().len();
-    if let Some(after_slash_all) = input[leading_ws..].strip_prefix('/')
+    if !before.contains('\n')
+        && let Some(after_slash_all) = input[leading_ws..].strip_prefix('/')
         && cursor > leading_ws
     {
         let first_token = after_slash_all
