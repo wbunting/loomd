@@ -1,3 +1,7 @@
+<p align="left">
+  <img src="assets/logo.svg" alt="loomd logo" width="72" height="72" />
+</p>
+
 # loomd
 
 **One Rust binary. Every subscription-backed AI coding CLI. Three standard interfaces.**

@@ -1,0 +1,65 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" fill="none">
+  <defs>
+    <linearGradient id="d2-bg" x1="20" y1="10" x2="236" y2="246" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#181B24"/>
+      <stop offset="50%" stop-color="#0D0F15"/>
+      <stop offset="100%" stop-color="#07080C"/>
+    </linearGradient>
+    <radialGradient id="d2-sheen" cx="25%" cy="12%" r="72%">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.10"/>
+      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="d2-amber-glow" cx="72%" cy="69%" r="34%">
+      <stop offset="0%" stop-color="#F59E0B" stop-opacity="0.28"/>
+      <stop offset="100%" stop-color="#F59E0B" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="d2-border" x1="0" y1="0" x2="256" y2="256" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.22"/>
+      <stop offset="50%" stop-color="#FFFFFF" stop-opacity="0.05"/>
+      <stop offset="100%" stop-color="#F59E0B" stop-opacity="0.22"/>
+    </linearGradient>
+    <linearGradient id="d2-rail" x1="0" y1="44" x2="0" y2="212" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#475569" stop-opacity="0.35"/>
+      <stop offset="50%" stop-color="#64748B" stop-opacity="0.85"/>
+      <stop offset="100%" stop-color="#334155" stop-opacity="0.30"/>
+    </linearGradient>
+    <linearGradient id="d2-chev-top" x1="48" y1="74" x2="144" y2="128" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF"/>
+      <stop offset="100%" stop-color="#DCE4F0"/>
+    </linearGradient>
+    <linearGradient id="d2-chev-bot" x1="48" y1="182" x2="144" y2="128" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#CBD5E1"/>
+      <stop offset="100%" stop-color="#94A3B8"/>
+    </linearGradient>
+    <linearGradient id="d2-amber" x1="142" y1="162" x2="208" y2="188" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FDE68A"/>
+      <stop offset="45%" stop-color="#F59E0B"/>
+      <stop offset="100%" stop-color="#EA580C"/>
+    </linearGradient>
+  </defs>
+
+  <rect x="8" y="8" width="240" height="240" rx="56" fill="url(#d2-bg)"/>
+  <rect x="8" y="8" width="240" height="240" rx="56" fill="url(#d2-sheen)"/>
+  <rect x="8" y="8" width="240" height="240" rx="56" fill="url(#d2-amber-glow)"/>
+  <rect x="9" y="9" width="238" height="238" rx="55" stroke="url(#d2-border)" stroke-width="2"/>
+
+  <!-- Three precision vertical warp rails -->
+  <rect x="68" y="44" width="14" height="168" rx="7" fill="url(#d2-rail)"/>
+  <rect x="120" y="44" width="14" height="168" rx="7" fill="url(#d2-rail)"/>
+  <rect x="172" y="44" width="14" height="168" rx="7" fill="url(#d2-rail)"/>
+
+  <!-- Clean dark moat around the shuttle chevron for crisp over-weave -->
+  <path d="M 48 76 L 138 128 L 48 180" stroke="#0C0E14" stroke-width="34" stroke-linecap="round" stroke-linejoin="round"/>
+  <!-- Lower arm (slightly cooler platinum) -->
+  <path d="M 138 128 L 48 180" stroke="url(#d2-chev-bot)" stroke-width="20" stroke-linecap="round"/>
+  <!-- Upper arm (bright specular platinum) -->
+  <path d="M 48 76 L 138 128" stroke="url(#d2-chev-top)" stroke-width="20" stroke-linecap="round"/>
+
+  <!-- True over-under weave: left rail passes OVER lower chevron arm with clean dark gap -->
+  <rect x="63" y="148" width="24" height="36" fill="#0C0E14"/>
+  <rect x="68" y="140" width="14" height="50" rx="7" fill="url(#d2-rail)"/>
+
+  <!-- Luminous ember cursor pill passing OVER right rail -->
+  <rect x="136" y="159" width="76" height="32" rx="16" fill="#0C0E14"/>
+  <rect x="142" y="165" width="64" height="20" rx="10" fill="url(#d2-amber)"/>
+</svg>
