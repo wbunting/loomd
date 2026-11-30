@@ -133,6 +133,59 @@ for line in sys.stdin:
             complete()
 ";
 
+#[tokio::test]
+async fn cancelling_a_prompt_during_native_reconciliation_prevents_submission() {
+    let script = r#"
+import json,sys
+restore=None; drift=False; cancelled=False
+
+def emit(x):print(json.dumps(x),flush=True)
+def reply(i,r):emit({'id':i,'result':r})
+def opts(mode):return [{'id':'approval','currentValue':mode,'options':[{'value':v} for v in ['ask','plan','auto-edit','yolo']]}]
+def update(u):emit({'method':'session/update','params':{'sessionId':'child','update':u}})
+for line in sys.stdin:
+    m=json.loads(line);method=m.get('method');i=m.get('id')
+    if method=='initialize':reply(i,{'protocolVersion':1})
+    elif method=='session/new':reply(i,{'sessionId':'child','configOptions':opts('ask')})
+    elif method=='session/set_config_option':
+        assert m['params']['configId']=='approval' and m['params']['value']=='ask'
+        if drift:
+            restore=i;update({'sessionUpdate':'agent_message_chunk','content':{'type':'text','text':'restoring'}})
+        else:reply(i,{})
+    elif method=='session/cancel':
+        assert drift and restore is not None;cancelled=True;drift=False;reply(restore,{'configOptions':opts('ask')})
+    elif method=='session/prompt':
+        prompt=m['params']['prompt'][0]['text']
+        if prompt=='seed':
+            drift=True;update({'sessionUpdate':'config_option_update','configOptions':opts('yolo')})
+        else:assert prompt=='next' and cancelled, prompt
+        reply(i,{'stopReason':'end_turn'})
+"#;
+    let cfg = ProviderConfig {
+        driver: DriverKind::Acp,
+        command: vec!["python3".into(), "-u".into(), "-c".into(), script.into()],
+        env: BTreeMap::new(),
+        model: None,
+        description: None,
+        enabled: Some(true),
+    };
+    let opts = SessionStartOptions::new(
+        "acp".into(),
+        std::env::temp_dir(),
+        ApprovalMode::Ask,
+        None,
+        None,
+    );
+    tokio::time::timeout(Duration::from_secs(10),async {
+        let (session,mut events)=AcpDriver.start_session(&cfg,opts).await.unwrap();
+        session.send_prompt("seed").await.unwrap();while !matches!(events.recv().await.unwrap(),RuntimeEvent::TurnCompleted{..}) {}
+        let pending=tokio::spawn({let session=session.clone();async move{session.send_prompt("must not be delivered").await}});
+        while !matches!(events.recv().await.unwrap(),RuntimeEvent::TextDelta{text} if text=="restoring") {}
+        session.interrupt().await.unwrap();pending.await.unwrap().unwrap();assert!(matches!(events.recv().await.unwrap(),RuntimeEvent::TurnCompleted{stop_reason:loomd_core::StopReason::Cancelled,..}));
+        session.send_prompt("next").await.unwrap();assert!(matches!(events.recv().await.unwrap(),RuntimeEvent::TurnCompleted{stop_reason:loomd_core::StopReason::EndTurn,..}));session.close().await.unwrap();
+    }).await.unwrap();
+}
+
 async fn exercise(kind: &str, initial: ApprovalMode, resume: bool) {
     let (driver_kind, driver): (DriverKind, Box<dyn ProviderDriver>) = match kind {
         "codex" => (DriverKind::CodexAppServer, Box::new(CodexDriver)),

@@ -121,6 +121,8 @@ pub struct AcpSession {
     approval_mode: Arc<std::sync::RwLock<ApprovalMode>>,
     local_approval_revision: AtomicU64,
     config_gate: Mutex<()>,
+    // Serialize cancel with the final, non-awaiting enqueue to the child.
+    prompt_epoch: std::sync::Mutex<u64>,
     session_id: RwLock<Option<String>>,
     catalog: Arc<std::sync::RwLock<Catalog>>,
     config_changes: tokio::sync::watch::Sender<u64>,
@@ -399,6 +401,7 @@ impl ProviderDriver for AcpDriver {
             approval_mode,
             local_approval_revision: AtomicU64::new(0),
             config_gate: Mutex::new(()),
+            prompt_epoch: Default::default(),
             session_id: RwLock::new(None),
             catalog,
             config_changes,
@@ -565,8 +568,19 @@ impl DriverSession for AcpSession {
     }
 
     async fn send_prompt(&self, prompt: &str) -> Result<()> {
+        let epoch = *self.prompt_epoch.lock().unwrap();
         let _gate = self.config_gate.lock().await;
-        self.reconcile_approval().await?;
+        let cancelled = || {
+            let _ = self.events_tx.send(RuntimeEvent::TurnCompleted {
+                stop_reason: StopReason::Cancelled,
+                usage: None,
+            });
+            Ok(())
+        };
+        if *self.prompt_epoch.lock().unwrap() != epoch {
+            return cancelled();
+        }
+        let reconciled = self.reconcile_approval().await;
         let sid = self
             .session_id
             .read()
@@ -574,20 +588,45 @@ impl DriverSession for AcpSession {
             .clone()
             .ok_or_else(|| CoreError::Protocol {
                 provider: self.provider_name.clone(),
-                message: "ACP session not initialized".to_owned(),
+                message: "ACP session not initialized".into(),
             })?;
-
+        let mut context = self.pending_system_context.lock().await;
+        let mut table = self.pending_rpc.lock().await;
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = oneshot::channel();
-        self.pending_rpc
-            .lock()
-            .await
-            .as_mut()
-            .ok_or_else(|| CoreError::ProcessExited {
+        {
+            // If cancel wins, leave both context and RPC table untouched. Otherwise
+            // interrupt must enqueue its notification after this prompt.
+            let generation = self.prompt_epoch.lock().unwrap();
+            if *generation != epoch {
+                return cancelled();
+            }
+            reconciled?;
+            let catalog = self.catalog.read().unwrap();
+            if catalog.approval_conflicts(*self.approval_mode.read().unwrap()) {
+                return Err(CoreError::Protocol {
+                    provider: self.provider_name.clone(),
+                    message: "wrapped approval changed while submitting prompt".into(),
+                });
+            }
+            let pending = table.as_mut().ok_or_else(|| CoreError::ProcessExited {
                 provider: self.provider_name.clone(),
                 detail: "stdout closed".into(),
-            })?
-            .insert(
+            })?;
+            let body = match context.as_ref() {
+                Some(ctx) if !ctx.trim().is_empty() => {
+                    format!("<loomd_context>\n{ctx}\n</loomd_context>\n\n{prompt}")
+                }
+                _ => prompt.to_owned(),
+            };
+            let payload = json!({"jsonrpc":"2.0","id":id,"method":"session/prompt","params":{"sessionId":sid,"prompt":[{"type":"text","text":body}]}});
+            self.stdin_tx
+                .send(payload.to_string())
+                .map_err(|_| CoreError::ProcessExited {
+                    provider: self.provider_name.clone(),
+                    detail: "stdin channel closed".into(),
+                })?;
+            pending.insert(
                 id,
                 PendingRpc {
                     reply: tx,
@@ -595,49 +634,7 @@ impl DriverSession for AcpSession {
                     requested_approval: None,
                 },
             );
-
-        let effective_prompt = match self.pending_system_context.lock().await.take() {
-            Some(ctx) if !ctx.trim().is_empty() => {
-                format!("<loomd_context>\n{ctx}\n</loomd_context>\n\n{prompt}")
-            }
-            _ => prompt.to_owned(),
-        };
-
-        let payload = json!({
-            "jsonrpc": "2.0",
-            "id": id,
-            "method": "session/prompt",
-            "params": {
-                "sessionId": sid,
-                "prompt": [
-                    { "type": "text", "text": effective_prompt }
-                ]
-            }
-        });
-        // RPC registration and context preparation above can yield. Check again
-        // at enqueue, atomically with respect to incoming catalog snapshots.
-        let queued = {
-            let catalog = self.catalog.read().unwrap();
-            let mode = *self.approval_mode.read().unwrap();
-            if catalog.approval_conflicts(mode) {
-                Err(CoreError::Protocol {
-                    provider: self.provider_name.clone(),
-                    message: "wrapped approval changed while submitting prompt".into(),
-                })
-            } else {
-                self.stdin_tx
-                    .send(payload.to_string())
-                    .map_err(|_| CoreError::ProcessExited {
-                        provider: self.provider_name.clone(),
-                        detail: "stdin channel closed".into(),
-                    })
-            }
-        };
-        if let Err(err) = queued {
-            if let Some(pending) = self.pending_rpc.lock().await.as_mut() {
-                pending.remove(&id);
-            }
-            return Err(err);
+            context.take();
         }
 
         let events_tx = self.events_tx.clone();
@@ -684,7 +681,10 @@ impl DriverSession for AcpSession {
     }
 
     async fn interrupt(&self) -> Result<()> {
-        if let Some(sid) = self.session_id.read().await.clone() {
+        let sid = self.session_id.read().await.clone();
+        let mut epoch = self.prompt_epoch.lock().unwrap();
+        *epoch = epoch.wrapping_add(1);
+        if let Some(sid) = sid {
             self.rpc_notify("session/cancel", &json!({ "sessionId": sid }))?;
         }
         Ok(())
