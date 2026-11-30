@@ -125,6 +125,18 @@ pub trait DriverSession: Send + Sync {
     /// Switch the model inside the current session, if supported.
     async fn set_model(&self, model: &str) -> Result<()>;
 
+    /// Non-model ACP options supported by the active wrapped session.
+    async fn config_options(&self) -> Result<Vec<serde_json::Value>> {
+        Ok(Vec::new())
+    }
+
+    async fn set_config_option(&self, id: &str, _value: &serde_json::Value) -> Result<()> {
+        Err(crate::error::CoreError::Protocol {
+            provider: self.provider_name().to_owned(),
+            message: format!("unsupported config option: {id}"),
+        })
+    }
+
     /// Return known/advertised models for this session, if available.
     async fn list_models(&self) -> Result<Vec<ModelInfo>> {
         Ok(Vec::new())

@@ -36,6 +36,7 @@ pub struct AcpSession {
     current_model: Arc<RwLock<Option<String>>>,
     available_models: Arc<RwLock<Vec<ModelInfo>>>,
     model_config_id: Arc<RwLock<Option<String>>>,
+    config_options: Arc<RwLock<Vec<Value>>>,
     pending_system_context: Mutex<Option<String>>,
     next_id: AtomicU64,
     stdin_tx: mpsc::UnboundedSender<String>,
@@ -129,12 +130,14 @@ impl ProviderDriver for AcpDriver {
         let current_model = Arc::new(RwLock::new(opts.model.clone()));
         let available_models = Arc::new(RwLock::new(Vec::new()));
         let model_config_id = Arc::new(RwLock::new(None));
+        let config_options = Arc::new(RwLock::new(Vec::new()));
 
         let reader_rpc = Arc::clone(&pending_rpc);
         let reader_approvals = Arc::clone(&pending_approvals);
         let reader_model = Arc::clone(&current_model);
         let reader_models = Arc::clone(&available_models);
         let reader_model_cfg_id = Arc::clone(&model_config_id);
+        let reader_config_options = Arc::clone(&config_options);
         let reader_events = events_tx.clone();
         let reader_stdin = spawned.stdin_tx.clone();
         let reader_provider = opts.provider_name.clone();
@@ -151,6 +154,14 @@ impl ProviderDriver for AcpDriver {
                     tracing::debug!(provider = %reader_provider, line = %trimmed, "non-JSON ACP line");
                     continue;
                 };
+
+                if let Some(options) = msg
+                    .pointer("/result/configOptions")
+                    .or_else(|| msg.pointer("/params/update/configOptions"))
+                    .and_then(Value::as_array)
+                {
+                    *reader_config_options.write().await = options.clone();
+                }
 
                 let has_method = msg.get("method").and_then(Value::as_str).is_some();
                 let has_id = msg.get("id").is_some_and(|v| !v.is_null());
@@ -228,6 +239,7 @@ impl ProviderDriver for AcpDriver {
             current_model,
             available_models,
             model_config_id,
+            config_options,
             pending_system_context: Mutex::new(opts.system_context.clone()),
             next_id: AtomicU64::new(1),
             stdin_tx: spawned.stdin_tx,
@@ -574,6 +586,30 @@ impl DriverSession for AcpSession {
             .await?;
             *self.current_model.write().await = Some(model.to_owned());
         }
+        Ok(())
+    }
+
+    async fn config_options(&self) -> Result<Vec<Value>> {
+        Ok(self.config_options.read().await.clone())
+    }
+
+    async fn set_config_option(&self, id: &str, value: &Value) -> Result<()> {
+        let sid = self
+            .session_id
+            .read()
+            .await
+            .clone()
+            .ok_or_else(|| CoreError::Protocol {
+                provider: self.provider_name.clone(),
+                message: "ACP session not initialized".into(),
+            })?;
+        self.rpc_call(
+            "session/set_config_option",
+            json!({
+                "sessionId": sid, "configId": id, "value": value
+            }),
+        )
+        .await?;
         Ok(())
     }
 

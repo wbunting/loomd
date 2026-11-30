@@ -393,6 +393,7 @@ impl ServerState {
             active_model.as_deref(),
             self.opts.approval,
             &models,
+            driver.config_options().await.unwrap_or_default(),
         );
 
         let live = Arc::new(Mutex::new(LiveAcpSession {
@@ -425,6 +426,7 @@ impl ServerState {
                 guard.model.as_deref(),
                 guard.approval,
                 &models,
+                guard.driver.config_options().await.unwrap_or_default(),
             );
             self.send_result(id, &meta);
             return;
@@ -475,6 +477,7 @@ impl ServerState {
             active_model.as_deref(),
             self.opts.approval,
             &models,
+            driver.config_options().await.unwrap_or_default(),
         );
 
         let pending_handoff = if record.provider == "auto" {
@@ -536,10 +539,15 @@ impl ServerState {
             self.send_error(id, -32602, "missing configId");
             return;
         };
-        let Some(value) = params.get("value").and_then(Value::as_str) else {
+        let Some(value) = params.get("value") else {
             self.send_error(id, -32602, "missing value");
             return;
         };
+        if matches!(config_id, "provider" | "model" | "approval") && !value.is_string() {
+            self.send_error(id, -32602, "expected string value");
+            return;
+        }
+        let string_value = value.as_str().unwrap_or_default();
 
         let Some(sess_arc) = self.sessions.lock().await.get(sid).cloned() else {
             self.send_error(id, -32002, format!("session not found: {sid}"));
@@ -548,14 +556,14 @@ impl ServerState {
 
         match config_id {
             "provider" => {
-                if let Err(msg) = self.switch_session_provider(sid, value).await {
+                if let Err(msg) = self.switch_session_provider(sid, string_value).await {
                     self.send_error(id, -32000, msg);
                     return;
                 }
             }
             "model" => {
                 let mut guard = sess_arc.lock().await;
-                if let Err(err) = guard.driver.set_model(value).await {
+                if let Err(err) = guard.driver.set_model(string_value).await {
                     self.send_error(id, -32000, err.to_string());
                     return;
                 }
@@ -563,10 +571,10 @@ impl ServerState {
                     guard
                         .driver
                         .current_model()
-                        .unwrap_or_else(|| value.to_owned()),
+                        .unwrap_or_else(|| string_value.to_owned()),
                 );
             }
-            "approval" => match value.parse::<ApprovalMode>() {
+            "approval" => match string_value.parse::<ApprovalMode>() {
                 Ok(mode) => {
                     sess_arc.lock().await.approval = mode;
                 }
@@ -576,8 +584,11 @@ impl ServerState {
                 }
             },
             other => {
-                self.send_error(id, -32602, format!("unknown configId: {other}"));
-                return;
+                let guard = sess_arc.lock().await;
+                if let Err(err) = guard.driver.set_config_option(other, value).await {
+                    self.send_error(id, -32602, err.to_string());
+                    return;
+                }
             }
         }
 
@@ -589,6 +600,7 @@ impl ServerState {
             guard.model.as_deref(),
             guard.approval,
             &models,
+            guard.driver.config_options().await.unwrap_or_default(),
         );
         self.send_result(
             id,
@@ -715,7 +727,9 @@ impl ServerState {
             sections.push(handoff);
         }
         if let Some(ctx) = bridge_ctx {
-            sections.push(format!("<pi_extension_context>\n{ctx}\n</pi_extension_context>"));
+            sections.push(format!(
+                "<pi_extension_context>\n{ctx}\n</pi_extension_context>"
+            ));
         }
         sections.push(final_body);
         let effective_prompt = sections.join("\n\n");
@@ -962,6 +976,7 @@ impl ServerState {
         current_model: Option<&str>,
         approval: ApprovalMode,
         models: &[loomd_core::ModelInfo],
+        wrapped_options: Vec<Value>,
     ) -> Value {
         let mut available_modes: Vec<Value> = self
             .config
@@ -1032,6 +1047,13 @@ impl ServerState {
                 "options": model_opts
             }));
         }
+
+        config_options.extend(wrapped_options.into_iter().filter(|option| {
+            !matches!(
+                option["id"].as_str(),
+                Some("provider" | "model" | "approval")
+            ) && option["category"] != "model"
+        }));
 
         json!({
             "sessionId": session_id,

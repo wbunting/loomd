@@ -16,6 +16,7 @@ use tokio::sync::{Mutex, mpsc};
 struct MockSession {
     provider: String,
     model: Mutex<Option<String>>,
+    effort: Mutex<String>,
     events_tx: mpsc::UnboundedSender<RuntimeEvent>,
     approved: Arc<AtomicBool>,
     interrupted: Arc<AtomicBool>,
@@ -133,6 +134,20 @@ impl DriverSession for MockSession {
         Ok(())
     }
 
+    async fn config_options(&self) -> Result<Vec<Value>> {
+        Ok(vec![json!({
+            "id": "effort", "name": "Effort", "category": "thought_level", "type": "select",
+            "currentValue": self.effort.lock().await.clone(),
+            "options": [{"value": "low", "name": "Low"}, {"value": "high", "name": "High"}]
+        })])
+    }
+
+    async fn set_config_option(&self, id: &str, value: &Value) -> Result<()> {
+        assert_eq!(id, "effort");
+        *self.effort.lock().await = value.as_str().unwrap().to_owned();
+        Ok(())
+    }
+
     async fn list_models(&self) -> Result<Vec<ModelInfo>> {
         Ok(vec![ModelInfo {
             id: format!("{}/default", self.provider),
@@ -169,6 +184,7 @@ impl DriverFactory for MockFactory {
                 opts.model
                     .or_else(|| Some(format!("{provider_name}/default"))),
             ),
+            effort: Mutex::new("low".into()),
             events_tx: tx,
             approved: Arc::clone(&self.approved),
             interrupted: Arc::clone(&self.interrupted),
@@ -236,6 +252,30 @@ async fn acp_server_full_protocol_permissions_and_handoff() {
     let created = read_json(&mut lines).await;
     let sid = created["result"]["sessionId"].as_str().unwrap().to_owned();
     assert_eq!(created["result"]["modes"]["currentModeId"], "pi");
+    let effort = created["result"]["configOptions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|option| option["id"] == "effort")
+        .unwrap();
+    assert_eq!(effort["currentValue"], "low");
+    send_json(
+        &mut client_w,
+        &json!({
+            "jsonrpc": "2.0", "id": 20, "method": "session/set_config_option",
+            "params": {"sessionId": sid, "configId": "effort", "value": "high"}
+        }),
+    )
+    .await;
+    let changed = read_json(&mut lines).await;
+    assert_eq!(changed["id"], 20);
+    let effort = changed["result"]["configOptions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|option| option["id"] == "effort")
+        .unwrap();
+    assert_eq!(effort["currentValue"], "high");
 
     // 3. session/prompt with bidirectional session/request_permission
     send_json(

@@ -518,6 +518,46 @@ impl DriverSession for PiRpcSession {
         Ok(())
     }
 
+    async fn config_options(&self) -> Result<Vec<Value>> {
+        let levels = self
+            .rpc_command(json!({"type": "get_available_thinking_levels"}))
+            .await?;
+        let state = self.rpc_command(json!({"type": "get_state"})).await?;
+        let options: Vec<Value> = levels["levels"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .map(|level| json!({"value": level, "name": level}))
+            .collect();
+        if options.len() < 2 {
+            return Ok(Vec::new());
+        }
+        Ok(vec![json!({
+            "id": "effort", "name": "Effort", "category": "thought_level", "type": "select",
+            "currentValue": state["thinkingLevel"], "options": options
+        })])
+    }
+
+    async fn set_config_option(&self, id: &str, value: &Value) -> Result<()> {
+        if id != "effort" {
+            return Err(CoreError::Protocol {
+                provider: self.provider_name.clone(),
+                message: format!("unsupported config option: {id}"),
+            });
+        }
+        self.rpc_command(json!({"type": "set_thinking_level", "level": value}))
+            .await?;
+        let state = self.rpc_command(json!({"type": "get_state"})).await?;
+        if state["thinkingLevel"] != *value {
+            return Err(CoreError::Protocol {
+                provider: self.provider_name.clone(),
+                message: "Pi did not confirm requested effort".into(),
+            });
+        }
+        Ok(())
+    }
+
     async fn list_models(&self) -> Result<Vec<ModelInfo>> {
         let data = self
             .rpc_command(json!({ "type": "get_available_models" }))
