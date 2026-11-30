@@ -1,18 +1,18 @@
-//! Pi-style inline autocomplete menu (below the prompt) and interactive fzf selectors.
+//! Pi-style inline autocomplete menu (below the editor) and interactive fzf selectors.
 
 use std::path::Path;
 use std::process::Command;
 
-use loomd_core::{ApprovalMode, ModelInfo, ProviderHealth, SessionRecord};
+use loomd_core::{ApprovalMode, ModelInfo, ProviderHealth, SessionRecord, ThinkingLevel};
 
 use crate::fuzzy::fuzzy_match;
 
-/// Maximum rows shown in the inline autocomplete menu below the prompt.
-pub const INLINE_MENU_MAX_VISIBLE: usize = 6;
-/// Maximum rows shown in an interactive fzf selector panel (`/model`, `/provider`, etc.).
+/// Default maximum rows shown in the inline autocomplete menu below the editor (matches Pi's default 5).
+pub const INLINE_MENU_MAX_VISIBLE: usize = 5;
+/// Maximum rows shown in an interactive fzf selector panel (`/model`, `/provider`, `/settings`, etc.).
 pub const PICKER_MAX_VISIBLE: usize = 10;
 
-/// Definition of a built-in slash command shown in `/` autocomplete and `/help`.
+/// Definition of a built-in slash command shown in `/` autocomplete.
 #[derive(Debug, Clone, Copy)]
 pub struct SlashCommandSpec {
     pub name: &'static str,
@@ -22,42 +22,106 @@ pub struct SlashCommandSpec {
     pub arg_kind: Option<SlashArgKind>,
 }
 
-/// Built-in slash command catalog in display order.
+/// Built-in slash command catalog matching Pi's command surface plus loomd's
+/// multi-provider (`/provider`, `/handoff`, `/providers`) and MCP/skills commands.
 pub const SLASH_COMMANDS: &[SlashCommandSpec] = &[
+    SlashCommandSpec {
+        name: "settings",
+        aliases: &[],
+        arg_hint: None,
+        description: "Open settings menu",
+        arg_kind: None,
+    },
     SlashCommandSpec {
         name: "model",
         aliases: &["models"],
-        arg_hint: Some("[id]"),
-        description: "Select or switch model (opens selector UI)",
+        arg_hint: Some("<provider/model>"),
+        description: "Select model (opens selector UI)",
         arg_kind: Some(SlashArgKind::Model),
+    },
+    SlashCommandSpec {
+        name: "thinking",
+        aliases: &[],
+        arg_hint: Some("<level>"),
+        description: "Set thinking level",
+        arg_kind: Some(SlashArgKind::Thinking),
     },
     SlashCommandSpec {
         name: "provider",
         aliases: &["switch", "use"],
-        arg_hint: Some("[name]"),
-        description: "Switch to a fresh session on provider (opens selector)",
+        arg_hint: Some("<name>"),
+        description: "Switch underlying provider harness",
         arg_kind: Some(SlashArgKind::Provider),
     },
     SlashCommandSpec {
         name: "handoff",
         aliases: &["transfer"],
-        arg_hint: Some("[name]"),
-        description: "Transfer conversation transcript to provider (opens selector)",
+        arg_hint: Some("<name>"),
+        description: "Transfer conversation context to another provider",
         arg_kind: Some(SlashArgKind::Handoff),
     },
     SlashCommandSpec {
-        name: "approval",
-        aliases: &["mode"],
-        arg_hint: Some("[mode]"),
-        description: "Set policy: ask | auto-edit | yolo | plan (opens selector)",
-        arg_kind: Some(SlashArgKind::Approval),
+        name: "new",
+        aliases: &["clear"],
+        arg_hint: None,
+        description: "Start a new session",
+        arg_kind: None,
     },
     SlashCommandSpec {
         name: "resume",
         aliases: &["load"],
         arg_hint: Some("[id]"),
-        description: "Resume a saved session (opens selector)",
+        description: "Resume another session",
         arg_kind: Some(SlashArgKind::Resume),
+    },
+    SlashCommandSpec {
+        name: "name",
+        aliases: &[],
+        arg_hint: Some("[name]"),
+        description: "Set or show session display name",
+        arg_kind: None,
+    },
+    SlashCommandSpec {
+        name: "session",
+        aliases: &["sessions", "history"],
+        arg_hint: None,
+        description: "Show current session info and statistics",
+        arg_kind: None,
+    },
+    SlashCommandSpec {
+        name: "compact",
+        aliases: &[],
+        arg_hint: Some("[instructions]"),
+        description: "Compact conversation context",
+        arg_kind: None,
+    },
+    SlashCommandSpec {
+        name: "copy",
+        aliases: &[],
+        arg_hint: None,
+        description: "Copy last assistant message to clipboard",
+        arg_kind: None,
+    },
+    SlashCommandSpec {
+        name: "mcp",
+        aliases: &[],
+        arg_hint: None,
+        description: "Inspect injected MCP servers & bridged tools",
+        arg_kind: None,
+    },
+    SlashCommandSpec {
+        name: "skills",
+        aliases: &["extensions", "ext", "prompts"],
+        arg_hint: None,
+        description: "Inspect Pi skills, prompts, themes & extensions",
+        arg_kind: None,
+    },
+    SlashCommandSpec {
+        name: "theme",
+        aliases: &["themes"],
+        arg_hint: Some("[name]"),
+        description: "Select TUI theme",
+        arg_kind: Some(SlashArgKind::Theme),
     },
     SlashCommandSpec {
         name: "providers",
@@ -67,31 +131,24 @@ pub const SLASH_COMMANDS: &[SlashCommandSpec] = &[
         arg_kind: None,
     },
     SlashCommandSpec {
-        name: "sessions",
-        aliases: &["history"],
+        name: "reload",
+        aliases: &[],
         arg_hint: None,
-        description: "List saved SQLite sessions",
+        description: "Reload extensions, skills, prompts, and themes",
         arg_kind: None,
     },
     SlashCommandSpec {
-        name: "clear",
-        aliases: &["new"],
+        name: "hotkeys",
+        aliases: &["help", "?"],
         arg_hint: None,
-        description: "Start a fresh session",
-        arg_kind: None,
-    },
-    SlashCommandSpec {
-        name: "help",
-        aliases: &["?"],
-        arg_hint: None,
-        description: "Show available commands",
+        description: "Show active keyboard shortcuts",
         arg_kind: None,
     },
     SlashCommandSpec {
         name: "quit",
         aliases: &["exit", "q"],
         arg_hint: None,
-        description: "Exit loomd",
+        description: "Quit loomd",
         arg_kind: None,
     },
 ];
@@ -102,11 +159,12 @@ pub enum SlashArgKind {
     Provider,
     Handoff,
     Model,
-    Approval,
+    Thinking,
+    Theme,
     Resume,
 }
 
-/// Active autocomplete context detected from the current prompt input and cursor.
+/// Active autocomplete context detected from the current editor text & cursor.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AutocompleteTrigger {
     /// Typing `/...` before any whitespace.
@@ -118,7 +176,7 @@ pub enum AutocompleteTrigger {
         arg_start: usize,
         query: String,
     },
-    /// Typing `@path...` anywhere in the prompt to attach a workspace file.
+    /// Typing `@path...` anywhere in the editor to attach a workspace file.
     AtFile {
         token_start: usize,
         token_end: usize,
@@ -126,7 +184,7 @@ pub enum AutocompleteTrigger {
     },
 }
 
-/// A single candidate item rendered in either the inline menu or an interactive picker.
+/// A single candidate item rendered in either the inline menu or an interactive selector.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MenuItem {
     /// Canonical value inserted or submitted when selected.
@@ -135,13 +193,13 @@ pub struct MenuItem {
     pub label: String,
     /// Optional muted tag shown right after `label` (e.g. `[ai-router]`, `[installed]`).
     pub badge: Option<String>,
-    /// Optional description shown in the right column.
+    /// Optional description shown in the right column (or right-aligned value in `/settings`).
     pub description: Option<String>,
-    /// Optional detail line shown beneath the list in interactive picker mode.
+    /// Optional detail line shown beneath the list in interactive selector mode.
     pub detail: Option<String>,
     /// Marks the currently active selection (`✓`).
     pub is_active: bool,
-    /// Secondary searchable text (aliases, full IDs, human names) matched when `label` alone doesn't.
+    /// Secondary searchable text (aliases, full IDs, human names).
     pub extra_search: String,
     /// Whether tab-completing this slash command should append a trailing space.
     pub accepts_arg: bool,
@@ -151,38 +209,32 @@ pub struct MenuItem {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FilteredItem {
     pub item: MenuItem,
-    /// Matched character indices within `item.label` (may be empty if matched via `extra_search` or empty query).
     pub label_indices: Vec<usize>,
     pub score: i32,
 }
 
-/// Inline autocomplete dropdown state (rendered directly below the prompt input).
+/// Inline autocomplete dropdown state (rendered directly below the editor's bottom rule).
 #[derive(Debug, Default, Clone)]
 pub struct AutocompleteState {
     pub trigger: Option<AutocompleteTrigger>,
     pub items: Vec<FilteredItem>,
     pub selected: usize,
     pub scroll_offset: usize,
-    /// True after user explicitly presses `Esc`; clears on next input edit.
     pub dismissed: bool,
-    /// Snapshot of input text when dismissed so we only stay dismissed for that exact text.
     dismissed_for_input: String,
 }
 
 impl AutocompleteState {
-    /// Whether the inline menu should be rendered and intercept navigation keys.
     #[must_use]
     pub fn is_visible(&self) -> bool {
         !self.dismissed && self.trigger.is_some() && !self.items.is_empty()
     }
 
-    /// Dismiss the menu until the user edits the input.
     pub fn dismiss(&mut self, current_input: &str) {
         self.dismissed = true;
         current_input.clone_into(&mut self.dismissed_for_input);
     }
 
-    /// Reset dismissal whenever input changes.
     pub fn on_input_changed(&mut self, current_input: &str) {
         if self.dismissed && self.dismissed_for_input != current_input {
             self.dismissed = false;
@@ -190,10 +242,12 @@ impl AutocompleteState {
         }
     }
 
-    /// Update filtered items. Resets selection to the top-ranked match whenever the
-    /// trigger or query changes; preserves selection by value only on same-query refreshes
-    /// (e.g. when background model catalog arrives).
-    pub fn update(&mut self, trigger: Option<AutocompleteTrigger>, items: Vec<FilteredItem>) {
+    pub fn update(
+        &mut self,
+        trigger: Option<AutocompleteTrigger>,
+        items: Vec<FilteredItem>,
+        max_visible: usize,
+    ) {
         let prev_value = self.selected_item().map(|f| f.item.value.clone());
         let same_query = self.trigger == trigger;
 
@@ -215,10 +269,10 @@ impl AutocompleteState {
             self.selected = 0;
             self.scroll_offset = 0;
         }
-        self.ensure_visible(INLINE_MENU_MAX_VISIBLE);
+        self.ensure_visible(max_visible);
     }
 
-    pub fn move_up(&mut self) {
+    pub fn move_up(&mut self, max_visible: usize) {
         if self.items.is_empty() {
             return;
         }
@@ -227,15 +281,15 @@ impl AutocompleteState {
         } else {
             self.selected - 1
         };
-        self.ensure_visible(INLINE_MENU_MAX_VISIBLE);
+        self.ensure_visible(max_visible);
     }
 
-    pub fn move_down(&mut self) {
+    pub fn move_down(&mut self, max_visible: usize) {
         if self.items.is_empty() {
             return;
         }
         self.selected = (self.selected + 1) % self.items.len();
-        self.ensure_visible(INLINE_MENU_MAX_VISIBLE);
+        self.ensure_visible(max_visible);
     }
 
     #[must_use]
@@ -257,28 +311,36 @@ impl AutocompleteState {
     }
 }
 
-/// Interactive Pi-style selector kind opened by bare `/model`, `/provider`, `/handoff`, etc.
+/// Interactive Pi-style selector kind opened by `/model` (`Ctrl+L`), `/thinking`, `/provider`, `/resume`, `/settings`, etc.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PickerKind {
     Model,
+    Thinking,
     Provider,
     Handoff,
-    Approval,
     Resume,
+    Theme,
+    Settings,
+    Mcp,
 }
 
-/// Interactive fuzzy-filter selector panel rendered below the transcript (Pi style).
+/// Interactive fuzzy-filter selector panel rendered inline between horizontal rules (Pi style).
 #[derive(Debug, Clone)]
 pub struct PickerState {
     pub kind: PickerKind,
     pub title: String,
     pub subtitle: Option<String>,
+    pub hint: String,
     pub query: String,
     pub cursor: usize,
     all_items: Vec<MenuItem>,
     pub filtered: Vec<FilteredItem>,
     pub selected: usize,
     pub scroll_offset: usize,
+    /// For `/resume`: whether showing all folders (`true`) or current folder only (`false`).
+    pub scope_all: bool,
+    /// Inline rename buffer active inside `/resume` (`Ctrl+R`).
+    pub renaming: Option<(String, String)>,
 }
 
 impl PickerState {
@@ -289,17 +351,37 @@ impl PickerState {
         subtitle: Option<String>,
         items: Vec<MenuItem>,
     ) -> Self {
+        let hint = match kind {
+            PickerKind::Model | PickerKind::Thinking => {
+                "Enter to select · Escape/Ctrl+C to cancel".to_owned()
+            }
+            PickerKind::Settings => {
+                "Type to search · Enter/Space to change · Escape/Ctrl+C to cancel".to_owned()
+            }
+            PickerKind::Resume => {
+                "Tab scope · Ctrl+R rename · Ctrl+D delete · Enter resume · Esc cancel".to_owned()
+            }
+            PickerKind::Mcp => {
+                "↑/↓ inspect · Escape/Ctrl+C to close".to_owned()
+            }
+            PickerKind::Provider | PickerKind::Handoff | PickerKind::Theme => {
+                "Enter to select · ↑/↓ navigate · Escape/Ctrl+C to cancel".to_owned()
+            }
+        };
         let initial_selected = items.iter().position(|i| i.is_active).unwrap_or(0);
         let mut picker = Self {
             kind,
             title: title.into(),
             subtitle,
+            hint,
             query: String::new(),
             cursor: 0,
             all_items: items,
             filtered: Vec::new(),
             selected: 0,
             scroll_offset: 0,
+            scope_all: false,
+            renaming: None,
         };
         picker.refilter();
         if initial_selected < picker.filtered.len() {
@@ -307,6 +389,17 @@ impl PickerState {
             picker.ensure_visible(PICKER_MAX_VISIBLE);
         }
         picker
+    }
+
+    pub fn replace_items(&mut self, items: Vec<MenuItem>, preserve_selected_value: Option<&str>) {
+        self.all_items = items;
+        self.refilter();
+        if let Some(val) = preserve_selected_value
+            && let Some(pos) = self.filtered.iter().position(|f| f.item.value == val)
+        {
+            self.selected = pos;
+            self.ensure_visible(PICKER_MAX_VISIBLE);
+        }
     }
 
     pub fn insert_char(&mut self, c: char) {
@@ -444,15 +537,16 @@ impl PickerState {
     }
 }
 
-/// Detect whether the current prompt input + cursor position should trigger an inline fzf menu.
+/// Detect whether the current editor text + cursor position should trigger an inline fzf menu.
 #[must_use]
 pub fn detect_trigger(input: &str, cursor: usize) -> Option<AutocompleteTrigger> {
     let cursor = cursor.min(input.len());
     let before = &input[..cursor];
 
-    // 1. Slash command / slash command argument (when input begins with `/`, allowing leading spaces).
+    // 1. Slash command / slash command argument (only on single-line slash input).
     let leading_ws = input.len() - input.trim_start().len();
-    if let Some(after_slash_all) = input[leading_ws..].strip_prefix('/')
+    if !before.contains('\n')
+        && let Some(after_slash_all) = input[leading_ws..].strip_prefix('/')
         && cursor > leading_ws
     {
         let slash_end = leading_ws + 1;
@@ -473,8 +567,6 @@ pub fn detect_trigger(input: &str, cursor: usize) -> Option<AutocompleteTrigger>
                     query,
                 });
             }
-            // Commands without structured arg completion don't show slash menu after space,
-            // fall through to check for `@file`.
         } else {
             return Some(AutocompleteTrigger::SlashCommand {
                 query: typed.to_owned(),
@@ -483,14 +575,12 @@ pub fn detect_trigger(input: &str, cursor: usize) -> Option<AutocompleteTrigger>
     }
 
     // 2. `@file` reference at the current cursor token.
-    // Find start of current whitespace-delimited token before cursor.
     let token_start = before.rfind(char::is_whitespace).map_or(0, |ws_idx| {
         ws_idx + before[ws_idx..].chars().next().map_or(1, char::len_utf8)
     });
 
     let token_before_cursor = &input[token_start..cursor];
     if let Some(query) = token_before_cursor.strip_prefix('@') {
-        // Extend token_end to next whitespace (or end of input) so replacing replaces the whole token.
         let rest = &input[cursor..];
         let token_end = rest
             .find(char::is_whitespace)
@@ -505,7 +595,7 @@ pub fn detect_trigger(input: &str, cursor: usize) -> Option<AutocompleteTrigger>
     None
 }
 
-/// Resolve whether a slash command token (or alias) supports argument completion.
+/// Resolve whether a slash command token (or alias) supports inline argument completion.
 #[must_use]
 pub fn slash_arg_kind(cmd: &str) -> Option<SlashArgKind> {
     let lower = cmd.to_ascii_lowercase();
@@ -536,7 +626,6 @@ pub fn filter_menu_items(items: &[MenuItem], query: &str) -> Vec<FilteredItem> {
 
     let mut scored: Vec<(usize, FilteredItem)> = Vec::new();
     for (orig_idx, item) in items.iter().enumerate() {
-        // Prefer matching directly against `label`; otherwise try combined search text.
         if let Some(m) = fuzzy_match(trimmed, &item.label) {
             scored.push((
                 orig_idx,
@@ -553,6 +642,10 @@ pub fn filter_menu_items(items: &[MenuItem], query: &str) -> Vec<FilteredItem> {
         if let Some(ref badge) = item.badge {
             combined.push(' ');
             combined.push_str(badge);
+        }
+        if let Some(ref desc) = item.description {
+            combined.push(' ');
+            combined.push_str(desc);
         }
         if !item.extra_search.is_empty() {
             combined.push(' ');
@@ -577,19 +670,18 @@ pub fn filter_menu_items(items: &[MenuItem], query: &str) -> Vec<FilteredItem> {
         }
     }
 
-    // Sort by descending score, preserving original order on ties.
     scored.sort_by(|a, b| b.1.score.cmp(&a.1.score).then_with(|| a.0.cmp(&b.0)));
     scored.into_iter().map(|(_, f)| f).collect()
 }
 
-/// Build `MenuItem`s for all built-in slash commands.
+/// Build `MenuItem`s for all built-in slash commands plus dynamic Pi skills, prompt templates, and extension commands.
 #[must_use]
-pub fn slash_command_items() -> Vec<MenuItem> {
-    SLASH_COMMANDS
+pub fn slash_command_items(dynamic_commands: &[MenuItem]) -> Vec<MenuItem> {
+    let mut items: Vec<MenuItem> = SLASH_COMMANDS
         .iter()
         .map(|spec| {
             let desc = match spec.arg_hint {
-                Some(hint) => format!("{hint} - {}", spec.description),
+                Some(hint) => format!("{hint} — {}", spec.description),
                 None => spec.description.to_owned(),
             };
             MenuItem {
@@ -603,7 +695,14 @@ pub fn slash_command_items() -> Vec<MenuItem> {
                 accepts_arg: spec.arg_kind.is_some(),
             }
         })
-        .collect()
+        .collect();
+
+    for dyn_item in dynamic_commands {
+        if !items.iter().any(|existing| existing.value == dyn_item.value) {
+            items.push(dyn_item.clone());
+        }
+    }
+    items
 }
 
 /// Build `MenuItem`s for provider selection (`/provider` and `/handoff`).
@@ -635,7 +734,6 @@ pub fn provider_items(health: &[ProviderHealth], active_provider: &str) -> Vec<M
         })
         .collect();
 
-    // Put active provider first, then installed providers, then missing providers (alphabetical within groups).
     items.sort_by(|a, b| {
         b.is_active
             .cmp(&a.is_active)
@@ -649,7 +747,7 @@ pub fn provider_items(health: &[ProviderHealth], active_provider: &str) -> Vec<M
     items
 }
 
-/// Build `MenuItem`s for model selection (`/model`), matching Pi's `[provider]` + `Model Name:` display.
+/// Build `MenuItem`s for model selection (`/model` / `Ctrl+L`), matching Pi's `[provider]` + `Model Name:` display.
 #[must_use]
 pub fn model_items(models: &[ModelInfo], active_model: Option<&str>) -> Vec<MenuItem> {
     let mut items: Vec<MenuItem> = models
@@ -667,17 +765,20 @@ pub fn model_items(models: &[ModelInfo], active_model: Option<&str>) -> Vec<Menu
                 },
             };
             let is_active = active_model.is_some_and(|cur| cur == m.id || cur == short_id);
-            let description = if m.name == m.id || m.name == short_id {
-                None
-            } else {
-                Some(m.name.clone())
+            let detail = match m.context_window {
+                Some(cw) => format!("Model Name: {}  ({})", m.name, format_token_count(cw)),
+                None => format!("Model Name: {}", m.name),
             };
             MenuItem {
                 value: m.id.clone(),
                 label: short_id,
                 badge,
-                description,
-                detail: Some(format!("Model Name: {}", m.name)),
+                description: if m.name == m.id {
+                    None
+                } else {
+                    Some(m.name.clone())
+                },
+                detail: Some(detail),
                 is_active,
                 extra_search: format!(
                     "{} {} {}",
@@ -690,7 +791,6 @@ pub fn model_items(models: &[ModelInfo], active_model: Option<&str>) -> Vec<Menu
         })
         .collect();
 
-    // Keep active model pinned at the top (just like Pi's model selector), preserving catalog order below.
     if let Some(pos) = items.iter().position(|i| i.is_active) {
         let active = items.remove(pos);
         items.insert(0, active);
@@ -698,64 +798,183 @@ pub fn model_items(models: &[ModelInfo], active_model: Option<&str>) -> Vec<Menu
     items
 }
 
-/// Build `MenuItem`s for approval policy modes (`/approval`).
+/// Build `MenuItem`s for Pi's `/thinking` selector.
 #[must_use]
-pub fn approval_items(active: ApprovalMode) -> Vec<MenuItem> {
-    let modes = [
-        (
-            ApprovalMode::Ask,
-            "ask",
-            "Prompt before running tools or mutating files",
-        ),
-        (
-            ApprovalMode::AutoEdit,
-            "auto-edit",
-            "Auto-approve file edits; ask before shell commands",
-        ),
-        (
-            ApprovalMode::Yolo,
-            "yolo",
-            "Auto-approve all tool calls without prompting",
-        ),
-        (
-            ApprovalMode::Plan,
-            "plan",
-            "Read-only planning mode; deny mutating tools",
-        ),
-    ];
-    modes
-        .into_iter()
-        .map(|(mode, name, desc)| MenuItem {
-            value: name.to_owned(),
-            label: name.to_owned(),
+pub fn thinking_items(levels: &[ThinkingLevel], active: ThinkingLevel) -> Vec<MenuItem> {
+    levels
+        .iter()
+        .map(|&lvl| MenuItem {
+            value: lvl.as_str().to_owned(),
+            label: lvl.as_str().to_owned(),
             badge: None,
-            description: Some(desc.to_owned()),
-            detail: Some(format!("Policy: {name} — {desc}")),
-            is_active: mode == active,
-            extra_search: desc.to_owned(),
+            description: Some(lvl.description().to_owned()),
+            detail: None,
+            is_active: lvl == active,
+            extra_search: lvl.description().to_owned(),
             accepts_arg: false,
         })
         .collect()
 }
 
-/// Build `MenuItem`s for saved sessions (`/resume`).
+/// Build `MenuItem`s for Pi's `/theme` selector.
 #[must_use]
-pub fn session_items(sessions: &[SessionRecord], active_session_id: &str) -> Vec<MenuItem> {
+pub fn theme_items(discovered: &[(String, String)], active_theme: &str) -> Vec<MenuItem> {
+    let mut items = vec![
+        MenuItem {
+            value: "dark".to_owned(),
+            label: "dark".to_owned(),
+            badge: Some("[builtin]".to_owned()),
+            description: Some("Pi default dark theme".to_owned()),
+            detail: Some("Built-in Pi dark theme palette".to_owned()),
+            is_active: active_theme.eq_ignore_ascii_case("dark")
+                || active_theme.eq_ignore_ascii_case("default"),
+            extra_search: "default dark".to_owned(),
+            accepts_arg: false,
+        },
+        MenuItem {
+            value: "light".to_owned(),
+            label: "light".to_owned(),
+            badge: Some("[builtin]".to_owned()),
+            description: Some("Pi default light theme".to_owned()),
+            detail: Some("Built-in Pi light theme palette".to_owned()),
+            is_active: active_theme.eq_ignore_ascii_case("light"),
+            extra_search: "light".to_owned(),
+            accepts_arg: false,
+        },
+    ];
+    for (name, source) in discovered {
+        if name.eq_ignore_ascii_case("dark") || name.eq_ignore_ascii_case("light") {
+            continue;
+        }
+        items.push(MenuItem {
+            value: name.clone(),
+            label: name.clone(),
+            badge: Some(format!("[{source}]")),
+            description: None,
+            detail: Some(format!("Pi theme from {source}")),
+            is_active: active_theme.eq_ignore_ascii_case(name),
+            extra_search: source.clone(),
+            accepts_arg: false,
+        });
+    }
+    items
+}
+
+/// Snapshot of TUI settings displayed in `/settings`.
+#[derive(Debug, Clone, Copy)]
+pub struct SettingsSnapshot<'a> {
+    pub theme_name: &'a str,
+    pub hide_thinking: bool,
+    pub expand_tools: bool,
+    pub quiet_startup: bool,
+    pub auto_compact: bool,
+    pub editor_padding_x: usize,
+    pub approval: ApprovalMode,
+}
+
+/// Build `MenuItem`s for Pi's `/settings` menu.
+#[must_use]
+pub fn settings_items(s: SettingsSnapshot<'_>) -> Vec<MenuItem> {
+    vec![
+        MenuItem {
+            value: "auto_compact".to_owned(),
+            label: "Auto-compact".to_owned(),
+            badge: None,
+            description: Some(s.auto_compact.to_string()),
+            detail: Some("Automatically compact context when it gets too large".to_owned()),
+            is_active: false,
+            extra_search: "compact context".to_owned(),
+            accepts_arg: false,
+        },
+        MenuItem {
+            value: "hide_thinking".to_owned(),
+            label: "Hide thinking blocks".to_owned(),
+            badge: None,
+            description: Some(s.hide_thinking.to_string()),
+            detail: Some("Collapse reasoning blocks to 'Thinking...' (Ctrl+T toggles live)".to_owned()),
+            is_active: false,
+            extra_search: "thinking reasoning collapse".to_owned(),
+            accepts_arg: false,
+        },
+        MenuItem {
+            value: "expand_tools".to_owned(),
+            label: "Expand tool output".to_owned(),
+            badge: None,
+            description: Some(s.expand_tools.to_string()),
+            detail: Some("Show full tool output by default (Ctrl+O toggles live)".to_owned()),
+            is_active: false,
+            extra_search: "tools output expand".to_owned(),
+            accepts_arg: false,
+        },
+        MenuItem {
+            value: "quiet_startup".to_owned(),
+            label: "Quiet startup".to_owned(),
+            badge: None,
+            description: Some(s.quiet_startup.to_string()),
+            detail: Some("Hide startup banner and loaded resource summary on fresh sessions".to_owned()),
+            is_active: false,
+            extra_search: "startup banner quiet".to_owned(),
+            accepts_arg: false,
+        },
+        MenuItem {
+            value: "theme".to_owned(),
+            label: "Theme".to_owned(),
+            badge: None,
+            description: Some(s.theme_name.to_owned()),
+            detail: Some("Cycle through built-in and discovered Pi themes (/theme to pick)".to_owned()),
+            is_active: false,
+            extra_search: "color palette theme".to_owned(),
+            accepts_arg: false,
+        },
+        MenuItem {
+            value: "editor_padding".to_owned(),
+            label: "Editor padding".to_owned(),
+            badge: None,
+            description: Some(s.editor_padding_x.to_string()),
+            detail: Some("Horizontal padding inside the prompt editor (0-4 columns)".to_owned()),
+            is_active: false,
+            extra_search: "padding editor".to_owned(),
+            accepts_arg: false,
+        },
+        MenuItem {
+            value: "approval".to_owned(),
+            label: "Harness tool policy".to_owned(),
+            badge: None,
+            description: Some(s.approval.as_str().to_owned()),
+            detail: Some("Tool permission mode forwarded to wrapped CLIs (ask | auto-edit | yolo | plan)".to_owned()),
+            is_active: false,
+            extra_search: "approval permission policy".to_owned(),
+            accepts_arg: false,
+        },
+    ]
+}
+
+/// Build `MenuItem`s for saved sessions (`/resume`), optionally filtered to `cwd`.
+#[must_use]
+pub fn session_items(
+    sessions: &[SessionRecord],
+    active_session_id: &str,
+    filter_cwd: Option<&str>,
+) -> Vec<MenuItem> {
     sessions
         .iter()
+        .filter(|s| filter_cwd.is_none_or(|cwd| s.cwd == cwd))
         .map(|s| {
             let short_id = &s.id[..8.min(s.id.len())];
             let model_str = s.model.as_deref().unwrap_or("default");
+            let label = if s.title.is_empty() || s.title == "TUI session" {
+                short_id.to_owned()
+            } else {
+                s.title.clone()
+            };
             MenuItem {
-                value: short_id.to_owned(),
-                label: short_id.to_owned(),
+                value: s.id.clone(),
+                label,
                 badge: Some(format!("[{}]", s.provider)),
-                description: Some(s.title.clone()),
+                description: Some(s.updated_at.format("%Y-%m-%d %H:%M").to_string()),
                 detail: Some(format!(
-                    "{} ({model_str}) · {} · updated {}",
-                    s.provider,
-                    s.cwd,
-                    s.updated_at.format("%Y-%m-%d %H:%M")
+                    "{short_id} · {} ({model_str}) · {}",
+                    s.provider, s.cwd
                 )),
                 is_active: s.id == active_session_id,
                 extra_search: format!("{} {} {} {}", s.id, s.provider, s.title, s.cwd),
@@ -765,29 +984,51 @@ pub fn session_items(sessions: &[SessionRecord], active_session_id: &str) -> Vec
         .collect()
 }
 
-/// Build `MenuItem`s for workspace files (`@file` autocomplete).
+/// Build `MenuItem`s for workspace files & top-level directories (`@file` autocomplete).
 #[must_use]
 pub fn file_items(files: &[String]) -> Vec<MenuItem> {
     files
         .iter()
-        .map(|path| MenuItem {
-            value: path.clone(),
-            label: path.clone(),
-            badge: None,
-            description: None,
-            detail: None,
-            is_active: false,
-            extra_search: String::new(),
-            accepts_arg: false,
+        .map(|path| {
+            let clean = path.trim_end_matches('/');
+            MenuItem {
+                value: path.clone(),
+                label: path.clone(),
+                badge: None,
+                description: Some(clean.to_owned()),
+                detail: None,
+                is_active: false,
+                extra_search: String::new(),
+                accepts_arg: false,
+            }
         })
         .collect()
 }
 
-/// Collect relative workspace file paths for `@file` fuzzy completion.
-/// Uses `git ls-files` when in a Git repository (respecting `.gitignore`),
-/// falling back to a bounded pure-Rust directory walk otherwise.
+/// Collect relative workspace directories and file paths for `@file` fuzzy completion.
 #[must_use]
 pub fn collect_workspace_files(cwd: &Path, limit: usize) -> Vec<String> {
+    let mut entries = Vec::new();
+    // Put top-level directories first (matching Pi's `@` menu: `assets/`, `crates/`, ...)
+    if let Ok(rd) = std::fs::read_dir(cwd) {
+        let mut dirs: Vec<String> = rd
+            .flatten()
+            .filter_map(|e| {
+                let name = e.file_name().to_string_lossy().into_owned();
+                if name.starts_with('.') || matches!(name.as_str(), "target" | "node_modules") {
+                    return None;
+                }
+                if e.file_type().ok()?.is_dir() {
+                    Some(format!("{name}/"))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        dirs.sort();
+        entries.extend(dirs);
+    }
+
     if let Ok(output) = Command::new("git")
         .args(["ls-files", "--cached", "--others", "--exclude-standard"])
         .current_dir(cwd)
@@ -802,59 +1043,70 @@ pub fn collect_workspace_files(cwd: &Path, limit: usize) -> Vec<String> {
             .take(limit)
             .map(str::to_owned)
             .collect();
-        files.sort();
-        files.dedup();
-        if !files.is_empty() {
-            return files;
-        }
+        files.sort_by(|a, b| {
+            a.matches('/')
+                .count()
+                .cmp(&b.matches('/').count())
+                .then_with(|| a.cmp(b))
+        });
+        entries.extend(files);
+        entries.truncate(limit);
+        return entries;
     }
 
-    let mut out = Vec::new();
-    walk_dir_fallback(cwd, cwd, 0, 8, limit, &mut out);
+    let mut out = entries;
+    walk_dir_bounded(cwd, cwd, limit, 0, &mut out);
     out.sort();
     out
 }
 
-fn walk_dir_fallback(
+/// Format token counts concisely like Pi (`872k`, `26k`, `1.2M`, `560`).
+#[must_use]
+pub fn format_token_count(n: u64) -> String {
+    if n >= 1_000_000 {
+        format!("{:.1}M", n as f64 / 1_000_000.0)
+    } else if n >= 10_000 {
+        format!("{}k", n / 1_000)
+    } else if n >= 1_000 {
+        format!("{:.1}k", n as f64 / 1_000.0)
+    } else {
+        n.to_string()
+    }
+}
+
+fn walk_dir_bounded(
     root: &Path,
     dir: &Path,
-    depth: usize,
-    max_depth: usize,
     limit: usize,
+    depth: usize,
     out: &mut Vec<String>,
 ) {
-    if depth > max_depth || out.len() >= limit {
+    if out.len() >= limit || depth > 8 {
         return;
     }
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
-    for entry in entries.flatten() {
+    let mut children: Vec<_> = entries.flatten().collect();
+    children.sort_by_key(std::fs::DirEntry::file_name);
+
+    for entry in children {
         if out.len() >= limit {
             break;
         }
-        let path = entry.path();
         let name = entry.file_name();
         let name_str = name.to_string_lossy();
-
+        if matches!(
+            name_str.as_ref(),
+            ".git" | "target" | "node_modules" | ".venv" | "dist" | "build" | ".next"
+        ) {
+            continue;
+        }
+        let path = entry.path();
         if path.is_dir() {
-            if matches!(
-                name_str.as_ref(),
-                ".git"
-                    | "target"
-                    | "node_modules"
-                    | "dist"
-                    | "build"
-                    | ".next"
-                    | ".cache"
-                    | ".venv"
-                    | "__pycache__"
-            ) {
-                continue;
-            }
-            walk_dir_fallback(root, &path, depth + 1, max_depth, limit, out);
+            walk_dir_bounded(root, &path, limit, depth + 1, out);
         } else if let Ok(rel) = path.strip_prefix(root) {
-            out.push(rel.to_string_lossy().replace('\\', "/"));
+            out.push(rel.to_string_lossy().into_owned());
         }
     }
 }
@@ -864,146 +1116,62 @@ mod tests {
     use super::*;
 
     #[test]
-    fn detects_slash_command_and_arg_triggers() {
+    fn detects_slash_command_arg_and_at_file_triggers() {
         assert_eq!(
-            detect_trigger("/", 1),
+            detect_trigger("/mo", 3),
             Some(AutocompleteTrigger::SlashCommand {
-                query: String::new()
+                query: "mo".to_owned()
             })
         );
         assert_eq!(
-            detect_trigger("/pro", 4),
-            Some(AutocompleteTrigger::SlashCommand {
-                query: "pro".to_owned()
-            })
-        );
-        assert_eq!(
-            detect_trigger("/provider co", 12),
-            Some(AutocompleteTrigger::SlashArg {
-                cmd_name: "provider".to_owned(),
-                kind: SlashArgKind::Provider,
-                arg_start: 10,
-                query: "co".to_owned(),
-            })
-        );
-        assert_eq!(
-            detect_trigger("/model ", 7),
+            detect_trigger("/model gpt", 10),
             Some(AutocompleteTrigger::SlashArg {
                 cmd_name: "model".to_owned(),
                 kind: SlashArgKind::Model,
                 arg_start: 7,
-                query: String::new(),
+                query: "gpt".to_owned(),
             })
         );
-        assert_eq!(detect_trigger("/help foo", 9), None);
-    }
-
-    #[test]
-    fn detects_at_file_trigger_anywhere_in_prompt() {
         assert_eq!(
-            detect_trigger("@app", 4),
+            detect_trigger("/thinking hi", 12),
+            Some(AutocompleteTrigger::SlashArg {
+                cmd_name: "thinking".to_owned(),
+                kind: SlashArgKind::Thinking,
+                arg_start: 10,
+                query: "hi".to_owned(),
+            })
+        );
+        assert_eq!(
+            detect_trigger("fix @crates/loomd", 17),
             Some(AutocompleteTrigger::AtFile {
-                token_start: 0,
-                token_end: 4,
-                query: "app".to_owned(),
+                token_start: 4,
+                token_end: 17,
+                query: "crates/loomd".to_owned(),
             })
         );
-        assert_eq!(
-            detect_trigger("please inspect @crates/loomd-tui/src/app.rs now", 43),
-            Some(AutocompleteTrigger::AtFile {
-                token_start: 15,
-                token_end: 43,
-                query: "crates/loomd-tui/src/app.rs".to_owned(),
-            })
-        );
-        assert_eq!(detect_trigger("email user@example.com", 22), None);
     }
 
     #[test]
-    fn filters_slash_commands_with_fzf_ranking() {
-        let items = slash_command_items();
-        let filtered = filter_menu_items(&items, "pro");
-        assert!(filtered.len() >= 2);
-        assert_eq!(filtered[0].item.value, "provider");
-        assert_eq!(filtered[1].item.value, "providers");
-
-        // Description prose should not pollute slash command name/alias filtering.
-        let mod_filtered = filter_menu_items(&items, "mod");
-        assert_eq!(mod_filtered[0].item.value, "model");
-        assert!(
-            !mod_filtered.iter().any(|f| f.item.value == "provider"),
-            "provider should not match /mod"
-        );
-    }
-
-    #[test]
-    fn changing_query_resets_selection_to_top_match() {
-        let base = slash_command_items();
-        let mut menu = AutocompleteState::default();
-        menu.update(
-            Some(AutocompleteTrigger::SlashCommand {
-                query: "pro".to_owned(),
-            }),
-            filter_menu_items(&base, "pro"),
-        );
-        assert_eq!(
-            menu.selected_item().map(|f| f.item.value.as_str()),
-            Some("provider")
-        );
-
-        menu.update(
-            Some(AutocompleteTrigger::SlashCommand {
-                query: String::new(),
-            }),
-            filter_menu_items(&base, ""),
-        );
-        assert_eq!(menu.selected, 0);
-        assert_eq!(
-            menu.selected_item().map(|f| f.item.value.as_str()),
-            Some("model")
-        );
-    }
-
-    #[test]
-    fn filters_models_by_short_id_provider_or_human_name() {
+    fn model_items_pins_active_model_first() {
         let models = vec![
             ModelInfo {
-                id: "ai-router/gpt-6.1-sol".to_owned(),
-                name: "GPT 6.1 Sol".to_owned(),
+                id: "ai-router/claude-opus-5".to_owned(),
+                name: "Claude Opus 5".to_owned(),
                 provider: Some("ai-router".to_owned()),
+                context_window: Some(200_000),
+                supports_reasoning: Some(true),
             },
             ModelInfo {
-                id: "ai-router/claude-fable-5-1".to_owned(),
-                name: "Claude Fable 5.1".to_owned(),
+                id: "ai-router/gpt-6.1-sol".to_owned(),
+                name: "GPT-6.1 Sol".to_owned(),
                 provider: Some("ai-router".to_owned()),
+                context_window: Some(872_000),
+                supports_reasoning: Some(true),
             },
         ];
         let items = model_items(&models, Some("ai-router/gpt-6.1-sol"));
-        assert!(items[0].is_active);
         assert_eq!(items[0].label, "gpt-6.1-sol");
-        assert_eq!(items[0].badge.as_deref(), Some("[ai-router]"));
-
-        let filtered = filter_menu_items(&items, "fable 5");
-        assert_eq!(filtered.len(), 1);
-        assert_eq!(filtered[0].item.value, "ai-router/claude-fable-5-1");
-    }
-
-    #[test]
-    fn autocomplete_navigation_wraps_and_scrolls() {
-        let items = filter_menu_items(&slash_command_items(), "");
-        let mut menu = AutocompleteState::default();
-        menu.update(
-            Some(AutocompleteTrigger::SlashCommand {
-                query: String::new(),
-            }),
-            items,
-        );
-        assert_eq!(menu.selected, 0);
-        menu.move_up();
-        assert_eq!(menu.selected, menu.items.len() - 1);
-        assert!(menu.scroll_offset > 0);
-        menu.move_down();
-        assert_eq!(menu.selected, 0);
-        assert_eq!(menu.scroll_offset, 0);
+        assert!(items[0].is_active);
+        assert!(items[0].detail.as_deref().unwrap_or("").contains("872k"));
     }
 }

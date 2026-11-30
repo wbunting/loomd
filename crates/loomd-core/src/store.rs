@@ -162,6 +162,15 @@ impl SessionStore {
         Ok(())
     }
 
+    pub fn rename_session(&self, session_id: &str, title: &str) -> Result<()> {
+        let now = Utc::now().to_rfc3339();
+        self.conn.execute(
+            "UPDATE sessions SET title = ?2, updated_at = ?3 WHERE id = ?1",
+            params![session_id, title, now],
+        )?;
+        Ok(())
+    }
+
     pub fn append_message(
         &self,
         session_id: &str,

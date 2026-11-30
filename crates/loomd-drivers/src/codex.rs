@@ -5,8 +5,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use async_trait::async_trait;
 use loomd_core::{
     ApprovalDecision, ApprovalMode, ApprovalOption, ApprovalOptionKind, ApprovalRequest, CoreError,
-    DriverCapabilities, DriverSession, McpServerSpec, ProviderConfig, ProviderDriver, Result,
-    RuntimeEvent, SessionStartOptions, StopReason, ToolCallStatus,
+    DriverCapabilities, DriverSession, McpServerSpec, ModelInfo, ProviderConfig, ProviderDriver,
+    Result, RuntimeEvent, SessionStartOptions, StopReason, ThinkingLevel, ToolCallStatus,
+    UsageStats,
 };
 use serde_json::{Value, json};
 use tokio::io::AsyncBufReadExt;
@@ -27,6 +28,7 @@ pub struct CodexSession {
     thread_id: RwLock<Option<String>>,
     active_turn_id: Arc<RwLock<Option<String>>>,
     current_model: RwLock<Option<String>>,
+    thinking_level: RwLock<Option<ThinkingLevel>>,
     pending_system_context: Mutex<Option<String>>,
     next_id: AtomicU64,
     stdin_tx: mpsc::UnboundedSender<String>,
@@ -181,6 +183,7 @@ impl ProviderDriver for CodexDriver {
             thread_id: RwLock::new(None),
             active_turn_id,
             current_model: RwLock::new(opts.model.clone()),
+            thinking_level: RwLock::new(opts.thinking_level.or(Some(ThinkingLevel::High))),
             pending_system_context: Mutex::new(opts.system_context.clone()),
             next_id: AtomicU64::new(1),
             stdin_tx: spawned.stdin_tx,
@@ -310,6 +313,12 @@ impl DriverSession for CodexSession {
         {
             obj.insert("model".to_owned(), Value::String(model));
         }
+        if let Some(level) = *self.thinking_level.read().await
+            && let Some(effort) = codex_effort_for_thinking(level)
+            && let Some(obj) = params.as_object_mut()
+        {
+            obj.insert("effort".to_owned(), Value::String(effort.to_owned()));
+        }
 
         let res = self.rpc_call("turn/start", params).await?;
         if let Some(turn_id) = res.pointer("/turn/id").and_then(Value::as_str) {
@@ -366,9 +375,117 @@ impl DriverSession for CodexSession {
         Ok(())
     }
 
+    async fn list_models(&self) -> Result<Vec<ModelInfo>> {
+        if let Ok(res) = self.rpc_call("model/list", json!({})).await {
+            let arr = res
+                .get("data")
+                .or_else(|| res.get("models"))
+                .and_then(Value::as_array);
+            if let Some(items) = arr {
+                let mut out = Vec::new();
+                for m in items {
+                    if let Some(id) = m
+                        .get("id")
+                        .or_else(|| m.get("model"))
+                        .and_then(Value::as_str)
+                    {
+                        let name = m
+                            .get("displayName")
+                            .or_else(|| m.get("name"))
+                            .and_then(Value::as_str)
+                            .unwrap_or(id)
+                            .to_owned();
+                        out.push(ModelInfo {
+                            id: id.to_owned(),
+                            name,
+                            provider: Some("openai".to_owned()),
+                            context_window: m
+                                .get("contextWindow")
+                                .or_else(|| m.get("modelContextWindow"))
+                                .and_then(Value::as_u64),
+                            supports_reasoning: Some(true),
+                        });
+                    }
+                }
+                if !out.is_empty() {
+                    return Ok(out);
+                }
+            }
+        }
+        Ok(Vec::new())
+    }
+
+    fn current_thinking_level(&self) -> Option<ThinkingLevel> {
+        self.thinking_level.try_read().ok().and_then(|g| *g)
+    }
+
+    async fn set_thinking_level(&self, level: ThinkingLevel) -> Result<()> {
+        *self.thinking_level.write().await = Some(level);
+        Ok(())
+    }
+
+    async fn available_thinking_levels(&self) -> Result<Vec<ThinkingLevel>> {
+        Ok(vec![
+            ThinkingLevel::Low,
+            ThinkingLevel::Medium,
+            ThinkingLevel::High,
+            ThinkingLevel::Xhigh,
+        ])
+    }
+
+    async fn steer(&self, prompt: &str) -> Result<()> {
+        let tid = self
+            .thread_id
+            .read()
+            .await
+            .clone()
+            .ok_or_else(|| CoreError::Protocol {
+                provider: self.provider_name.clone(),
+                message: "codex thread not initialized".to_owned(),
+            })?;
+        let turn_id = self.active_turn_id.read().await.clone();
+        let mut params = json!({
+            "threadId": tid,
+            "input": [{ "type": "text", "text": prompt }]
+        });
+        if let Some(turn_id) = turn_id
+            && let Some(obj) = params.as_object_mut()
+        {
+            obj.insert("expectedTurnId".to_owned(), Value::String(turn_id));
+        }
+        let _ = self.rpc_call("turn/steer", params).await?;
+        Ok(())
+    }
+
+    async fn compact(&self, _instructions: Option<&str>) -> Result<Option<String>> {
+        let tid = self
+            .thread_id
+            .read()
+            .await
+            .clone()
+            .ok_or_else(|| CoreError::Protocol {
+                provider: self.provider_name.clone(),
+                message: "codex thread not initialized".to_owned(),
+            })?;
+        let _ = self
+            .rpc_call("thread/compact/start", json!({ "threadId": tid }))
+            .await?;
+        Ok(Some("Started Codex thread compaction.".to_owned()))
+    }
+
     async fn close(&self) -> Result<()> {
         shutdown_child(&self.child).await;
         Ok(())
+    }
+}
+
+fn codex_effort_for_thinking(level: ThinkingLevel) -> Option<&'static str> {
+    match level {
+        ThinkingLevel::Off => None,
+        ThinkingLevel::Minimal | ThinkingLevel::Low => Some("low"),
+        ThinkingLevel::Medium => Some("medium"),
+        ThinkingLevel::High => Some("high"),
+        ThinkingLevel::Xhigh | ThinkingLevel::Max => Some("xhigh"),
     }
 }
 
@@ -515,6 +632,29 @@ async fn handle_codex_notification(
                         output,
                     });
                 }
+            }
+        }
+        "thread/tokenUsage/updated" => {
+            if let Some(tu) = params.get("tokenUsage") {
+                let last = tu.get("last").or_else(|| tu.get("total"));
+                let input_tokens = last.and_then(|u| u.get("inputTokens")).and_then(Value::as_u64);
+                let output_tokens = last.and_then(|u| u.get("outputTokens")).and_then(Value::as_u64);
+                let cache_read_tokens = last
+                    .and_then(|u| u.get("cachedInputTokens"))
+                    .and_then(Value::as_u64);
+                let context_tokens = last
+                    .and_then(|u| u.get("totalTokens"))
+                    .and_then(Value::as_u64);
+                let context_window = tu.get("modelContextWindow").and_then(Value::as_u64);
+                let _ = events_tx.send(RuntimeEvent::Usage(UsageStats {
+                    input_tokens,
+                    output_tokens,
+                    cache_read_tokens,
+                    cache_write_tokens: None,
+                    cost_usd: None,
+                    context_tokens,
+                    context_window,
+                }));
             }
         }
         "turn/completed" => {

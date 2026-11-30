@@ -138,6 +138,8 @@ impl DriverSession for MockSession {
             id: format!("{}/default", self.provider),
             name: "Default".to_owned(),
             provider: Some(self.provider.clone()),
+            context_window: None,
+            supports_reasoning: None,
         }])
     }
 

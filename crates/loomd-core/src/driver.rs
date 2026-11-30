@@ -6,8 +6,8 @@ use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
 
-use crate::config::{ApprovalMode, ProviderConfig};
-use crate::error::Result;
+use crate::config::{ApprovalMode, ProviderConfig, ThinkingLevel};
+use crate::error::{CoreError, Result};
 use crate::events::{
     ApprovalDecision, DriverCapabilities, RuntimeEvent, SlashCommandInfo, UiDialogResponse,
 };
@@ -30,6 +30,10 @@ pub struct ModelInfo {
     pub name: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub provider: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_window: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supports_reasoning: Option<bool>,
 }
 
 /// Options supplied when spawning a provider session.
@@ -39,6 +43,7 @@ pub struct SessionStartOptions {
     pub cwd: PathBuf,
     pub approval: ApprovalMode,
     pub model: Option<String>,
+    pub thinking_level: Option<ThinkingLevel>,
     pub resume_native_id: Option<String>,
     /// Additional system-level context (e.g. Pi Agent Skills catalog and tool guidelines)
     /// injected into the underlying harness when supported.
@@ -68,6 +73,7 @@ impl SessionStartOptions {
             cwd,
             approval,
             model,
+            thinking_level: None,
             resume_native_id,
             system_context: None,
             mcp_servers: Vec::new(),
@@ -123,6 +129,51 @@ pub trait DriverSession: Send + Sync {
     /// Return known/advertised models for this session, if available.
     async fn list_models(&self) -> Result<Vec<ModelInfo>> {
         Ok(Vec::new())
+    }
+
+    /// Active thinking/reasoning level reported by the underlying CLI, if available.
+    fn current_thinking_level(&self) -> Option<ThinkingLevel> {
+        None
+    }
+
+    /// Update the thinking/reasoning level for the current session, if supported.
+    async fn set_thinking_level(&self, _level: ThinkingLevel) -> Result<()> {
+        Ok(())
+    }
+
+    /// Return the thinking levels supported by the current model/provider.
+    async fn available_thinking_levels(&self) -> Result<Vec<ThinkingLevel>> {
+        Ok(ThinkingLevel::standard().to_vec())
+    }
+
+    /// Queue a steering message while a turn is currently streaming, if supported natively.
+    async fn steer(&self, _prompt: &str) -> Result<()> {
+        Err(CoreError::Unsupported {
+            provider: self.provider_name().to_owned(),
+            operation: "steer".to_owned(),
+        })
+    }
+
+    /// Queue a follow-up message to run after the active turn finishes, if supported natively.
+    async fn follow_up(&self, _prompt: &str) -> Result<()> {
+        Err(CoreError::Unsupported {
+            provider: self.provider_name().to_owned(),
+            operation: "follow_up".to_owned(),
+        })
+    }
+
+    /// Compact conversation context with optional custom instructions.
+    /// Returns an optional human-readable compaction summary.
+    async fn compact(&self, _instructions: Option<&str>) -> Result<Option<String>> {
+        Err(CoreError::Unsupported {
+            provider: self.provider_name().to_owned(),
+            operation: "compact".to_owned(),
+        })
+    }
+
+    /// Update the display name of the active session on the underlying provider, if supported.
+    async fn set_session_name(&self, _name: &str) -> Result<()> {
+        Ok(())
     }
 
     /// Gracefully shut down the underlying child process.

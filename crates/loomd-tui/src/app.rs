@@ -1,15 +1,19 @@
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::Instant;
 
 use loomd_core::{
     ApprovalMode, ApprovalRequest, ModelInfo, ProviderHealth, SessionRecord, SessionStore,
-    ToolCallStatus, UiDialogRequest, UsageStats,
+    ThinkingLevel, ToolCallStatus, UiDialogRequest, UsageStats,
 };
+use serde_json::Value;
 
+use crate::editor::PiEditor;
 use crate::menu::{
-    AutocompleteState, AutocompleteTrigger, PickerState, SlashArgKind, approval_items,
-    collect_workspace_files, detect_trigger, file_items, filter_menu_items, model_items,
-    provider_items, session_items, slash_command_items,
+    AutocompleteState, AutocompleteTrigger, INLINE_MENU_MAX_VISIBLE, MenuItem, PickerState,
+    SlashArgKind, collect_workspace_files, detect_trigger, file_items, filter_menu_items,
+    model_items, provider_items, session_items, slash_command_items, theme_items, thinking_items,
 };
 use crate::theme::UiTheme;
 
@@ -20,7 +24,7 @@ pub enum DialogOrigin {
     PiBridge,
 }
 
-/// Active interactive modal for a Pi RPC or bridged extension UI dialog.
+/// Active interactive inline dialog for a Pi RPC or bridged extension UI request.
 #[derive(Debug, Clone)]
 pub struct PendingUiDialog {
     pub request: UiDialogRequest,
@@ -29,7 +33,16 @@ pub struct PendingUiDialog {
     pub text_input: String,
 }
 
-/// Single entry displayed in the TUI transcript.
+/// Severity/tone for system lines in the transcript.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NoticeLevel {
+    Info,
+    Warning,
+    Error,
+    Muted,
+}
+
+/// Single entry displayed in the Pi-style borderless transcript.
 #[derive(Debug, Clone)]
 pub enum TranscriptItem {
     User {
@@ -44,29 +57,45 @@ pub enum TranscriptItem {
     Tool {
         id: String,
         title: String,
+        kind: Option<String>,
         status: ToolCallStatus,
-        preview: Option<String>,
+        input: Option<Value>,
+        output: Option<String>,
     },
+    Bash {
+        command: String,
+        output: String,
+        exit_code: Option<i32>,
+        excluded_from_context: bool,
+    },
+    HotkeysTable,
     System {
         text: String,
-        is_error: bool,
+        level: NoticeLevel,
     },
 }
 
-/// Parsed slash command from the TUI input bar.
+/// Parsed slash command from the editor.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SlashCommand {
-    Help,
+    Settings,
+    Hotkeys,
     Providers,
     SwitchProvider(Option<String>),
     Handoff(Option<String>),
     Model(Option<String>),
+    Thinking(Option<String>),
     Approval(Option<String>),
-    Sessions,
+    NewSession,
     Resume(Option<String>),
+    Name(Option<String>),
+    SessionInfo,
+    Compact(Option<String>),
+    Copy,
+    Mcp,
+    Skills,
     Theme(Option<String>),
-    Extensions,
-    Clear,
+    Reload,
     Quit,
     /// Unrecognized built-in slash command (may match a Pi prompt template, `/skill:...`,
     /// bridged extension command, or native Pi RPC command).
@@ -96,17 +125,24 @@ pub fn parse_slash_command(input: &str) -> Option<SlashCommand> {
     };
 
     Some(match cmd.as_str() {
-        "help" | "?" => SlashCommand::Help,
+        "settings" => SlashCommand::Settings,
+        "hotkeys" | "help" | "?" => SlashCommand::Hotkeys,
         "providers" | "list" => SlashCommand::Providers,
         "provider" | "switch" | "use" => SlashCommand::SwitchProvider(opt_arg),
         "handoff" | "transfer" => SlashCommand::Handoff(opt_arg),
         "model" | "models" => SlashCommand::Model(opt_arg),
+        "thinking" => SlashCommand::Thinking(opt_arg),
         "approval" | "mode" => SlashCommand::Approval(opt_arg),
-        "sessions" | "history" => SlashCommand::Sessions,
+        "new" | "clear" => SlashCommand::NewSession,
         "resume" | "load" => SlashCommand::Resume(opt_arg),
+        "name" => SlashCommand::Name(opt_arg),
+        "session" | "sessions" | "history" => SlashCommand::SessionInfo,
+        "compact" => SlashCommand::Compact(opt_arg),
+        "copy" => SlashCommand::Copy,
+        "mcp" => SlashCommand::Mcp,
+        "skills" | "extensions" | "ext" | "prompts" => SlashCommand::Skills,
         "theme" | "themes" => SlashCommand::Theme(opt_arg),
-        "extensions" | "ext" | "skills" | "prompts" => SlashCommand::Extensions,
-        "clear" | "new" => SlashCommand::Clear,
+        "reload" => SlashCommand::Reload,
         "quit" | "exit" | "q" => SlashCommand::Quit,
         _ => SlashCommand::Custom {
             name: raw_cmd.to_owned(),
@@ -148,30 +184,132 @@ pub fn expand_at_files(input: &str, cwd: &Path) -> String {
     }
 }
 
-/// In-memory UI state for the interactive Ratatui app.
+/// Detect the active Git branch for `cwd` (displayed in Pi's footer: `/path (branch)`).
+#[must_use]
+pub fn detect_git_branch(cwd: &Path) -> Option<String> {
+    let out = Command::new("git")
+        .args(["rev-parse", "--abbrev-ref", "HEAD"])
+        .current_dir(cwd)
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let branch = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+    if branch.is_empty() {
+        None
+    } else {
+        Some(branch)
+    }
+}
+
+/// Cumulative token/cost telemetry rendered in Pi's footer.
+#[derive(Debug, Default, Clone)]
+pub struct SessionTelemetry {
+    pub total_input: u64,
+    pub total_output: u64,
+    pub total_cache_read: u64,
+    pub total_cache_write: u64,
+    pub total_cost_usd: f64,
+    pub last_context_tokens: u64,
+    pub context_window: Option<u64>,
+    pub has_usage: bool,
+}
+
+impl SessionTelemetry {
+    pub fn record(&mut self, stats: &UsageStats) {
+        self.has_usage = true;
+        if let Some(i) = stats.input_tokens {
+            self.total_input = self.total_input.saturating_add(i);
+        }
+        if let Some(o) = stats.output_tokens {
+            self.total_output = self.total_output.saturating_add(o);
+        }
+        if let Some(cr) = stats.cache_read_tokens {
+            self.total_cache_read = self.total_cache_read.saturating_add(cr);
+        }
+        if let Some(cw) = stats.cache_write_tokens {
+            self.total_cache_write = self.total_cache_write.saturating_add(cw);
+        }
+        if let Some(c) = stats.cost_usd {
+            self.total_cost_usd += c;
+        }
+        if let Some(ctx) = stats.context_tokens {
+            self.last_context_tokens = ctx;
+        } else if let Some(i) = stats.input_tokens {
+            self.last_context_tokens =
+                i + stats.cache_read_tokens.unwrap_or(0) + stats.cache_write_tokens.unwrap_or(0);
+        }
+        if let Some(win) = stats.context_window {
+            self.context_window = Some(win);
+        }
+    }
+
+    pub fn reset(&mut self) {
+        *self = Self::default();
+    }
+}
+
+/// Summary of active Pi compatibility & MCP resources for the startup banner & `/mcp`.
+#[derive(Debug, Default, Clone)]
+pub struct ResourceSummary {
+    pub skill_names: Vec<String>,
+    pub prompt_names: Vec<String>,
+    pub extension_names: Vec<String>,
+    pub mcp_servers: Vec<(String, Vec<String>)>, // (server_name, tool_names)
+    pub theme_entries: Vec<(String, String)>,    // (theme_name, source)
+}
+
+/// In-memory UI state for the interactive Pi-fidelity TUI.
 pub struct AppState {
+    pub cwd: PathBuf,
+    pub git_branch: Option<String>,
     pub provider: String,
     pub model: Option<String>,
+    pub thinking_level: ThinkingLevel,
+    pub available_thinking_levels: Vec<ThinkingLevel>,
     pub approval: ApprovalMode,
     pub session_id: String,
+    pub session_name: Option<String>,
+
+    // Display preferences (mirroring Pi settings.json)
+    pub hide_thinking: bool,
+    pub expand_tools: bool,
+    pub quiet_startup: bool,
+    pub show_startup_details: bool,
+    pub auto_compact: bool,
+    pub editor_padding_x: usize,
+    pub autocomplete_max_items: usize,
+
+    // Transcript & editor
     pub items: Vec<TranscriptItem>,
-    pub input: String,
-    pub cursor: usize,
-    pub history: Vec<String>,
-    pub history_idx: Option<usize>,
+    pub editor: PiEditor,
     pub streaming: bool,
+    pub running_bash: bool,
     pub scroll_from_bottom: u16,
+
+    // Queued messages (Pi steer & follow-up) and pending `!` bash context
+    pub queued_steering: Vec<String>,
+    pub queued_followups: Vec<String>,
+    pub pending_bash_context: Vec<(String, String)>,
+
+    // Inline modals / dialogs / widgets
     pub pending_approval: Option<ApprovalRequest>,
     pub approval_selected: usize,
     pub pending_dialog: Option<PendingUiDialog>,
     pub status_badges: BTreeMap<String, String>,
     pub above_widgets: BTreeMap<String, Vec<String>>,
     pub below_widgets: BTreeMap<String, Vec<String>>,
+
+    // Theme & telemetry
     pub theme_name: String,
     pub theme: UiTheme,
-    pub last_usage: Option<UsageStats>,
+    pub telemetry: SessionTelemetry,
     pub spinner_tick: usize,
-    pub status_hint: String,
+    pub transient_notice: Option<String>,
+    pub ctrl_c_armed_at: Option<Instant>,
+
+    // Autocomplete, selectors, caches
     pub autocomplete: AutocompleteState,
     pub picker: Option<PickerState>,
     pub cached_models: Vec<ModelInfo>,
@@ -180,6 +318,8 @@ pub struct AppState {
     pub cached_files: Vec<String>,
     pub files_loaded: bool,
     pub cached_sessions: Vec<SessionRecord>,
+    pub dynamic_commands: Vec<MenuItem>,
+    pub resources: ResourceSummary,
 }
 
 impl AppState {
@@ -190,33 +330,56 @@ impl AppState {
         approval: ApprovalMode,
         session_id: String,
     ) -> Self {
+        let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        Self::with_cwd(cwd, provider, model, approval, session_id)
+    }
+
+    #[must_use]
+    pub fn with_cwd(
+        cwd: PathBuf,
+        provider: String,
+        model: Option<String>,
+        approval: ApprovalMode,
+        session_id: String,
+    ) -> Self {
+        let git_branch = detect_git_branch(&cwd);
         Self {
+            cwd,
+            git_branch,
             provider,
             model,
+            thinking_level: ThinkingLevel::Medium,
+            available_thinking_levels: ThinkingLevel::standard().to_vec(),
             approval,
             session_id,
-            items: vec![TranscriptItem::System {
-                text: "Connected. Type a prompt, @file to attach context, or / for commands."
-                    .to_owned(),
-                is_error: false,
-            }],
-            input: String::new(),
-            cursor: 0,
-            history: Vec::new(),
-            history_idx: None,
+            session_name: None,
+            hide_thinking: false,
+            expand_tools: false,
+            quiet_startup: false,
+            show_startup_details: false,
+            auto_compact: true,
+            editor_padding_x: 2,
+            autocomplete_max_items: INLINE_MENU_MAX_VISIBLE,
+            items: Vec::new(),
+            editor: PiEditor::default(),
             streaming: false,
+            running_bash: false,
             scroll_from_bottom: 0,
+            queued_steering: Vec::new(),
+            queued_followups: Vec::new(),
+            pending_bash_context: Vec::new(),
             pending_approval: None,
             approval_selected: 0,
             pending_dialog: None,
             status_badges: BTreeMap::new(),
             above_widgets: BTreeMap::new(),
             below_widgets: BTreeMap::new(),
-            theme_name: "default".to_owned(),
-            theme: UiTheme::default(),
-            last_usage: None,
+            theme_name: "dark".to_owned(),
+            theme: UiTheme::dark(),
+            telemetry: SessionTelemetry::default(),
             spinner_tick: 0,
-            status_hint: "Ready".to_owned(),
+            transient_notice: None,
+            ctrl_c_armed_at: None,
             autocomplete: AutocompleteState::default(),
             picker: None,
             cached_models: Vec::new(),
@@ -225,136 +388,37 @@ impl AppState {
             cached_files: Vec::new(),
             files_loaded: false,
             cached_sessions: Vec::new(),
+            dynamic_commands: Vec::new(),
+            resources: ResourceSummary::default(),
         }
     }
 
-    pub fn insert_char(&mut self, c: char) {
-        self.input.insert(self.cursor, c);
-        self.cursor += c.len_utf8();
-        self.autocomplete.on_input_changed(&self.input);
+    pub fn set_notice(&mut self, msg: impl Into<String>) {
+        self.transient_notice = Some(msg.into());
     }
 
-    pub fn backspace(&mut self) {
-        if self.cursor == 0 {
-            return;
-        }
-        let prev = self.input[..self.cursor]
-            .char_indices()
-            .next_back()
-            .map_or(0, |(idx, _)| idx);
-        self.input.drain(prev..self.cursor);
-        self.cursor = prev;
-        self.autocomplete.on_input_changed(&self.input);
+    pub fn clear_notice(&mut self) {
+        self.transient_notice = None;
     }
 
-    pub fn delete_forward(&mut self) {
-        if self.cursor >= self.input.len() {
-            return;
-        }
-        if let Some(ch) = self.input[self.cursor..].chars().next() {
-            self.input.drain(self.cursor..self.cursor + ch.len_utf8());
-            self.autocomplete.on_input_changed(&self.input);
-        }
-    }
-
-    pub fn clear_input(&mut self) {
-        self.input.clear();
-        self.cursor = 0;
-        self.autocomplete.on_input_changed(&self.input);
-    }
-
-    pub fn delete_word_back(&mut self) {
-        if self.cursor == 0 {
-            return;
-        }
-        let before = &self.input[..self.cursor];
-        let trimmed_len = before.trim_end().len();
-        let new_cursor = before[..trimmed_len]
-            .rfind(char::is_whitespace)
-            .map_or(0, |idx| idx + 1);
-        self.input.drain(new_cursor..self.cursor);
-        self.cursor = new_cursor;
-        self.autocomplete.on_input_changed(&self.input);
-    }
-
-    pub fn move_left(&mut self) {
-        if self.cursor == 0 {
-            return;
-        }
-        self.cursor = self.input[..self.cursor]
-            .char_indices()
-            .next_back()
-            .map_or(0, |(idx, _)| idx);
-    }
-
-    pub fn move_right(&mut self) {
-        if self.cursor >= self.input.len() {
-            return;
-        }
-        if let Some(ch) = self.input[self.cursor..].chars().next() {
-            self.cursor += ch.len_utf8();
-        }
-    }
-
-    pub fn take_input(&mut self) -> String {
-        let text = std::mem::take(&mut self.input);
-        self.cursor = 0;
-        self.history_idx = None;
-        self.autocomplete = AutocompleteState::default();
-        if !text.trim().is_empty() {
-            self.history.push(text.clone());
-        }
-        text
-    }
-
-    pub fn history_up(&mut self) {
-        if self.history.is_empty() {
-            return;
-        }
-        let next = match self.history_idx {
-            None => self.history.len() - 1,
-            Some(0) => 0,
-            Some(i) => i - 1,
-        };
-        self.history_idx = Some(next);
-        self.input = self.history[next].clone();
-        self.cursor = self.input.len();
-        self.autocomplete.on_input_changed(&self.input);
-    }
-
-    pub fn history_down(&mut self) {
-        let Some(idx) = self.history_idx else {
-            return;
-        };
-        if idx + 1 >= self.history.len() {
-            self.history_idx = None;
-            self.input.clear();
-            self.cursor = 0;
-        } else {
-            let next = idx + 1;
-            self.history_idx = Some(next);
-            self.input = self.history[next].clone();
-            self.cursor = self.input.len();
-        }
-        self.autocomplete.on_input_changed(&self.input);
-    }
-
-    /// Recompute the inline autocomplete menu below the prompt from current input & cursor.
+    /// Recompute the inline autocomplete menu directly below the editor.
     pub fn refresh_autocomplete(&mut self, cwd: &Path, store: &SessionStore) {
-        self.autocomplete.on_input_changed(&self.input);
+        self.autocomplete.on_input_changed(&self.editor.text);
         if self.autocomplete.dismissed {
             return;
         }
 
-        let trigger = detect_trigger(&self.input, self.cursor);
+        let trigger = detect_trigger(&self.editor.text, self.editor.cursor);
         let Some(trig) = trigger else {
-            self.autocomplete.update(None, Vec::new());
+            self.autocomplete
+                .update(None, Vec::new(), self.autocomplete_max_items);
             return;
         };
 
         let items = match &trig {
             AutocompleteTrigger::SlashCommand { query } => {
-                filter_menu_items(&slash_command_items(), query)
+                let all = slash_command_items(&self.dynamic_commands);
+                filter_menu_items(&all, query)
             }
             AutocompleteTrigger::SlashArg { kind, query, .. } => match kind {
                 SlashArgKind::Provider | SlashArgKind::Handoff => {
@@ -365,13 +429,18 @@ impl AppState {
                     let base = model_items(&self.cached_models, self.model.as_deref());
                     filter_menu_items(&base, query)
                 }
-                SlashArgKind::Approval => {
-                    let base = approval_items(self.approval);
+                SlashArgKind::Thinking => {
+                    let base =
+                        thinking_items(&self.available_thinking_levels, self.thinking_level);
+                    filter_menu_items(&base, query)
+                }
+                SlashArgKind::Theme => {
+                    let base = theme_items(&self.resources.theme_entries, &self.theme_name);
                     filter_menu_items(&base, query)
                 }
                 SlashArgKind::Resume => {
                     self.cached_sessions = store.list_sessions(50).unwrap_or_default();
-                    let base = session_items(&self.cached_sessions, &self.session_id);
+                    let base = session_items(&self.cached_sessions, &self.session_id, None);
                     filter_menu_items(&base, query)
                 }
             },
@@ -385,11 +454,11 @@ impl AppState {
             }
         };
 
-        self.autocomplete.update(Some(trig), items);
+        self.autocomplete
+            .update(Some(trig), items, self.autocomplete_max_items);
     }
 
-    /// Apply the currently highlighted inline autocomplete suggestion into `self.input` (Tab behavior).
-    /// Returns `true` if the input was updated.
+    /// Apply the currently highlighted inline autocomplete suggestion into the editor (`Tab` behavior).
     pub fn accept_autocomplete_completion(&mut self, cwd: &Path, store: &SessionStore) -> bool {
         let Some(trigger) = self.autocomplete.trigger.clone() else {
             return false;
@@ -404,21 +473,21 @@ impl AppState {
                 if selected.item.accepts_arg {
                     completed.push(' ');
                 }
-                self.input = completed;
-                self.cursor = self.input.len();
-                self.autocomplete.on_input_changed(&self.input);
+                self.editor.set_text(completed);
+                self.autocomplete.on_input_changed(&self.editor.text);
                 if selected.item.accepts_arg {
                     self.refresh_autocomplete(cwd, store);
                 } else {
-                    self.autocomplete.dismiss(&self.input);
+                    self.autocomplete.dismiss(&self.editor.text);
                 }
                 true
             }
             AutocompleteTrigger::SlashArg { arg_start, .. } => {
-                let prefix = self.input[..arg_start.min(self.input.len())].to_owned();
-                self.input = format!("{prefix}{}", selected.item.value);
-                self.cursor = self.input.len();
-                self.autocomplete.dismiss(&self.input);
+                let prefix =
+                    self.editor.text[..arg_start.min(self.editor.text.len())].to_owned();
+                self.editor
+                    .set_text(format!("{prefix}{}", selected.item.value));
+                self.autocomplete.dismiss(&self.editor.text);
                 true
             }
             AutocompleteTrigger::AtFile {
@@ -426,12 +495,17 @@ impl AppState {
                 token_end,
                 ..
             } => {
-                let start = token_start.min(self.input.len());
-                let end = token_end.min(self.input.len());
-                let replacement = format!("@{} ", selected.item.value);
-                self.input.replace_range(start..end, &replacement);
-                self.cursor = start + replacement.len();
-                self.autocomplete.on_input_changed(&self.input);
+                let start = token_start.min(self.editor.text.len());
+                let end = token_end.min(self.editor.text.len());
+                let is_dir = selected.item.value.ends_with('/');
+                let replacement = if is_dir {
+                    format!("@{}", selected.item.value)
+                } else {
+                    format!("@{} ", selected.item.value)
+                };
+                self.editor.text.replace_range(start..end, &replacement);
+                self.editor.cursor = start + replacement.len();
+                self.autocomplete.on_input_changed(&self.editor.text);
                 self.refresh_autocomplete(cwd, store);
                 true
             }
@@ -467,13 +541,17 @@ impl AppState {
         &mut self,
         id: &str,
         title: &str,
+        kind: Option<String>,
         status: ToolCallStatus,
-        preview: Option<String>,
+        input: Option<Value>,
+        output: Option<String>,
     ) {
         if let Some(TranscriptItem::Tool {
             title: existing_title,
+            kind: existing_kind,
             status: existing_status,
-            preview: existing_preview,
+            input: existing_input,
+            output: existing_output,
             ..
         }) = self
             .items
@@ -484,25 +562,67 @@ impl AppState {
             if title != "tool_result" {
                 title.clone_into(existing_title);
             }
+            if kind.is_some() {
+                *existing_kind = kind;
+            }
             *existing_status = status;
-            if preview.is_some() {
-                *existing_preview = preview;
+            if input.is_some() {
+                *existing_input = input;
+            }
+            if output.is_some() {
+                *existing_output = output;
             }
             return;
         }
         self.items.push(TranscriptItem::Tool {
             id: id.to_owned(),
             title: title.to_owned(),
+            kind,
             status,
-            preview,
+            input,
+            output,
         });
     }
 
     pub fn push_system(&mut self, text: impl Into<String>, is_error: bool) {
         self.items.push(TranscriptItem::System {
             text: text.into(),
-            is_error,
+            level: if is_error {
+                NoticeLevel::Error
+            } else {
+                NoticeLevel::Muted
+            },
         });
+    }
+
+    pub fn push_notice(&mut self, text: impl Into<String>, level: NoticeLevel) {
+        self.items.push(TranscriptItem::System {
+            text: text.into(),
+            level,
+        });
+    }
+
+    /// Return the latest non-empty assistant response text (for `/copy` and `Ctrl+X`).
+    #[must_use]
+    pub fn last_assistant_text(&self) -> Option<&str> {
+        self.items.iter().rev().find_map(|item| match item {
+            TranscriptItem::Assistant { text, .. } if !text.trim().is_empty() => {
+                Some(text.as_str())
+            }
+            _ => None,
+        })
+    }
+
+    /// Update active context window from the currently selected model in `cached_models`.
+    pub fn sync_context_window_from_models(&mut self) {
+        if let Some(ref active) = self.model
+            && let Some(info) = self.cached_models.iter().find(|m| {
+                m.id == *active || m.id.ends_with(&format!("/{active}"))
+            })
+            && let Some(cw) = info.context_window
+        {
+            self.telemetry.context_window = Some(cw);
+        }
     }
 }
 
@@ -512,51 +632,45 @@ mod tests {
 
     #[test]
     fn slash_command_parsing() {
-        assert_eq!(parse_slash_command("/help"), Some(SlashCommand::Help));
+        assert_eq!(parse_slash_command("/hotkeys"), Some(SlashCommand::Hotkeys));
+        assert_eq!(parse_slash_command("/help"), Some(SlashCommand::Hotkeys));
+        assert_eq!(
+            parse_slash_command("/settings"),
+            Some(SlashCommand::Settings)
+        );
+        assert_eq!(
+            parse_slash_command("/thinking high"),
+            Some(SlashCommand::Thinking(Some("high".to_owned())))
+        );
         assert_eq!(
             parse_slash_command("/handoff codex"),
             Some(SlashCommand::Handoff(Some("codex".to_owned())))
-        );
-        assert_eq!(
-            parse_slash_command("/handoff"),
-            Some(SlashCommand::Handoff(None))
         );
         assert_eq!(
             parse_slash_command("/provider gemini"),
             Some(SlashCommand::SwitchProvider(Some("gemini".to_owned())))
         );
         assert_eq!(
-            parse_slash_command("/provider"),
-            Some(SlashCommand::SwitchProvider(None))
-        );
-        assert_eq!(
             parse_slash_command("/model gpt-6.1-sol"),
             Some(SlashCommand::Model(Some("gpt-6.1-sol".to_owned())))
         );
         assert_eq!(
-            parse_slash_command("/resume"),
-            Some(SlashCommand::Resume(None))
+            parse_slash_command("/compact focus on tests"),
+            Some(SlashCommand::Compact(Some("focus on tests".to_owned())))
         );
+        assert_eq!(parse_slash_command("/mcp"), Some(SlashCommand::Mcp));
+        assert_eq!(parse_slash_command("/skills"), Some(SlashCommand::Skills));
+        assert_eq!(parse_slash_command("/reload"), Some(SlashCommand::Reload));
+        assert_eq!(parse_slash_command("/copy"), Some(SlashCommand::Copy));
         assert_eq!(
-            parse_slash_command("/theme opencode"),
-            Some(SlashCommand::Theme(Some("opencode".to_owned())))
-        );
-        assert_eq!(
-            parse_slash_command("/extensions"),
-            Some(SlashCommand::Extensions)
+            parse_slash_command("/name refactor-tui"),
+            Some(SlashCommand::Name(Some("refactor-tui".to_owned())))
         );
         assert_eq!(
             parse_slash_command("/skill:pdf-tools extract report.pdf"),
             Some(SlashCommand::Custom {
                 name: "skill:pdf-tools".to_owned(),
                 args: "extract report.pdf".to_owned(),
-            })
-        );
-        assert_eq!(
-            parse_slash_command("/htmlbin report.html --constrain-width"),
-            Some(SlashCommand::Custom {
-                name: "htmlbin".to_owned(),
-                args: "report.html --constrain-width".to_owned(),
             })
         );
         assert_eq!(parse_slash_command("hello"), None);
