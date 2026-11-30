@@ -702,8 +702,15 @@ impl DriverSession for AcpSession {
             // Once a restoration RPC is on the wire it must keep the config gate
             // until its reply, even if the waiting turn has already been stopped.
             let session = self.weak.upgrade().expect("live ACP session");
-            let restore =
-                tokio::spawn(async move { session.reconcile_option_write().await.map(|()| gate) });
+            let restore = tokio::spawn(async move {
+                let result = session.reconcile_option_write().await;
+                // This internal write has no outer setter response. Publish even
+                // on partial failure or Stop: the child may already have changed.
+                session
+                    .config_changes
+                    .send_modify(|n| *n = n.wrapping_add(1));
+                result.map(|()| gate)
+            });
             tokio::select! {biased;_=cancelled.changed()=>return Ok(PromptDispatch::CancelledBeforeSend),res=restore=>res.map_err(|e|CoreError::Config(e.to_string()))??}
         } else {
             gate

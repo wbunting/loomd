@@ -2435,6 +2435,99 @@ async fn blocked_setter_and_same_provider_discovery_allow_cancel_and_close() {
 }
 
 #[tokio::test]
+async fn ranked_prompt_repair_publishes_reply_only_catalog_to_client() {
+    let script = r#"import sys,json
+model='A';effort='high';policy='ask'
+def options():
+    def select(id,value,choices): return {'id':id,'type':'select','currentValue':value,'options':[{'name':v,'value':v} for v in choices]}
+    opts=[select('model',model,['A','B']),select('effort',effort,['low','high']),select('approval',policy,['ask','auto-edit','yolo','plan'])]
+    if model=='B': opts.append(select('b-only','on',['on']))
+    return opts
+for line in sys.stdin:
+    m=json.loads(line);method=m.get('method');p=m.get('params',{});result={}
+    if method=='initialize':result={'protocolVersion':1}
+    elif method=='session/new':result={'sessionId':'child','configOptions':options()}
+    elif method=='session/set_config_option':
+        if p['configId']=='approval':
+            policy=p['value']
+            if policy=='plan':model='B'
+        elif p['configId']=='model':model=p['value'];effort='low'
+        result={'configOptions':options()}
+    elif method=='session/prompt':
+        assert (model,effort,policy)==('A','low','plan');result={'stopReason':'end_turn'}
+    if 'id' in m:print(json.dumps({'id':m['id'],'result':result}),flush=True)
+"#;
+    let mut cfg = Config::default();
+    cfg.pi_compat.enabled = false;
+    cfg.providers.get_mut("agy").unwrap().command =
+        vec!["python3".into(), "-u".into(), "-c".into(), script.into()];
+    cfg.defaults.ranking = vec![loomd_core::config::RankedProvider {
+        provider: "agy".into(),
+        model: Some("A".into()),
+        effort: None,
+    }];
+    let (mut w, sr) = tokio::io::duplex(65536);
+    let (sw, r) = tokio::io::duplex(65536);
+    let mut lines = BufReader::new(r).lines();
+    let server = tokio::spawn(serve_io(
+        sr,
+        sw,
+        cfg,
+        Arc::new(loomd_drivers::DefaultDriverFactory::default()),
+        AcpServerOptions {
+            pinned_provider: Some("auto".into()),
+            default_model: None,
+            approval: ApprovalMode::Ask,
+            cwd: std::env::temp_dir(),
+            ephemeral: true,
+        },
+    ));
+    send_json(&mut w, &json!({"id":1,"method":"session/new","params":{}})).await;
+    let sid = read_json(&mut lines).await["result"]["sessionId"].clone();
+    assert!(sid.is_string());
+    send_json(&mut w,&json!({"id":2,"method":"session/set_config_option","params":{"sessionId":sid,"configId":"approval","value":"plan"}})).await;
+    loop {
+        let msg = read_json(&mut lines).await;
+        if msg["id"] == 2 {
+            let opts = msg["result"]["configOptions"].as_array().unwrap();
+            assert!(opts.iter().any(|o| o["id"] == "b-only"));
+            break;
+        }
+    }
+    send_json(
+        &mut w,
+        &json!({"id":3,"method":"session/prompt","params":{"sessionId":sid,"prompt":"repair"}}),
+    )
+    .await;
+    let (mut finished, mut corrected) = (false, false);
+    while !finished || !corrected {
+        let msg = read_json(&mut lines).await;
+        if msg["id"] == 3 {
+            assert_eq!(msg["result"]["stopReason"], "end_turn");
+            finished = true;
+        }
+        if let Some(opts) = msg
+            .pointer("/params/update/configOptions")
+            .and_then(Value::as_array)
+        {
+            if opts
+                .iter()
+                .any(|o| o["id"] == "effort" && o["currentValue"] == "low")
+            {
+                assert!(!opts.iter().any(|o| o["id"] == "b-only"));
+                assert!(
+                    opts.iter()
+                        .any(|o| o["id"] == "approval" && o["currentValue"] == "plan")
+                );
+                corrected = true;
+            }
+        }
+    }
+    drop(w);
+    server.await.unwrap().unwrap();
+}
+
+#[tokio::test]
 async fn wrapped_approval_reconciliation_publishes_matching_model_choices() {
     let script = r#"
 import json,sys
