@@ -164,6 +164,15 @@ impl SessionStore {
         Ok(())
     }
 
+    /// Unlike a partial runtime update, a catalog snapshot can explicitly clear the model.
+    pub fn set_session_model(&self, session_id: &str, model: Option<&str>) -> Result<()> {
+        self.conn.execute(
+            "UPDATE sessions SET model = ?2, updated_at = ?3 WHERE id = ?1",
+            params![session_id, model, Utc::now().to_rfc3339()],
+        )?;
+        Ok(())
+    }
+
     pub fn set_native_session_id(
         &self,
         session_id: &str,
@@ -533,7 +542,13 @@ mod tests {
             .create_session("History", "codex", Some("gpt-5.4"), "/tmp", None)
             .unwrap();
         store
-            .append_message(&sess.id, "assistant", "hi", "claude", Some("claude-opus-4-6"))
+            .append_message(
+                &sess.id,
+                "assistant",
+                "hi",
+                "claude",
+                Some("claude-opus-4-6"),
+            )
             .unwrap();
 
         let loaded = store.load_provider_models().unwrap();

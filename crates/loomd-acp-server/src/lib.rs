@@ -42,6 +42,20 @@ struct LiveAcpSession {
     config_watcher: Option<tokio::task::JoinHandle<()>>,
 }
 
+impl LiveAcpSession {
+    async fn sync_model(&mut self, sid: &str, store: &Mutex<SessionStore>) -> Result<()> {
+        let current = self.driver.current_model();
+        if self.model != current {
+            store
+                .lock()
+                .await
+                .set_session_model(sid, current.as_deref())?;
+            self.model = current;
+        }
+        Ok(())
+    }
+}
+
 impl Drop for LiveAcpSession {
     fn drop(&mut self) {
         if let Some(task) = self.config_watcher.take() {
@@ -234,6 +248,7 @@ impl ServerState {
         let session = Arc::downgrade(session);
         let config = self.config.clone();
         let sender = self.out_tx.clone();
+        let store = self.store.clone();
         let sid = sid.to_owned();
         let driver = driver.clone();
         Some(tokio::spawn(async move {
@@ -246,7 +261,10 @@ impl ServerState {
                     break;
                 }
                 let models = driver.list_models().await.unwrap_or_default();
-                guard.model = driver.current_model();
+                if let Err(err) = guard.sync_model(&sid, &store).await {
+                    tracing::warn!(%sid, %err, "could not persist wrapped model update");
+                    continue;
+                }
                 let metadata = Self::build_session_metadata(
                     &config,
                     &sid,
@@ -651,17 +669,11 @@ impl ServerState {
                 }
             }
             "model" => {
-                let mut guard = sess_arc.lock().await;
+                let guard = sess_arc.lock().await;
                 if let Err(err) = guard.driver.set_model(string_value).await {
                     self.send_error(id, -32000, err.to_string());
                     return;
                 }
-                guard.model = Some(
-                    guard
-                        .driver
-                        .current_model()
-                        .unwrap_or_else(|| string_value.to_owned()),
-                );
             }
             "approval" => match string_value.parse::<ApprovalMode>() {
                 Ok(mode) => {
@@ -687,7 +699,10 @@ impl ServerState {
         }
 
         let mut guard = sess_arc.lock().await;
-        guard.model = guard.driver.current_model();
+        if let Err(err) = guard.sync_model(sid, &self.store).await {
+            self.send_error(id, -32000, err.to_string());
+            return;
+        }
         let models = guard.driver.list_models().await.unwrap_or_default();
         let meta = Self::build_session_metadata(
             &self.config,
@@ -770,6 +785,8 @@ impl ServerState {
         }
         let _ = old_driver.close().await;
 
+        let mut guard = sess_arc.lock().await;
+        let changes = new_driver.config_option_changes();
         let new_native_id = new_driver.native_session_id();
         let new_model = new_driver
             .current_model()
@@ -781,7 +798,6 @@ impl ServerState {
             new_native_id.as_deref(),
         );
 
-        let mut guard = sess_arc.lock().await;
         guard.provider_name.clone_from(&resolved.provider);
         guard.model = new_model;
         guard.driver = new_driver;
@@ -791,12 +807,7 @@ impl ServerState {
         if let Some(task) = guard.config_watcher.take() {
             task.abort();
         }
-        guard.config_watcher = self.watch_config(
-            sid,
-            &sess_arc,
-            &guard.driver,
-            guard.driver.config_option_changes(),
-        );
+        guard.config_watcher = self.watch_config(sid, &sess_arc, &guard.driver, changes);
         Ok(resolved.provider)
     }
 
@@ -879,15 +890,18 @@ impl ServerState {
             match event {
                 RuntimeEvent::SessionStarted {
                     native_session_id,
-                    model: started_model,
                     ..
                 } => {
-                    let _ = self.store.lock().await.update_session_runtime(
-                        sid,
-                        &provider_name,
-                        started_model.as_deref(),
-                        native_session_id.as_deref(),
-                    );
+                    // This event may have been queued before an idle catalog update or handoff.
+                    let mut live = sess_arc.lock().await;
+                    if Arc::ptr_eq(&live.driver, &driver) {
+                        if let Some(native_id) = native_session_id.as_deref() {
+                            let _ = self.store.lock().await.set_native_session_id(sid, Some(native_id));
+                        }
+                        if let Err(err) = live.sync_model(sid, &self.store).await {
+                            tracing::warn!(%sid, %err, "could not persist current model");
+                        }
+                    }
                 }
                 RuntimeEvent::TextDelta { text } => {
                     assistant_buf.push_str(&text);
@@ -1007,7 +1021,6 @@ impl ServerState {
         }
 
         if provider_name == "auto" {
-            sess_arc.lock().await.model = driver.current_model();
             if stop_reason == StopReason::Error {
                 self.send_error(id, -32000, "auto turn failed".to_owned());
                 return;

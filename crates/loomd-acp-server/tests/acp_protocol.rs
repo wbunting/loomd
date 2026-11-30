@@ -171,6 +171,10 @@ impl DriverSession for MockSession {
     }
 
     async fn set_config_option(&self, id: &str, value: &Value) -> Result<()> {
+        if id == "preset" {
+            *self.model.lock().await = value.as_str().map(str::to_string);
+            return Ok(());
+        }
         assert_eq!(id, "effort");
         *self.effort.lock().await = value.as_str().unwrap().to_owned();
         self.config_changes
@@ -210,6 +214,11 @@ impl DriverFactory for MockFactory {
         mpsc::UnboundedReceiver<RuntimeEvent>,
     )> {
         let (tx, rx) = mpsc::unbounded_channel();
+        let _ = tx.send(RuntimeEvent::SessionStarted {
+            provider: provider_name.into(),
+            model: opts.model.clone(),
+            native_session_id: Some(format!("native-{provider_name}")),
+        });
         let session = Arc::new(MockSession {
             change_on_read: AtomicBool::new(opts.model.as_deref() == Some("change-on-read")),
             provider: provider_name.to_owned(),
@@ -624,6 +633,32 @@ async fn change_during_new_snapshot_is_published_after_response_and_survives_loa
         model(&read_json(&mut lines).await["result"]["configOptions"]),
         "pi/default"
     );
+    // Drain the stale SessionStarted(A) after the idle change to B.
+    let sid = &created["result"]["sessionId"];
+    send_json(&mut w,&json!({"jsonrpc":"2.0","id":3,"method":"session/prompt","params":{"sessionId":sid,"prompt":"hello"}})).await;
+    while read_json(&mut lines).await["id"] != 3 {}
+    for (id, expected) in [(4, "pi/default"), (8, "via-setter")] {
+        send_json(
+            &mut w,
+            &json!({"jsonrpc":"2.0","id":id,"method":"session/close","params":{"sessionId":sid}}),
+        )
+        .await;
+        assert_eq!(read_json(&mut lines).await["id"], id);
+        send_json(
+            &mut w,
+            &json!({"jsonrpc":"2.0","id":id+1,"method":"session/load","params":{"sessionId":sid}}),
+        )
+        .await;
+        let loaded = read_json(&mut lines).await;
+        assert_eq!(model(&loaded["result"]["configOptions"]), expected);
+        if id == 4 {
+            send_json(&mut w,&json!({"jsonrpc":"2.0","id":7,"method":"session/set_config_option","params":{"sessionId":sid,"configId":"preset","value":"via-setter"}})).await;
+            assert_eq!(
+                model(&read_json(&mut lines).await["result"]["configOptions"]),
+                "via-setter"
+            );
+        }
+    }
     drop(w);
     server.await.unwrap().unwrap();
 }

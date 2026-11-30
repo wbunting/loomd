@@ -22,8 +22,11 @@ use crate::process::{shutdown_child, spawn_line_process};
 #[derive(Debug, Default)]
 pub struct AcpDriver;
 
-type RpcPendingMap =
-    Arc<Mutex<Option<HashMap<u64, oneshot::Sender<std::result::Result<Value, String>>>>>>;
+struct PendingRpc {
+    reply: oneshot::Sender<std::result::Result<Value, String>>,
+    requested_model: Option<String>,
+}
+type RpcPendingMap = Arc<Mutex<Option<HashMap<u64, PendingRpc>>>>;
 
 struct PendingApproval {
     rpc_id: Value,
@@ -83,6 +86,14 @@ pub struct AcpSession {
 
 impl AcpSession {
     async fn rpc_call(&self, method: &str, params: Value) -> Result<Value> {
+        self.rpc_with_model(method, params, None).await
+    }
+    async fn rpc_with_model(
+        &self,
+        method: &str,
+        params: Value,
+        model: Option<&str>,
+    ) -> Result<Value> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = oneshot::channel();
         self.pending_rpc
@@ -93,7 +104,13 @@ impl AcpSession {
                 provider: self.provider_name.clone(),
                 detail: "stdout closed".into(),
             })?
-            .insert(id, tx);
+            .insert(
+                id,
+                PendingRpc {
+                    reply: tx,
+                    requested_model: model.map(str::to_owned),
+                },
+            );
 
         let payload = json!({
             "jsonrpc": "2.0",
@@ -203,7 +220,7 @@ impl ProviderDriver for AcpDriver {
                 if has_id && !has_method {
                     // JSON-RPC response to one of our requests
                     if let Some(id) = msg.get("id").and_then(Value::as_u64)
-                        && let Some(tx) = reader_rpc
+                        && let Some(pending) = reader_rpc
                             .lock()
                             .await
                             .as_mut()
@@ -219,9 +236,16 @@ impl ProviderDriver for AcpDriver {
                                 .get("data")
                                 .filter(|v| !v.is_null())
                                 .map_or(err_msg.clone(), |d| format!("{err_msg}: {d}"));
-                            let _ = tx.send(Err(detail));
+                            let _ = pending.reply.send(Err(detail));
                         } else {
-                            let _ = tx.send(Ok(msg.get("result").cloned().unwrap_or(Value::Null)));
+                            let result = msg.get("result").cloned().unwrap_or(Value::Null);
+                            // Confirm on the single reader, before applying any later notification.
+                            if let Some(model) = pending.requested_model
+                                && extract_acp_models(&result).0.is_none()
+                            {
+                                reader_catalog.write().unwrap().confirm_model(&model);
+                            }
+                            let _ = pending.reply.send(Ok(result));
                         }
                     }
                     continue;
@@ -467,7 +491,13 @@ impl DriverSession for AcpSession {
                 provider: self.provider_name.clone(),
                 detail: "stdout closed".into(),
             })?
-            .insert(id, tx);
+            .insert(
+                id,
+                PendingRpc {
+                    reply: tx,
+                    requested_model: None,
+                },
+            );
 
         let effective_prompt = match self.pending_system_context.lock().await.take() {
             Some(ctx) if !ctx.trim().is_empty() => {
@@ -606,31 +636,28 @@ impl DriverSession for AcpSession {
             .unwrap_or_else(|| "model".into());
 
         let res = self
-            .rpc_call(
+            .rpc_with_model(
                 "session/set_config_option",
                 json!({
                     "sessionId": sid,
                     "configId": cfg_id,
                     "value": model
                 }),
+                Some(model),
             )
             .await;
 
-        if let Ok(val) = res {
-            if val.get("models").is_none() && val.get("configOptions").is_none() {
-                self.catalog.write().unwrap().confirm_model(model);
-            }
-        } else {
+        if res.is_err() {
             // Fallback to older ACP `session/set_model` if `set_config_option` is unsupported.
-            self.rpc_call(
+            self.rpc_with_model(
                 "session/set_model",
                 json!({
                     "sessionId": sid,
                     "modelId": model
                 }),
+                Some(model),
             )
             .await?;
-            self.catalog.write().unwrap().confirm_model(model);
         }
         Ok(())
     }
@@ -1278,6 +1305,12 @@ for line in sys.stdin:
         }), flush=True)
     elif method == "session/set_config_option":
         val = params.get("value")
+        if val == "legacy":
+            print(json.dumps({"jsonrpc":"2.0","id":mid,"result":{"models":{"currentModelId":"a","availableModels":[{"modelId":"a"},{"modelId":"b"}]},"configOptions":[]}}),flush=True)
+            continue
+        if val == "b":
+            print(json.dumps({"jsonrpc":"2.0","id":mid,"result":{"configOptions":[{"id":"effort","currentValue":"high"}]}}),flush=True)
+            continue
         print(json.dumps({
             "jsonrpc": "2.0",
             "id": mid,
@@ -1340,6 +1373,14 @@ for line in sys.stdin:
             session.config_options().await.unwrap()[0]["currentValue"],
             "model-a"
         );
+        session
+            .set_config_option("preset", &json!("legacy"))
+            .await
+            .unwrap();
+        assert_eq!(session.current_model().as_deref(), Some("a"));
+        session.set_model("b").await.unwrap();
+        assert_eq!(session.current_model().as_deref(), Some("b"));
+        assert_eq!(session.list_models().await.unwrap().len(), 2);
         let _ = session.close().await;
     }
 }
