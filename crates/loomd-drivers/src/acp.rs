@@ -142,6 +142,32 @@ pub struct AcpSession {
 impl AcpSession {
     // Caller owns config_gate. A preset (or policy reconciliation) can replace
     // the entire catalog; a successful RPC alone does not confirm the model.
+    fn notify_config_change(&self) {
+        self.config_changes.send_modify(|n| *n = n.wrapping_add(1));
+    }
+
+    // A successful wrapped RPC has already applied its reply to the catalog.
+    // If the postcondition fails, the caller gets an error rather than that catalog.
+    async fn finish_wrapped_write(&self, expected_effort: Option<ThinkingLevel>) -> Result<()> {
+        let result = self.reconcile_option_write().await.and_then(|()| {
+            if let Some(level) = expected_effort
+                && self.current_thinking_level() != Some(level)
+            {
+                return Err(CoreError::Protocol {
+                    provider: self.provider_name.clone(),
+                    message: format!(
+                        "ACP did not confirm requested thinking level {}",
+                        level.as_str()
+                    ),
+                });
+            }
+            Ok(())
+        });
+        if result.is_err() {
+            self.notify_config_change();
+        }
+        result
+    }
     async fn reconcile_option_write(&self) -> Result<()> {
         self.reconcile_approval().await?;
         self.restore_model_pin().await
@@ -706,9 +732,7 @@ impl DriverSession for AcpSession {
                 let result = session.reconcile_option_write().await;
                 // This internal write has no outer setter response. Publish even
                 // on partial failure or Stop: the child may already have changed.
-                session
-                    .config_changes
-                    .send_modify(|n| *n = n.wrapping_add(1));
+                session.notify_config_change();
                 result.map(|()| gate)
             });
             tokio::select! {biased;_=cancelled.changed()=>return Ok(PromptDispatch::CancelledBeforeSend),res=restore=>res.map_err(|e|CoreError::Config(e.to_string()))??}
@@ -923,7 +947,7 @@ impl DriverSession for AcpSession {
             }),
         )
         .await?;
-        self.reconcile_option_write().await
+        self.finish_wrapped_write(None).await
     }
 
     async fn list_models(&self) -> Result<Vec<ModelInfo>> {
@@ -953,17 +977,7 @@ impl DriverSession for AcpSession {
         if result.get("configOptions").is_none() {
             self.catalog.write().unwrap().thinking = Some(level);
         }
-        self.reconcile_option_write().await?;
-        if self.current_thinking_level() != Some(level) {
-            return Err(CoreError::Protocol {
-                provider: self.provider_name.clone(),
-                message: format!(
-                    "ACP did not confirm requested thinking level {}",
-                    level.as_str()
-                ),
-            });
-        }
-        Ok(())
+        self.finish_wrapped_write(Some(level)).await
     }
 
     async fn available_thinking_levels(&self) -> Result<Vec<ThinkingLevel>> {

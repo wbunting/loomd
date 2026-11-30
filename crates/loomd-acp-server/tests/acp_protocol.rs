@@ -2435,12 +2435,13 @@ async fn blocked_setter_and_same_provider_discovery_allow_cancel_and_close() {
 }
 
 #[tokio::test]
-async fn ranked_prompt_repair_publishes_reply_only_catalog_to_client() {
+async fn ranked_catalog_published_after_prompt_repair_and_partial_setter_failure() {
     let script = r#"import sys,json
-model='A';effort='high';policy='ask'
+model='A';effort='high';policy='ask';preset='default'
 def options():
     def select(id,value,choices): return {'id':id,'type':'select','currentValue':value,'options':[{'name':v,'value':v} for v in choices]}
     opts=[select('model',model,['A','B']),select('effort',effort,['low','high']),select('approval',policy,['ask','auto-edit','yolo','plan'])]
+    opts.append(select('preset',preset,['default','refuse']))
     if model=='B': opts.append(select('b-only','on',['on']))
     return opts
 for line in sys.stdin:
@@ -2451,7 +2452,8 @@ for line in sys.stdin:
         if p['configId']=='approval':
             policy=p['value']
             if policy=='plan':model='B'
-        elif p['configId']=='model':model=p['value'];effort='low'
+        elif p['configId']=='preset':preset=p['value'];model='B'
+        elif p['configId']=='model' and preset!='refuse':model=p['value'];effort='low'
         result={'configOptions':options()}
     elif method=='session/prompt':
         assert (model,effort,policy)==('A','low','plan');result={'stopReason':'end_turn'}
@@ -2520,6 +2522,33 @@ for line in sys.stdin:
                         .any(|o| o["id"] == "approval" && o["currentValue"] == "plan")
                 );
                 corrected = true;
+            }
+        }
+    }
+    // No prompt, reload, or further setter to refresh the failed write's catalog.
+    send_json(&mut w,&json!({"id":4,"method":"session/set_config_option","params":{"sessionId":sid,"configId":"preset","value":"refuse"}})).await;
+    let (mut failed, mut published) = (false, false);
+    while !failed || !published {
+        let msg = read_json(&mut lines).await;
+        if msg["id"] == 4 {
+            assert!(
+                msg["error"]["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains("ranked model A")
+            );
+            failed = true;
+        }
+        if let Some(opts) = msg
+            .pointer("/params/update/configOptions")
+            .and_then(Value::as_array)
+        {
+            if opts
+                .iter()
+                .any(|o| o["id"] == "preset" && o["currentValue"] == "refuse")
+            {
+                assert!(opts.iter().any(|o| o["id"] == "b-only"));
+                published = true;
             }
         }
     }
