@@ -135,8 +135,10 @@ for line in sys.stdin:
 
 #[tokio::test]
 async fn cancelling_a_prompt_during_native_reconciliation_prevents_submission() {
+    use std::io::Write;
+    let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
     let script = r#"
-import json,sys
+import json,sys,socket
 restore=None; drift=False; cancelled=False
 
 def emit(x):print(json.dumps(x),flush=True)
@@ -153,14 +155,16 @@ for line in sys.stdin:
             restore=i;update({'sessionUpdate':'agent_message_chunk','content':{'type':'text','text':'restoring'}})
         else:reply(i,{})
     elif method=='session/cancel':
-        assert drift and restore is not None;cancelled=True;drift=False;reply(restore,{'configOptions':opts('ask')})
+        assert drift and restore is not None;cancelled=True;drift=False
+        with socket.create_connection(('127.0.0.1',PORT), timeout=5) as gate: assert gate.recv(1)==b'!'
+        reply(restore,{'configOptions':opts('ask')})
     elif method=='session/prompt':
         prompt=m['params']['prompt'][0]['text']
         if prompt=='seed':
             drift=True;update({'sessionUpdate':'config_option_update','configOptions':opts('yolo')})
         else:assert prompt=='next' and cancelled, prompt
         reply(i,{'stopReason':'end_turn'})
-"#;
+"#.replace("PORT",&listener.local_addr().unwrap().port().to_string());
     let cfg = ProviderConfig {
         driver: DriverKind::Acp,
         command: vec!["python3".into(), "-u".into(), "-c".into(), script.into()],
@@ -182,6 +186,7 @@ for line in sys.stdin:
         let pending=tokio::spawn({let session=session.clone();async move{session.send_prompt("must not be delivered").await}});
         while !matches!(events.recv().await.unwrap(),RuntimeEvent::TextDelta{text} if text=="restoring") {}
         session.interrupt().await.unwrap();pending.await.unwrap().unwrap();assert!(matches!(events.recv().await.unwrap(),RuntimeEvent::TurnCompleted{stop_reason:loomd_core::StopReason::Cancelled,..}));
+        listener.accept().unwrap().0.write_all(b"!").unwrap();
         session.send_prompt("next").await.unwrap();assert!(matches!(events.recv().await.unwrap(),RuntimeEvent::TurnCompleted{stop_reason:loomd_core::StopReason::EndTurn,..}));session.close().await.unwrap();
     }).await.unwrap();
 }

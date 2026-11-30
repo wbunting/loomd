@@ -68,6 +68,7 @@ struct LiveAcpSession {
     driver: Arc<dyn DriverSession>,
     events_rx: Arc<Mutex<mpsc::UnboundedReceiver<RuntimeEvent>>>,
     pending_handoff: Option<String>,
+    dispatch_gate: Arc<Mutex<()>>,
     bridge: Option<Arc<PiExtensionBridge>>,
     config_watcher: Option<tokio::task::JoinHandle<()>>,
 }
@@ -627,6 +628,7 @@ impl ServerState {
             driver,
             events_rx: Arc::new(Mutex::new(events_rx)),
             pending_handoff: None,
+            dispatch_gate: Default::default(),
             bridge,
             config_watcher: None,
         }));
@@ -814,6 +816,7 @@ impl ServerState {
             driver,
             events_rx: Arc::new(Mutex::new(events_rx)),
             pending_handoff,
+            dispatch_gate: Default::default(),
             bridge,
             config_watcher: None,
         }));
@@ -1220,6 +1223,7 @@ impl ServerState {
         guard.driver = new_driver;
         guard.events_rx = Arc::new(Mutex::new(new_rx));
         guard.pending_handoff = handoff;
+        guard.dispatch_gate = Default::default();
         // Publish A before allowing the watcher to forward a newer buffered B.
         publish(&meta);
         guard.config_watcher = self.watch_config(sid, &sess_arc, &guard.driver, changes);
@@ -1251,8 +1255,14 @@ impl ServerState {
             None => prompt_text.clone(),
         };
 
+        let dispatch_gate = sess_arc.lock().await.dispatch_gate.clone();
+        let dispatch = dispatch_gate.lock().await;
         let (driver, events_rx, provider_name, model, pending_handoff, bridge) = {
-            let mut guard = sess_arc.lock().await;
+            let guard = sess_arc.lock().await;
+            if !Arc::ptr_eq(&guard.dispatch_gate, &dispatch_gate) {
+                self.send_error(id, -32000, "session changed before dispatch");
+                return;
+            }
             if guard.closed {
                 self.send_error(id, -32002, "session is closing");
                 return;
@@ -1262,7 +1272,7 @@ impl ServerState {
                 Arc::clone(&guard.events_rx),
                 guard.provider_name.clone(),
                 guard.model.clone(),
-                guard.pending_handoff.take(),
+                guard.pending_handoff.clone(),
                 guard.bridge.clone(),
             )
         };
@@ -1296,10 +1306,23 @@ impl ServerState {
             model.as_deref(),
         );
 
-        if let Err(err) = driver.send_prompt(&effective_prompt).await {
-            self.send_error(id, -32000, err.to_string());
-            return;
+        match driver.dispatch_prompt(&effective_prompt).await {
+            Ok(loomd_core::driver::PromptDispatch::Sent) => {
+                let mut guard = sess_arc.lock().await;
+                if Arc::ptr_eq(&guard.driver, &driver) {
+                    guard.pending_handoff = None;
+                }
+            }
+            Ok(loomd_core::driver::PromptDispatch::CancelledBeforeSend) => {
+                self.send_result(id, &json!({"stopReason":"cancelled"}));
+                return;
+            }
+            Err(err) => {
+                self.send_error(id, -32000, err.to_string());
+                return;
+            }
         }
+        drop(dispatch);
 
         let mut assistant_buf = String::new();
         let mut stop_reason = StopReason::EndTurn;

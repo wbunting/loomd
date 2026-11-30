@@ -17,6 +17,8 @@ use tokio::sync::{Mutex, mpsc};
 struct SlowDiscovery {
     approval_staged: tokio::sync::Notify,
     pause_native: AtomicBool,
+    unsent: AtomicBool,
+    stop_unsent: tokio::sync::Notify,
     claude_starts: std::sync::atomic::AtomicUsize,
     claude_closed: AtomicBool,
     pause_next: AtomicBool,
@@ -65,6 +67,18 @@ impl DriverSession for MockSession {
         }
     }
 
+    async fn dispatch_prompt(&self, prompt: &str) -> Result<loomd_core::driver::PromptDispatch> {
+        if prompt.ends_with("cancel during prep")
+            && let Some(sync) = &self.discovery
+        {
+            sync.unsent.store(true, Ordering::SeqCst);
+            sync.entered.notify_one();
+            sync.stop_unsent.notified().await;
+            return Ok(loomd_core::driver::PromptDispatch::CancelledBeforeSend);
+        }
+        self.send_prompt(prompt).await?;
+        Ok(loomd_core::driver::PromptDispatch::Sent)
+    }
     async fn send_prompt(&self, prompt: &str) -> Result<()> {
         if self.stopped.load(Ordering::SeqCst) {
             return Err(loomd_core::CoreError::Config("driver stopped".into()));
@@ -142,6 +156,12 @@ impl DriverSession for MockSession {
         panic!("must not forward to a retiring child");
     }
     async fn interrupt(&self) -> Result<()> {
+        if let Some(sync) = &self.discovery
+            && sync.unsent.swap(false, Ordering::SeqCst)
+        {
+            sync.stop_unsent.notify_one();
+            return Ok(());
+        }
         self.interrupted.store(true, Ordering::SeqCst);
         let _ = self.events_tx.send(RuntimeEvent::TurnCompleted {
             stop_reason: StopReason::Cancelled,
@@ -1081,6 +1101,88 @@ async fn ranked_catalog_read_does_not_block_cancel_or_publish_stale_options() {
             assert!(!opts.iter().any(|o| o["id"] == "effort"));
             break;
         }
+    }
+    drop(w);
+    server.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn switch_handoff_is_consumed_by_first_delivered_prompt_not_cancelled_preparation() {
+    let sync = Arc::new(SlowDiscovery::default());
+    let factory = Arc::new(MockFactory {
+        discovery: Some(sync.clone()),
+        ..Default::default()
+    });
+    let (mut w, sr) = tokio::io::duplex(65536);
+    let (sw, r) = tokio::io::duplex(65536);
+    let mut lines = BufReader::new(r).lines();
+    let mut cfg = Config::default();
+    cfg.pi_compat.enabled = false;
+    let server = tokio::spawn(serve_io(
+        sr,
+        sw,
+        cfg,
+        factory,
+        AcpServerOptions {
+            pinned_provider: Some("codex".into()),
+            default_model: None,
+            approval: ApprovalMode::Ask,
+            cwd: std::env::temp_dir(),
+            ephemeral: true,
+        },
+    ));
+    send_json(&mut w, &json!({"id":1,"method":"session/new","params":{}})).await;
+    let sid = read_json(&mut lines).await["result"]["sessionId"].clone();
+    send_json(&mut w,&json!({"id":2,"method":"session/prompt","params":{"sessionId":sid,"prompt":"previous conversation"}})).await;
+    while read_json(&mut lines).await["id"] != 2 {}
+    send_json(
+        &mut w,
+        &json!({"id":3,"method":"session/set_mode","params":{"sessionId":sid,"modeId":"agy"}}),
+    )
+    .await;
+    loop {
+        let msg = read_json(&mut lines).await;
+        if msg["id"] == 3 {
+            assert!(msg["result"].is_object(), "{msg}");
+            break;
+        }
+        assert_eq!(msg["method"], "session/update");
+    }
+    send_json(&mut w,&json!({"id":4,"method":"session/prompt","params":{"sessionId":sid,"prompt":"cancel during prep"}})).await;
+    tokio::time::timeout(std::time::Duration::from_secs(5), sync.entered.notified())
+        .await
+        .unwrap();
+    send_json(
+        &mut w,
+        &json!({"method":"session/cancel","params":{"sessionId":sid}}),
+    )
+    .await;
+    assert_eq!(
+        read_json(&mut lines).await["result"]["stopReason"],
+        "cancelled"
+    );
+    for id in [5, 6] {
+        send_json(&mut w,&json!({"id":id,"method":"session/prompt","params":{"sessionId":sid,"prompt":"continue"}})).await;
+        let mut body = String::new();
+        loop {
+            let msg = read_json(&mut lines).await;
+            if msg["id"] == id {
+                assert_eq!(msg["result"]["stopReason"], "end_turn");
+                break;
+            }
+            if let Some(text) = msg
+                .pointer("/params/update/content/text")
+                .and_then(Value::as_str)
+            {
+                body.push_str(text);
+            }
+        }
+        assert!(body.contains("[agy] echo:"));
+        assert_eq!(body.contains("previous conversation"), id == 5);
+        assert_eq!(
+            body.matches("</loomd_handoff>").count(),
+            usize::from(id == 5)
+        );
     }
     drop(w);
     server.await.unwrap().unwrap();

@@ -89,6 +89,12 @@ impl SessionStartOptions {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PromptDispatch {
+    Sent,
+    CancelledBeforeSend,
+}
+
 /// Live, stateful session bound to an underlying agent CLI process.
 #[async_trait]
 pub trait DriverSession: Send + Sync + 'static {
@@ -107,6 +113,13 @@ pub trait DriverSession: Send + Sync + 'static {
     /// Send a user prompt turn to the active session.
     /// Events stream asynchronously via the channel returned by `ProviderDriver::start_session`.
     async fn send_prompt(&self, prompt: &str) -> Result<()>;
+
+    /// Report whether the body was delivered. No turn events are emitted for
+    /// CancelledBeforeSend; callers can retain one-shot context and reply directly.
+    async fn dispatch_prompt(&self, prompt: &str) -> Result<PromptDispatch> {
+        self.send_prompt(prompt).await?;
+        Ok(PromptDispatch::Sent)
+    }
 
     /// Request interruption/cancellation of the currently running turn.
     async fn interrupt(&self) -> Result<()>;

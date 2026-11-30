@@ -116,13 +116,16 @@ impl Catalog {
     }
 }
 
+use loomd_core::driver::PromptDispatch;
+
 pub struct AcpSession {
+    weak: std::sync::Weak<Self>,
     provider_name: String,
     approval_mode: Arc<std::sync::RwLock<ApprovalMode>>,
     local_approval_revision: AtomicU64,
-    config_gate: Mutex<()>,
+    config_gate: Arc<Mutex<()>>,
     // Serialize cancel with the final, non-awaiting enqueue to the child.
-    prompt_epoch: std::sync::Mutex<u64>,
+    prompt_epoch: tokio::sync::watch::Sender<u64>,
     session_id: RwLock<Option<String>>,
     catalog: Arc<std::sync::RwLock<Catalog>>,
     config_changes: tokio::sync::watch::Sender<u64>,
@@ -396,12 +399,13 @@ impl ProviderDriver for AcpDriver {
             reader_rpc.lock().await.take();
         });
 
-        let session = Arc::new(AcpSession {
+        let session = Arc::new_cyclic(|weak| AcpSession {
+            weak: weak.clone(),
             provider_name: opts.provider_name.clone(),
             approval_mode,
             local_approval_revision: AtomicU64::new(0),
-            config_gate: Mutex::new(()),
-            prompt_epoch: Default::default(),
+            config_gate: Default::default(),
+            prompt_epoch: tokio::sync::watch::channel(0).0,
             session_id: RwLock::new(None),
             catalog,
             config_changes,
@@ -568,19 +572,33 @@ impl DriverSession for AcpSession {
     }
 
     async fn send_prompt(&self, prompt: &str) -> Result<()> {
-        let epoch = *self.prompt_epoch.lock().unwrap();
-        let _gate = self.config_gate.lock().await;
-        let cancelled = || {
+        if self.dispatch_prompt(prompt).await? == PromptDispatch::CancelledBeforeSend {
             let _ = self.events_tx.send(RuntimeEvent::TurnCompleted {
                 stop_reason: StopReason::Cancelled,
                 usage: None,
             });
-            Ok(())
-        };
-        if *self.prompt_epoch.lock().unwrap() != epoch {
-            return cancelled();
         }
-        let reconciled = self.reconcile_approval().await;
+        Ok(())
+    }
+    async fn dispatch_prompt(&self, prompt: &str) -> Result<PromptDispatch> {
+        let mut cancelled = self.prompt_epoch.subscribe();
+        let epoch = *cancelled.borrow_and_update();
+        let gate = tokio::select! {biased; _=cancelled.changed()=>return Ok(PromptDispatch::CancelledBeforeSend),g=self.config_gate.clone().lock_owned()=>g};
+        let conflict = self
+            .catalog
+            .read()
+            .unwrap()
+            .approval_conflicts(*self.approval_mode.read().unwrap());
+        let _gate = if conflict {
+            // Once a restoration RPC is on the wire it must keep the config gate
+            // until its reply, even if the waiting turn has already been stopped.
+            let session = self.weak.upgrade().expect("live ACP session");
+            let restore =
+                tokio::spawn(async move { session.reconcile_approval().await.map(|()| gate) });
+            tokio::select! {biased;_=cancelled.changed()=>return Ok(PromptDispatch::CancelledBeforeSend),res=restore=>res.map_err(|e|CoreError::Config(e.to_string()))??}
+        } else {
+            gate
+        };
         let sid = self
             .session_id
             .read()
@@ -597,11 +615,10 @@ impl DriverSession for AcpSession {
         {
             // If cancel wins, leave both context and RPC table untouched. Otherwise
             // interrupt must enqueue its notification after this prompt.
-            let generation = self.prompt_epoch.lock().unwrap();
+            let generation = self.prompt_epoch.borrow();
             if *generation != epoch {
-                return cancelled();
+                return Ok(PromptDispatch::CancelledBeforeSend);
             }
-            reconciled?;
             let catalog = self.catalog.read().unwrap();
             if catalog.approval_conflicts(*self.approval_mode.read().unwrap()) {
                 return Err(CoreError::Protocol {
@@ -677,17 +694,19 @@ impl DriverSession for AcpSession {
             }
         });
 
-        Ok(())
+        Ok(PromptDispatch::Sent)
     }
 
     async fn interrupt(&self) -> Result<()> {
         let sid = self.session_id.read().await.clone();
-        let mut epoch = self.prompt_epoch.lock().unwrap();
-        *epoch = epoch.wrapping_add(1);
-        if let Some(sid) = sid {
-            self.rpc_notify("session/cancel", &json!({ "sessionId": sid }))?;
-        }
-        Ok(())
+        let mut result = Ok(());
+        self.prompt_epoch.send_modify(|epoch| {
+            *epoch = epoch.wrapping_add(1);
+            if let Some(sid) = sid {
+                result = self.rpc_notify("session/cancel", &json!({"sessionId":sid}));
+            }
+        });
+        result
     }
 
     async fn respond_approval(&self, request_id: &str, decision: ApprovalDecision) -> Result<()> {
