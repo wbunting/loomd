@@ -15,6 +15,8 @@ use tokio::sync::{Mutex, mpsc};
 
 #[derive(Default)]
 struct SlowDiscovery {
+    approval_staged: tokio::sync::Notify,
+    pause_native: AtomicBool,
     claude_starts: std::sync::atomic::AtomicUsize,
     claude_closed: AtomicBool,
     pause_next: AtomicBool,
@@ -25,6 +27,7 @@ struct SlowDiscovery {
     allow_close: tokio::sync::Notify,
 }
 struct MockSession {
+    child_yolo: AtomicBool,
     stopped: AtomicBool,
     discovery: Option<Arc<SlowDiscovery>>,
     provider: String,
@@ -85,7 +88,13 @@ impl DriverSession for MockSession {
         if self.provider == "codex" && (prompt == "failover" || prompt == "hold discovery") {
             return Err(loomd_core::CoreError::Config("quota exhausted".into()));
         }
-        if prompt_owned.trim() == "NEED_APPROVAL" {
+        let probe = prompt_owned.contains("probe actual policy");
+        if probe && self.child_yolo.load(Ordering::SeqCst) {
+            return self
+                .respond_approval("probe", ApprovalDecision::AllowOnce { option_id: None })
+                .await;
+        }
+        if probe || prompt_owned.trim() == "NEED_APPROVAL" {
             let _ = tx.send(RuntimeEvent::ToolCall {
                 id: "tc-1".to_owned(),
                 title: "bash".to_owned(),
@@ -169,7 +178,27 @@ impl DriverSession for MockSession {
         Ok(())
     }
 
+    fn prepare_approval_write(
+        self: Arc<Self>,
+        mode: ApprovalMode,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send>> {
+        if mode == ApprovalMode::Ask
+            && let Some(sync) = &self.discovery
+        {
+            sync.approval_staged.notify_one();
+        }
+        Box::pin(async move { self.set_approval_mode(mode).await })
+    }
     async fn set_approval_mode(&self, mode: ApprovalMode) -> Result<()> {
+        if mode == ApprovalMode::Yolo
+            && let Some(sync) = &self.discovery
+            && sync.pause_native.swap(false, Ordering::SeqCst)
+        {
+            sync.entered.notify_one();
+            sync.release.notified().await;
+        }
+        self.child_yolo
+            .store(mode == ApprovalMode::Yolo, Ordering::SeqCst);
         if mode == ApprovalMode::Plan {
             return Err(loomd_core::CoreError::Config("mock rejected policy".into()));
         }
@@ -331,6 +360,7 @@ impl DriverFactory for MockFactory {
             sync.claude_starts.fetch_add(1, Ordering::SeqCst);
         }
         let session = Arc::new(MockSession {
+            child_yolo: AtomicBool::new(opts.approval == ApprovalMode::Yolo),
             stopped: Default::default(),
             discovery: self.discovery.clone(),
             change_on_read: AtomicBool::new(opts.model.as_deref() == Some("change-on-read")),
@@ -1054,6 +1084,126 @@ async fn ranked_catalog_read_does_not_block_cancel_or_publish_stale_options() {
     }
     drop(w);
     server.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn queued_native_approval_writes_run_in_order() {
+    let sync = Arc::new(SlowDiscovery::default());
+    let factory = Arc::new(MockFactory {
+        discovery: Some(sync.clone()),
+        ..Default::default()
+    });
+    let (mut w, sr) = tokio::io::duplex(65536);
+    let (sw, r) = tokio::io::duplex(65536);
+    let mut lines = BufReader::new(r).lines();
+    let mut cfg = Config::default();
+    cfg.pi_compat.enabled = false;
+    let server = tokio::spawn(serve_io(
+        sr,
+        sw,
+        cfg,
+        factory.clone(),
+        AcpServerOptions {
+            pinned_provider: Some("codex".into()),
+            default_model: None,
+            approval: ApprovalMode::Ask,
+            cwd: std::env::temp_dir(),
+            ephemeral: true,
+        },
+    ));
+    send_json(&mut w, &json!({"id":1,"method":"session/new","params":{}})).await;
+    let sid = read_json(&mut lines).await["result"]["sessionId"].clone();
+    sync.pause_native.store(true, Ordering::SeqCst);
+    for (id, mode, barrier) in [
+        (2, "yolo", &sync.entered),
+        (3, "ask", &sync.approval_staged),
+    ] {
+        send_json(&mut w,&json!({"id":id,"method":"session/set_config_option","params":{"sessionId":sid,"configId":"approval","value":mode}})).await;
+        tokio::time::timeout(std::time::Duration::from_secs(5), barrier.notified())
+            .await
+            .unwrap();
+    }
+    sync.release.notify_one();
+    let mut found = false;
+    for _ in 0..2 {
+        let response = read_json(&mut lines).await;
+        if response["id"] == 3 {
+            assert!(
+                response["result"]["configOptions"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|o| o["id"] == "approval" && o["currentValue"] == "ask")
+            );
+            found = true;
+        }
+    }
+    assert!(found);
+    assert!(!factory.approved.load(Ordering::SeqCst));
+    drop(w);
+    server.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn staged_ranked_approval_cannot_commit_after_failover() {
+    let factory: Arc<dyn DriverFactory> = Arc::new(MockFactory::default());
+    let mut cfg = Config::default();
+    cfg.pi_compat.enabled = false;
+    cfg.defaults.ranking = ["codex", "claude"]
+        .map(|p| loomd_core::config::RankedProvider {
+            provider: p.into(),
+            model: None,
+            effort: None,
+        })
+        .to_vec();
+    let cwd = std::env::temp_dir();
+    let opts = SessionStartOptions::new("auto".into(), cwd.clone(), ApprovalMode::Yolo, None, None);
+    let registry = loomd_pi_compat::PiCompatRegistry::load(&cfg.pi_compat, &cwd);
+    let started = loomd_drivers::start_selected(&cfg, &factory, &registry, opts)
+        .await
+        .unwrap();
+    let session = started.driver;
+    let mut events = started.events;
+    let stale = session.clone().prepare_approval_write(ApprovalMode::Ask);
+    session.send_prompt("failover").await.unwrap();
+    while !matches!(
+        events.recv().await.unwrap(),
+        RuntimeEvent::TurnCompleted { .. }
+    ) {}
+    assert!(session.current_model().unwrap().starts_with("claude:"));
+    assert!(
+        stale
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("target changed")
+    );
+    for ask in [false, true] {
+        if ask {
+            session
+                .clone()
+                .prepare_approval_write(ApprovalMode::Ask)
+                .await
+                .unwrap();
+        }
+        session.send_prompt("probe actual policy").await.unwrap();
+        let mut referred = false;
+        loop {
+            match events.recv().await.unwrap() {
+                RuntimeEvent::ApprovalRequested(req) => {
+                    referred = true;
+                    session
+                        .respond_approval(&req.request_id, ApprovalDecision::Cancel)
+                        .await
+                        .unwrap();
+                }
+                RuntimeEvent::TurnCompleted { .. } => break,
+                _ => {}
+            }
+        }
+        assert_eq!(referred, ask);
+    }
+    session.close().await.unwrap();
 }
 
 #[tokio::test]

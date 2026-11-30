@@ -57,6 +57,7 @@ struct LiveAcpSession {
     // Invalidate reads staged before an outer setter, even when its response
     // is the only source of a new wrapped catalog (no driver notification).
     config_revision: u64,
+    local_approval_revision: u64,
     config_writes: Arc<Mutex<()>>,
     candidate: Arc<Mutex<Candidate>>,
     stop_preparing: tokio::sync::watch::Sender<bool>,
@@ -618,6 +619,7 @@ impl ServerState {
             config_writes: Default::default(),
             candidate: Default::default(),
             stop_preparing: tokio::sync::watch::channel(false).0,
+            local_approval_revision: 0,
             provider_name: requested_provider,
             cwd,
             approval: self.opts.approval,
@@ -804,6 +806,7 @@ impl ServerState {
             config_writes: Default::default(),
             candidate: Default::default(),
             stop_preparing: tokio::sync::watch::channel(false).0,
+            local_approval_revision: 0,
             provider_name: record.provider,
             cwd,
             approval: self.opts.approval,
@@ -908,7 +911,7 @@ impl ServerState {
         } else {
             None
         };
-        let (driver, writes, revision, mut native_write) = {
+        let (driver, writes, revision, local_revision, mut native_write) = {
             let mut guard = sess_arc.lock().await;
             if guard.closed {
                 self.send_error(id, -32002, "session closed");
@@ -917,6 +920,7 @@ impl ServerState {
             if let Some(mode) = approval {
                 if !guard.closed && guard.driver.set_local_approval(mode) {
                     guard.approval = mode;
+                    guard.local_approval_revision = guard.local_approval_revision.wrapping_add(1);
                     guard.config_revision = guard.config_revision.wrapping_add(1);
                     let revision = guard.config_revision;
                     let driver = guard.driver.clone();
@@ -936,6 +940,7 @@ impl ServerState {
                 guard.driver.clone(),
                 guard.config_writes.clone(),
                 guard.config_revision,
+                guard.local_approval_revision,
                 approval.map(|m| guard.driver.clone().prepare_approval_write(m)),
             )
         };
@@ -955,7 +960,8 @@ impl ServerState {
             let guard = sess_arc.lock().await;
             if guard.closed
                 || !Arc::ptr_eq(&guard.driver, &driver)
-                || ((target.is_some() || approval.is_some()) && guard.config_revision != revision)
+                || (target.is_some() && guard.config_revision != revision)
+                || (approval.is_some() && guard.local_approval_revision != local_revision)
             {
                 self.send_error(id, -32000, "session changed during option validation");
                 return;
@@ -985,7 +991,7 @@ impl ServerState {
                 return;
             }
             if let Some(mode) = approval {
-                if guard.config_revision != revision {
+                if guard.local_approval_revision != local_revision {
                     self.send_error(id, -32000, "approval write superseded");
                     return;
                 }

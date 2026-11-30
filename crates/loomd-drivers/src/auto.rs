@@ -187,20 +187,32 @@ struct AutoSession {
 
 type ApprovalWrite = std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send>>;
 impl AutoSession {
-    fn stage_approval(&self, mode: ApprovalMode) -> (u64, Result<ApprovalWrite>) {
-        let policy = self.approval_mode.read().unwrap();
+    fn stage_approval(&self, mode: ApprovalMode) -> (u64, Result<(Child, ApprovalWrite)>) {
+        let active = self.active.child.read().unwrap();
+        let _policy = self.approval_mode.read().unwrap();
         let revision = self.local_approval_revision.load(Ordering::Relaxed);
-        let child = self.child().map(|c| c.prepare_approval_write(mode));
-        drop(policy);
-        (revision, child)
+        let staged = active
+            .as_ref()
+            .map(|child| (child.clone(), child.clone().prepare_approval_write(mode)))
+            .ok_or_else(|| error("no active provider"));
+        (revision, staged)
     }
     async fn finish_approval(
         &self,
         mode: ApprovalMode,
         revision: u64,
-        write: ApprovalWrite,
+        (child, write): (Child, ApprovalWrite),
     ) -> Result<()> {
         write.await?;
+        // Commit before retirement (so the replacement inherits this policy),
+        // or reject the write. Never update the chain on a retired child's word.
+        let active = self.active.child.read().unwrap();
+        if !active
+            .as_ref()
+            .is_some_and(|current| Arc::ptr_eq(&child, current))
+        {
+            return Err(error("ranked approval target changed"));
+        }
         let mut policy = self.approval_mode.write().unwrap();
         if self.local_approval_revision.load(Ordering::Relaxed) != revision {
             return Err(error("approval write superseded"));
