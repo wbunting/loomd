@@ -92,6 +92,10 @@ for line in sys.stdin:
         elif method == 'session/set_config_option':
             if params['configId'] == 'preset':
                 assert policy == 'yolo'
+                if params['value'] == 'grouped':
+                    groups = [{'group': name, 'options': [{'value': v} for v in choices]} for name, choices in [('interactive', ['ask', 'auto-edit']), ('other', ['yolo', 'plan'])]]
+                    emit({'id': mid, 'result': {'configOptions': [{'id': 'approval', 'type': 'select', 'options': groups}]}})
+                    continue
                 native_approval = False
                 emit({'id': mid, 'result': {'configOptions': []}})
                 continue
@@ -153,7 +157,17 @@ async fn exercise(kind: &str, initial: ApprovalMode, resume: bool) {
         finish_turn(&session, &mut events, mode).await;
     }
     if kind == "acp" {
-        // The preset removes native approval while the local policy is still yolo.
+        // Regrouping still requires the native downgrade: the subprocess rejects
+        // this prompt unless it has received approval=ask after the refresh.
+        session
+            .set_config_option("preset", &serde_json::json!("grouped"))
+            .await
+            .unwrap();
+        session.set_approval_mode(ApprovalMode::Ask).await.unwrap();
+        session.send_prompt("ask").await.unwrap();
+        finish_turn(&session, &mut events, ApprovalMode::Ask).await;
+        session.set_approval_mode(ApprovalMode::Yolo).await.unwrap();
+        // Removing the selector instead requires local enforcement.
         session
             .set_config_option("preset", &serde_json::json!("local-only"))
             .await

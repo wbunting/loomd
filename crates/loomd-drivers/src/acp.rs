@@ -51,12 +51,20 @@ struct Catalog {
 
 impl Catalog {
     fn supports_native_approval(&self) -> bool {
+        fn has_choice(entries: &[Value], mode: &str) -> bool {
+            entries
+                .iter()
+                .any(|entry| match entry["options"].as_array() {
+                    Some(group) => has_choice(group, mode),
+                    None => entry["value"].as_str() == Some(mode),
+                })
+        }
         self.options.iter().any(|option| {
             option["id"] == "approval"
                 && option["options"].as_array().is_some_and(|values| {
                     ["ask", "auto-edit", "yolo", "plan"]
                         .iter()
-                        .all(|mode| values.iter().any(|v| v["value"] == *mode))
+                        .all(|mode| has_choice(values, mode))
                 })
         })
     }
