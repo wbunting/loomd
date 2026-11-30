@@ -13,7 +13,13 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::{Mutex, mpsc};
 
+#[derive(Default)]
+struct SlowDiscovery {
+    entered: tokio::sync::Notify,
+    release: tokio::sync::Notify,
+}
 struct MockSession {
+    discovery: Option<Arc<SlowDiscovery>>,
     provider: String,
     model: Mutex<Option<String>>,
     effort: Mutex<String>,
@@ -109,6 +115,10 @@ impl DriverSession for MockSession {
 
     async fn interrupt(&self) -> Result<()> {
         self.interrupted.store(true, Ordering::SeqCst);
+        let _ = self.events_tx.send(RuntimeEvent::TurnCompleted {
+            stop_reason: StopReason::Cancelled,
+            usage: None,
+        });
         Ok(())
     }
 
@@ -159,6 +169,18 @@ impl DriverSession for MockSession {
     }
 
     async fn config_options(&self) -> Result<Vec<Value>> {
+        if self.provider == "claude"
+            && let Some(sync) = &self.discovery
+        {
+            let mut effort = self.effort.lock().await;
+            if effort.as_str() == "low" {
+                sync.entered.notify_one();
+                sync.release.notified().await;
+                *effort = "high".into();
+                self.config_changes.send_modify(|n| *n += 1);
+                return Ok(vec![json!({"id":"effort","currentValue":"low"})]);
+            }
+        }
         if self.provider == "gemini" {
             return Err(loomd_core::CoreError::Config("catalog unavailable".into()));
         }
@@ -208,7 +230,9 @@ impl DriverSession for MockSession {
     }
 }
 
+#[derive(Default)]
 struct MockFactory {
+    discovery: Option<Arc<SlowDiscovery>>,
     fallback_on_next_setter_resume: AtomicBool,
     approved: Arc<AtomicBool>,
     interrupted: Arc<AtomicBool>,
@@ -232,6 +256,7 @@ impl DriverFactory for MockFactory {
             native_session_id: Some(format!("native-{provider_name}")),
         });
         let session = Arc::new(MockSession {
+            discovery: self.discovery.clone(),
             change_on_read: AtomicBool::new(opts.model.as_deref() == Some("change-on-read")),
             provider: provider_name.to_owned(),
             model: Mutex::new(
@@ -281,6 +306,7 @@ async fn acp_server_full_protocol_permissions_and_handoff() {
     let approved = Arc::new(AtomicBool::new(false));
     let interrupted = Arc::new(AtomicBool::new(false));
     let factory: Arc<dyn DriverFactory> = Arc::new(MockFactory {
+        discovery: None,
         fallback_on_next_setter_resume: Default::default(),
         approved: Arc::clone(&approved),
         interrupted: Arc::clone(&interrupted),
@@ -579,6 +605,7 @@ async fn acp_server_full_protocol_permissions_and_handoff() {
         },
     ];
     let factory = Arc::new(MockFactory {
+        discovery: None,
         fallback_on_next_setter_resume: Default::default(),
         approved,
         interrupted,
@@ -707,6 +734,78 @@ async fn acp_server_full_protocol_permissions_and_handoff() {
     std::fs::remove_file(db).unwrap();
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn handoff_discovery_allows_cancel_then_publishes_snapshot_before_watch() {
+    for mode_api in [true, false] {
+        let sync = Arc::new(SlowDiscovery::default());
+        let factory = Arc::new(MockFactory {
+            discovery: Some(sync.clone()),
+            ..Default::default()
+        });
+        let (mut w, sr) = tokio::io::duplex(65536);
+        let (sw, r) = tokio::io::duplex(65536);
+        let mut lines = BufReader::new(r).lines();
+        let mut cfg = Config::default();
+        cfg.pi_compat.enabled = false;
+        let server = tokio::spawn(serve_io(
+            sr,
+            sw,
+            cfg,
+            factory,
+            AcpServerOptions {
+                pinned_provider: Some("pi".into()),
+                default_model: None,
+                approval: ApprovalMode::Ask,
+                cwd: std::env::temp_dir(),
+                ephemeral: true,
+            },
+        ));
+        send_json(
+            &mut w,
+            &json!({"id":1,"method":"session/new","params":{"cwd":"/tmp"}}),
+        )
+        .await;
+        let sid = read_json(&mut lines).await["result"]["sessionId"].clone();
+        send_json(&mut w,&json!({"id":2,"method":"session/prompt","params":{"sessionId":sid,"prompt":"wait for cancel"}})).await;
+        while read_json(&mut lines).await["params"]["update"]["content"]["text"] != "waiting" {}
+        let req = if mode_api {
+            json!({"id":3,"method":"session/set_mode","params":{"sessionId":sid,"modeId":"claude"}})
+        } else {
+            json!({"id":3,"method":"session/set_config_option","params":{"sessionId":sid,"configId":"provider","value":"claude"}})
+        };
+        send_json(&mut w, &req).await;
+        tokio::time::timeout(std::time::Duration::from_secs(5), sync.entered.notified())
+            .await
+            .unwrap();
+        send_json(
+            &mut w,
+            &json!({"method":"session/cancel","params":{"sessionId":sid}}),
+        )
+        .await;
+        let cancelled = read_json(&mut lines).await;
+        assert_eq!(cancelled["result"]["stopReason"], "cancelled");
+        sync.release.notify_one();
+        let mut states = Vec::new();
+        let mut acknowledged = false;
+        while states.len() < 2 || !acknowledged {
+            let msg = read_json(&mut lines).await;
+            acknowledged |= msg["id"] == 3 && msg["error"].is_null();
+            if let Some(opts) = msg
+                .pointer("/result/configOptions")
+                .or_else(|| msg.pointer("/params/update/configOptions"))
+                .and_then(Value::as_array)
+            {
+                states.push(
+                    opts.iter().find(|o| o["id"] == "effort").unwrap()["currentValue"].clone(),
+                );
+            }
+        }
+        assert_eq!(states, vec![json!("low"), json!("high")]);
+        drop(w);
+        server.await.unwrap().unwrap();
+    }
+}
+
 #[tokio::test]
 async fn pi_without_effort_query_still_exposes_models_on_new_and_cold_load() {
     let (mut w, sr) = tokio::io::duplex(65536);
@@ -775,6 +874,7 @@ async fn change_during_new_snapshot_is_published_after_response_and_survives_loa
         sw,
         cfg,
         Arc::new(MockFactory {
+            discovery: None,
             fallback_on_next_setter_resume: AtomicBool::new(true),
             approved: Default::default(),
             interrupted: Default::default(),

@@ -662,19 +662,11 @@ impl ServerState {
             self.send_error(id, -32602, "missing modeId");
             return;
         };
-        let meta = match self.switch_session_provider(sid, mode_id).await {
-            Ok(meta) => meta,
-            Err(msg) => {
-                self.send_error(id, -32000, msg);
-                return;
-            }
-        };
-        self.send_session_update(sid,&json!({"sessionUpdate":"current_mode_update","currentModeId":meta["modes"]["currentModeId"]}));
-        self.send_session_update(
-            sid,
-            &json!({"sessionUpdate":"config_option_update","configOptions":meta["configOptions"]}),
-        );
-        self.send_result(id, &json!({}));
+        if let Err(msg) = self.switch_session_provider(sid, mode_id, |meta| {
+            self.send_session_update(sid,&json!({"sessionUpdate":"current_mode_update","currentModeId":meta["modes"]["currentModeId"]}));
+            self.send_session_update(sid,&json!({"sessionUpdate":"config_option_update","configOptions":meta["configOptions"]}));
+            self.send_result(id, &json!({}));
+        }).await { self.send_error(id,-32000,msg); }
     }
 
     async fn handle_set_config_option(&self, id: &Value, params: &Value) {
@@ -703,11 +695,13 @@ impl ServerState {
 
         match config_id {
             "provider" => {
-                match self.switch_session_provider(sid, string_value).await {
-                    Ok(meta) => {
-                        self.send_result(id, &json!({"configOptions":meta["configOptions"]}))
-                    }
-                    Err(msg) => self.send_error(id, -32000, msg),
+                if let Err(msg) = self
+                    .switch_session_provider(sid, string_value, |meta| {
+                        self.send_result(id, &json!({"configOptions":meta["configOptions"]}));
+                    })
+                    .await
+                {
+                    self.send_error(id, -32000, msg);
                 }
                 return;
             }
@@ -775,7 +769,8 @@ impl ServerState {
         &self,
         sid: &str,
         target_provider: &str,
-    ) -> std::result::Result<Value, String> {
+        publish: impl FnOnce(&Value) + Send,
+    ) -> std::result::Result<(), String> {
         let resolved = self
             .config
             .parse_provider_target(target_provider)
@@ -790,7 +785,8 @@ impl ServerState {
             .cloned()
             .ok_or_else(|| format!("session not found: {sid}"))?;
 
-        let mut guard = sess_arc.lock().await;
+        let guard = sess_arc.lock().await;
+        let original = guard.driver.clone();
         let approval = guard.approval;
         let provider = resolved.provider.as_str();
         let snapshot = |driver: Arc<dyn DriverSession>, fallback: Option<String>| async move {
@@ -815,11 +811,12 @@ impl ServerState {
             && resolved.model.is_none()
             && resolved.effort.is_none()
         {
-            return snapshot(guard.driver.clone(), guard.model.clone())
-                .await
-                .map(|(_, meta)| meta);
+            let (_, meta) = snapshot(original, guard.model.clone()).await?;
+            publish(&meta);
+            return Ok(());
         }
         let cwd = guard.cwd.clone();
+        drop(guard); // Starting/discovering an external provider must not block cancel.
         let handoff = self
             .store
             .lock()
@@ -847,6 +844,17 @@ impl ServerState {
         let changes = new_driver.config_option_changes();
         let prepared = async {
             let (model, meta) = snapshot(new_driver.clone(), resolved.model.clone()).await?;
+            // Order with close/load and concurrent switches. Never install into a
+            // detached session, or a session whose policy changed during discovery.
+            let sessions = self.sessions.lock().await;
+            if !sessions.get(sid).is_some_and(|s| Arc::ptr_eq(s, &sess_arc)) {
+                return Err("session closed during provider switch".to_owned());
+            }
+            let guard = sess_arc.lock().await;
+            drop(sessions);
+            if !Arc::ptr_eq(&guard.driver, &original) || guard.approval != approval {
+                return Err("session changed during provider switch".to_owned());
+            }
             self.store
                 .lock()
                 .await
@@ -857,11 +865,11 @@ impl ServerState {
                     new_driver.native_session_id().as_deref(),
                 )
                 .map_err(|e| e.to_string())?;
-            Ok::<_, String>((model, meta))
+            Ok((guard, model, meta))
         }
         .await;
-        let (new_model, meta) = match prepared {
-            Ok(pair) => pair,
+        let (mut guard, model, meta) = match prepared {
+            Ok(tuple) => tuple,
             Err(err) => {
                 if let Some(b) = new_bridge {
                     b.shutdown().await;
@@ -870,15 +878,24 @@ impl ServerState {
                 return Err(err);
             }
         };
-        guard.shutdown().await;
-        guard.provider_name.clone_from(&resolved.provider);
-        guard.model = new_model;
+        if let Some(task) = guard.config_watcher.take() {
+            task.abort();
+        }
+        let old_bridge = std::mem::replace(&mut guard.bridge, new_bridge);
+        guard.provider_name = resolved.provider;
+        guard.model = model;
         guard.driver = new_driver;
         guard.events_rx = Arc::new(Mutex::new(new_rx));
         guard.pending_handoff = handoff;
-        guard.bridge = new_bridge;
+        // Publish A before allowing the watcher to forward a newer buffered B.
+        publish(&meta);
         guard.config_watcher = self.watch_config(sid, &sess_arc, &guard.driver, changes);
-        Ok(meta)
+        drop(guard);
+        if let Some(b) = old_bridge {
+            b.shutdown().await;
+        }
+        let _ = original.close().await;
+        Ok(())
     }
 
     async fn handle_session_prompt(&self, id: &Value, params: &Value) {
