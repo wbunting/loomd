@@ -260,18 +260,10 @@ impl ServerState {
         let driver = driver.clone();
         Some(tokio::spawn(async move {
             while changes.changed().await.is_ok() {
-                let Some(session) = session.upgrade() else {
-                    break;
-                };
-                let mut guard = session.lock().await;
-                if !Arc::ptr_eq(&guard.driver, &driver) {
-                    break;
-                }
+                // Provider RPCs can stall. Never hold the live-session lock (or a
+                // strong session reference) while discovering capabilities.
+                let generation = *changes.borrow_and_update();
                 let models = driver.list_models().await.unwrap_or_default();
-                if let Err(err) = guard.sync_model(&sid, &store).await {
-                    tracing::warn!(%sid, %err, "could not persist wrapped model update");
-                    continue;
-                }
                 let options = match driver.config_options().await {
                     Ok(opts) => opts,
                     Err(err) => {
@@ -279,6 +271,27 @@ impl ServerState {
                         continue;
                     }
                 };
+                let Some(live) = session.upgrade() else {
+                    break;
+                };
+                let mut guard = live.lock().await;
+                if !Arc::ptr_eq(&guard.driver, &driver) || guard.config_watcher.is_none() {
+                    break;
+                }
+                let db = store.lock().await;
+                // Recheck after the last await; persist and publish one generation.
+                if *changes.borrow() != generation {
+                    continue;
+                }
+                let current = driver.current_model();
+                if guard.model != current {
+                    if let Err(err) = db.set_session_model(&sid, current.as_deref()) {
+                        tracing::warn!(%sid,%err,"could not persist wrapped model update");
+                        continue;
+                    }
+                    guard.model = current;
+                }
+                drop(db);
                 let metadata = Self::build_session_metadata(
                     &config,
                     &sid,

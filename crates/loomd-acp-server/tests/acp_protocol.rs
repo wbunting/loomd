@@ -72,7 +72,13 @@ impl DriverSession for MockSession {
             });
             return Ok(());
         }
-        if self.provider == "codex" && prompt == "failover" {
+        if self.provider == "claude"
+            && self.discovery.is_some()
+            && prompt.contains("hold discovery")
+        {
+            return Ok(());
+        }
+        if self.provider == "codex" && (prompt == "failover" || prompt == "hold discovery") {
             return Err(loomd_core::CoreError::Config("quota exhausted".into()));
         }
         if prompt_owned.trim() == "NEED_APPROVAL" {
@@ -119,6 +125,9 @@ impl DriverSession for MockSession {
         Ok(())
     }
 
+    async fn follow_up(&self, _: &str) -> Result<()> {
+        panic!("must not forward to a retiring child");
+    }
     async fn interrupt(&self) -> Result<()> {
         self.interrupted.store(true, Ordering::SeqCst);
         let _ = self.events_tx.send(RuntimeEvent::TurnCompleted {
@@ -865,6 +874,114 @@ async fn handoff_discovery_allows_cancel_then_publishes_snapshot_before_watch() 
 }
 
 #[tokio::test]
+async fn ranked_catalog_read_does_not_block_cancel_or_publish_stale_options() {
+    let sync = Arc::new(SlowDiscovery::default());
+    let factory = Arc::new(MockFactory {
+        discovery: Some(sync.clone()),
+        ..Default::default()
+    });
+    let (mut w, sr) = tokio::io::duplex(65536);
+    let (sw, r) = tokio::io::duplex(65536);
+    let mut lines = BufReader::new(r).lines();
+    let mut cfg = Config::default();
+    cfg.pi_compat.enabled = false;
+    cfg.defaults.ranking = ["codex", "claude"]
+        .map(|p| loomd_core::config::RankedProvider {
+            provider: p.into(),
+            model: None,
+            effort: None,
+        })
+        .to_vec();
+    let server = tokio::spawn(serve_io(
+        sr,
+        sw,
+        cfg,
+        factory,
+        AcpServerOptions {
+            pinned_provider: Some("auto".into()),
+            default_model: None,
+            approval: ApprovalMode::Ask,
+            cwd: std::env::temp_dir(),
+            ephemeral: true,
+        },
+    ));
+    send_json(&mut w, &json!({"id":1,"method":"session/new","params":{}})).await;
+    let sid = read_json(&mut lines).await["result"]["sessionId"].clone();
+    send_json(&mut w,&json!({"id":2,"method":"session/prompt","params":{"sessionId":sid,"prompt":"hold discovery"}})).await;
+    tokio::time::timeout(std::time::Duration::from_secs(5), sync.entered.notified())
+        .await
+        .unwrap();
+    send_json(
+        &mut w,
+        &json!({"method":"session/cancel","params":{"sessionId":sid}}),
+    )
+    .await;
+    loop {
+        let msg = read_json(&mut lines).await;
+        if msg["id"] == 2 {
+            assert_eq!(msg["result"]["stopReason"], "cancelled");
+            break;
+        }
+    }
+    sync.release.notify_one();
+    loop {
+        let msg = read_json(&mut lines).await;
+        if let Some(opts) = msg
+            .pointer("/params/update/configOptions")
+            .and_then(Value::as_array)
+        {
+            assert!(!opts.iter().any(|o| o["id"] == "effort"));
+            break;
+        }
+    }
+    drop(w);
+    server.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn retiring_ranked_child_is_unavailable_to_follow_up() {
+    let sync = Arc::new(SlowDiscovery::default());
+    let factory: Arc<dyn DriverFactory> = Arc::new(MockFactory {
+        discovery: Some(sync.clone()),
+        ..Default::default()
+    });
+    let mut cfg = Config::default();
+    cfg.pi_compat.enabled = false;
+    cfg.defaults.ranking = vec![loomd_core::config::RankedProvider {
+        provider: "codex".into(),
+        model: Some("pause-on-retire".into()),
+        effort: None,
+    }];
+    let cwd = std::env::temp_dir();
+    let opts = SessionStartOptions::new("auto".into(), cwd.clone(), ApprovalMode::Ask, None, None);
+    let registry = loomd_pi_compat::PiCompatRegistry::load(&cfg.pi_compat, &cwd);
+    let started = loomd_drivers::start_selected(&cfg, &factory, &registry, opts)
+        .await
+        .unwrap();
+    let session = started.driver;
+    let mut events = started.events;
+    session.send_prompt("failover").await.unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(5), sync.closing.notified())
+        .await
+        .unwrap();
+    assert!(session.follow_up("must not be delegated").await.is_err());
+    sync.allow_close.notify_one();
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            if matches!(
+                events.recv().await.unwrap(),
+                RuntimeEvent::TurnCompleted { .. }
+            ) {
+                break;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    session.close().await.unwrap();
+}
+
+#[tokio::test]
 async fn cancelling_a_pending_failover_can_start_another_ranked_turn() {
     let sync = Arc::new(SlowDiscovery::default());
     let factory = Arc::new(MockFactory {
@@ -1023,8 +1140,21 @@ async fn failed_handoffs_report_ranked_close_errors_and_recover_from_store_error
                 assert!(echoed);
                 break;
             }
-            let error = read_json(&mut lines).await;
-            assert_eq!(error["id"], 2);
+            let error = loop {
+                let msg = read_json(&mut lines).await;
+                if msg["id"] == 2 {
+                    break msg;
+                }
+                // A retiring ranked child is unpublished even if shutdown fails.
+                assert!(
+                    ranked
+                        && msg["params"]["update"]["configOptions"]
+                            .as_array()
+                            .is_some_and(|opts| opts
+                                .iter()
+                                .any(|o| o["id"] == "provider" && o["currentValue"] == "auto"))
+                );
+            };
             assert!(
                 error["error"]["message"]
                     .as_str()

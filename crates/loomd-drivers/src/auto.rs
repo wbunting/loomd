@@ -454,9 +454,12 @@ pub(crate) async fn start(
 
 async fn retire(active: &Active, child: &mut Option<RankedChild>) -> Result<()> {
     if let Some((driver, events)) = child.as_mut() {
-        drop(events.take());
+        if events.is_some() {
+            // Keep a private handle for cleanup, but no longer delegate calls to it.
+            active.replace(None);
+            drop(events.take());
+        }
         driver.close().await?;
-        active.replace(None);
         *child = None;
     }
     Ok(())
