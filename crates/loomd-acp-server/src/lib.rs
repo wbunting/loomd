@@ -487,9 +487,11 @@ impl ServerState {
                 }
             }
             "session/cancel" => {
-                if let Some(sid) = params.get("sessionId").and_then(Value::as_str)
-                    && let Some(sess) = self.sessions.lock().await.get(sid).cloned()
-                {
+                let Some(sid) = params.get("sessionId").and_then(Value::as_str) else {
+                    return;
+                };
+                let session = { self.sessions.lock().await.get(sid).cloned() };
+                if let Some(sess) = session {
                     let driver = {
                         let live = sess.lock().await;
                         live.cancel_preparation

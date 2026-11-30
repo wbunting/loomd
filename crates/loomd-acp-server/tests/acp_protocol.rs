@@ -19,6 +19,9 @@ struct SlowDiscovery {
     turn_ack: tokio::sync::Notify,
     approval_staged: tokio::sync::Notify,
     pause_native: AtomicBool,
+    pause_interrupt: AtomicBool,
+    interrupt_started: tokio::sync::Notify,
+    interrupt_reply: tokio::sync::Notify,
     pause_effort_confirmation: AtomicBool,
     unsent: AtomicBool,
     stop_unsent: tokio::sync::Notify,
@@ -172,6 +175,13 @@ impl DriverSession for MockSession {
         panic!("must not forward to a retiring child");
     }
     async fn interrupt(&self) -> Result<()> {
+        if let Some(sync) = &self.discovery
+            && sync.pause_interrupt.swap(false, Ordering::SeqCst)
+        {
+            sync.interrupt_started.notify_one();
+            sync.interrupt_reply.notified().await;
+            return Ok(());
+        }
         if let Some(sync) = &self.discovery
             && sync.unsent.swap(false, Ordering::SeqCst)
         {
@@ -972,6 +982,90 @@ async fn handoff_discovery_allows_cancel_then_publishes_snapshot_before_watch() 
         drop(w);
         server.await.unwrap().unwrap();
     }
+}
+
+#[tokio::test]
+async fn stalled_interrupt_does_not_hold_the_session_registry() {
+    let sync = Arc::new(SlowDiscovery::default());
+    let factory = Arc::new(MockFactory {
+        discovery: Some(sync.clone()),
+        ..Default::default()
+    });
+    let (mut w, sr) = tokio::io::duplex(65536);
+    let (sw, r) = tokio::io::duplex(65536);
+    let mut lines = BufReader::new(r).lines();
+    let mut cfg = Config::default();
+    cfg.pi_compat.enabled = false;
+    let server = tokio::spawn(serve_io(
+        sr,
+        sw,
+        cfg,
+        factory,
+        AcpServerOptions {
+            pinned_provider: Some("pi".into()),
+            default_model: None,
+            approval: ApprovalMode::Ask,
+            cwd: std::env::temp_dir(),
+            ephemeral: true,
+        },
+    ));
+    send_json(&mut w, &json!({"id":1,"method":"session/new","params":{}})).await;
+    let sid = read_json(&mut lines).await["result"]["sessionId"].clone();
+    send_json(
+        &mut w,
+        &json!({"id":2,"method":"session/new","params":{"_meta":{"provider":"codex"}}}),
+    )
+    .await;
+    let other = read_json(&mut lines).await["result"]["sessionId"].clone();
+    send_json(&mut w,&json!({"id":3,"method":"session/prompt","params":{"sessionId":sid,"prompt":"wait for cancel"}})).await;
+    while read_json(&mut lines).await["params"]["update"]["content"]["text"] != "waiting" {}
+    send_json(
+        &mut w,
+        &json!({"id":4,"method":"session/set_mode","params":{"sessionId":sid,"modeId":"claude"}}),
+    )
+    .await;
+    let deadline = std::time::Duration::from_secs(5);
+    tokio::time::timeout(deadline, sync.entered.notified())
+        .await
+        .unwrap();
+    sync.pause_interrupt.store(true, Ordering::SeqCst);
+    send_json(
+        &mut w,
+        &json!({"method":"session/cancel","params":{"sessionId":sid}}),
+    )
+    .await;
+    tokio::time::timeout(deadline, sync.interrupt_started.notified())
+        .await
+        .unwrap();
+    send_json(&mut w,&json!({"id":5,"method":"session/prompt","params":{"sessionId":other,"prompt":"independent"}})).await;
+    loop {
+        let msg = read_json(&mut lines).await;
+        if msg["id"] == 5 {
+            assert_eq!(msg["result"]["stopReason"], "end_turn");
+            break;
+        }
+    }
+    sync.release.notify_one();
+    tokio::time::timeout(deadline, sync.closing.notified())
+        .await
+        .expect("switch reached original shutdown before abort reply");
+    sync.allow_close.notify_one();
+    let mut switched = false;
+    let mut cancelled = false;
+    while !switched || !cancelled {
+        let msg = read_json(&mut lines).await;
+        if msg["id"] == 4 {
+            assert!(msg["result"].is_object(), "{msg}");
+            switched = true;
+        }
+        if msg["id"] == 3 {
+            assert_eq!(msg["result"]["stopReason"], "cancelled");
+            cancelled = true;
+        }
+    }
+    sync.interrupt_reply.notify_one();
+    drop(w);
+    server.await.unwrap().unwrap();
 }
 
 #[tokio::test]
