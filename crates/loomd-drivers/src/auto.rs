@@ -19,6 +19,8 @@ type CloseReply = oneshot::Sender<std::result::Result<(), String>>;
 
 type Child = Arc<dyn DriverSession>;
 type Events = mpsc::UnboundedReceiver<RuntimeEvent>;
+// Retirement drops the event stream immediately; only the driver survives a close retry.
+type RankedChild = (Child, Option<Events>);
 /// A subscription belongs to the ranked session, not to its current child.
 struct Active {
     child: RwLock<Option<Child>>,
@@ -371,9 +373,8 @@ pub(crate) async fn start(
         stopped: stopped.clone(),
     };
     tokio::spawn(async move {
-        let mut child = Some(initial);
+        let mut child = Some((initial.0, Some(initial.1)));
         let mut history = String::new();
-        let mut retiring = false;
         let mut reply = loop {
             let prompt = tokio::select! { biased; req = closing.recv() => break req, p = requests.recv() => match p {Some(p)=>p,None=>break None} };
             // A new user turn can retry a previously exhausted ranking, but a
@@ -385,7 +386,7 @@ pub(crate) async fn start(
             let outcome = tokio::select! { biased;
                 req = closing.recv() => break req,
                 _ = cancelled.changed() => Ok((StopReason::Cancelled,None)),
-                res = run_turn(&mut chain, &active, &mut child, &history, &prompt, &mut work, &mut retiring) => res,
+                res = run_turn(&mut chain, &active, &mut child, &history, &prompt, &mut work) => res,
             };
             let (mut reason, usage) = outcome.unwrap_or_else(|e| {
                 let _ = chain.tx.send(RuntimeEvent::Error {
@@ -401,7 +402,6 @@ pub(crate) async fn start(
                     message: err.to_string(),
                     fatal: true,
                 });
-                retiring = true;
                 reason = StopReason::Error;
             }
             append_tail(&mut history, "\nUser: ");
@@ -409,6 +409,7 @@ pub(crate) async fn start(
             append_tail(&mut history, "\nAssistant: ");
             append_tail(&mut history, &work);
             cancelled.borrow_and_update();
+            let retiring = child.as_ref().is_some_and(|(_, events)| events.is_none());
             if retiring {
                 requests.close();
             }
@@ -451,8 +452,9 @@ pub(crate) async fn start(
     Ok((Arc::new(session), rx))
 }
 
-async fn retire(active: &Active, child: &mut Option<(Child, Events)>) -> Result<()> {
-    if let Some((driver, _)) = child.as_ref() {
+async fn retire(active: &Active, child: &mut Option<RankedChild>) -> Result<()> {
+    if let Some((driver, events)) = child.as_mut() {
+        drop(events.take());
         driver.close().await?;
         active.replace(None);
         *child = None;
@@ -464,17 +466,16 @@ type Outcome = (StopReason, Option<loomd_core::UsageStats>);
 async fn run_turn(
     chain: &mut Chain,
     active: &Active,
-    child: &mut Option<(Child, Events)>,
+    child: &mut Option<RankedChild>,
     history: &str,
     prompt: &str,
     work: &mut String,
-    retiring: &mut bool,
 ) -> Result<Outcome> {
     loop {
         let body = if child.is_none() {
             let pair = chain.open().await?;
             active.replace(Some(pair.0.clone()));
-            *child = Some(pair);
+            *child = Some((pair.0, Some(pair.1)));
             format!(
                 "<loomd_handoff>\nPrior conversation:\n{history}\nPartial work on the current request:\n{work}\n</loomd_handoff>\nContinue the request below. Verify the workspace and tool effects before acting; do not repeat completed actions.\n\n{prompt}"
             )
@@ -482,6 +483,9 @@ async fn run_turn(
             prompt.to_owned()
         };
         let (driver, events) = child.as_mut().unwrap();
+        let events = events
+            .as_mut()
+            .ok_or_else(|| error("ranked child is retiring"))?;
         let provider = driver.provider_name().to_owned();
         // Antigravity ACP can deliver the quota rejection as an ordinary
         // message chunk followed by a *successful* end_turn (no RPC error).
@@ -556,9 +560,7 @@ async fn run_turn(
                 let _ = chain.tx.send(event);
             },
         };
-        *retiring = true;
         retire(active, child).await?;
-        *retiring = false;
         chain.index += 1;
         if chain.index == chain.config.defaults.ranking.len() {
             return Err(error(format!(

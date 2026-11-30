@@ -232,6 +232,10 @@ impl DriverSession for MockSession {
     async fn close(&self) -> Result<()> {
         let mut model = self.model.lock().await;
         if model.as_deref() == Some("cannot-stop") {
+            assert!(
+                self.events_tx.is_closed(),
+                "retired child can still queue late events"
+            );
             *model = Some("now-stoppable".into());
             let _ = self.events_tx.send(RuntimeEvent::TextDelta {
                 text: "late abandoned text".into(),
@@ -241,6 +245,12 @@ impl DriverSession for MockSession {
                 usage: None,
             });
             return Err(loomd_core::CoreError::Config("child cannot stop".into()));
+        }
+        if model.as_deref() == Some("pause-on-retire")
+            && let Some(sync) = &self.discovery
+        {
+            sync.closing.notify_one();
+            sync.allow_close.notified().await;
         }
         self.stopped.store(true, Ordering::SeqCst);
         drop(model);
@@ -852,6 +862,81 @@ async fn handoff_discovery_allows_cancel_then_publishes_snapshot_before_watch() 
         drop(w);
         server.await.unwrap().unwrap();
     }
+}
+
+#[tokio::test]
+async fn cancelling_a_pending_failover_can_start_another_ranked_turn() {
+    let sync = Arc::new(SlowDiscovery::default());
+    let factory = Arc::new(MockFactory {
+        discovery: Some(sync.clone()),
+        ..Default::default()
+    });
+    let (mut w, sr) = tokio::io::duplex(65536);
+    let (sw, r) = tokio::io::duplex(65536);
+    let mut lines = BufReader::new(r).lines();
+    let mut cfg = Config::default();
+    cfg.pi_compat.enabled = false;
+    cfg.defaults.ranking = vec![loomd_core::config::RankedProvider {
+        provider: "codex".into(),
+        model: Some("pause-on-retire".into()),
+        effort: None,
+    }];
+    let server = tokio::spawn(serve_io(
+        sr,
+        sw,
+        cfg,
+        factory,
+        AcpServerOptions {
+            pinned_provider: Some("auto".into()),
+            default_model: None,
+            approval: ApprovalMode::Ask,
+            cwd: std::env::temp_dir(),
+            ephemeral: true,
+        },
+    ));
+    send_json(&mut w, &json!({"id":1,"method":"session/new","params":{}})).await;
+    let sid = read_json(&mut lines).await["result"]["sessionId"].clone();
+    send_json(
+        &mut w,
+        &json!({"id":2,"method":"session/prompt","params":{"sessionId":sid,"prompt":"failover"}}),
+    )
+    .await;
+    tokio::time::timeout(std::time::Duration::from_secs(5), sync.closing.notified())
+        .await
+        .unwrap();
+    send_json(
+        &mut w,
+        &json!({"method":"session/cancel","params":{"sessionId":sid}}),
+    )
+    .await;
+    // Wait for the cancellation branch to start the second retirement attempt.
+    tokio::time::timeout(std::time::Duration::from_secs(5), sync.closing.notified())
+        .await
+        .unwrap();
+    sync.allow_close.notify_one();
+    loop {
+        let msg = read_json(&mut lines).await;
+        if msg["id"] == 2 {
+            assert_eq!(msg["result"]["stopReason"], "cancelled");
+            break;
+        }
+    }
+    send_json(&mut w,&json!({"id":3,"method":"session/prompt","params":{"sessionId":sid,"prompt":"next ranked turn"}})).await;
+    let mut echoed = false;
+    loop {
+        let msg = read_json(&mut lines).await;
+        if msg["id"] == 3 {
+            assert_eq!(msg["result"]["stopReason"], "end_turn");
+            break;
+        }
+        echoed |= msg["params"]["update"]["content"]["text"]
+            .as_str()
+            .is_some_and(|t| t.contains("[codex] echo:") && t.contains("next ranked turn"));
+    }
+    assert!(echoed);
+    sync.allow_close.notify_one();
+    drop(w);
+    server.await.unwrap().unwrap();
 }
 
 #[tokio::test]
