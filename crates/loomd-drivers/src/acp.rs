@@ -417,16 +417,19 @@ impl ProviderDriver for AcpDriver {
                     continue;
                 };
 
-                if let Some(snapshot) = msg.get("result").or_else(|| msg.pointer("/params/update"))
+                let snapshot_changed = if let Some(snapshot) =
+                    msg.get("result").or_else(|| msg.pointer("/params/update"))
                     && (snapshot["configOptions"].is_array() || snapshot.get("models").is_some())
                 {
-                    let changed = reader_catalog.write().unwrap().apply(snapshot);
-                    if changed
-                        && msg.get("method").and_then(Value::as_str) == Some("session/update")
-                    {
-                        reader_config_changes
-                            .send_modify(|generation| *generation = generation.wrapping_add(1));
-                    }
+                    reader_catalog.write().unwrap().apply(snapshot)
+                } else {
+                    false
+                };
+                if snapshot_changed
+                    && msg.get("method").and_then(Value::as_str) == Some("session/update")
+                {
+                    reader_config_changes
+                        .send_modify(|generation| *generation = generation.wrapping_add(1));
                 }
 
                 let has_method = msg.get("method").and_then(Value::as_str).is_some();
@@ -470,6 +473,12 @@ impl ProviderDriver for AcpDriver {
                                         catalog.options.iter_mut().find(|o| o["id"] == "approval")
                                 {
                                     o["currentValue"] = json!(mode.as_str());
+                                }
+                                // A declined policy yields an outer error, not a catalog.
+                                // Publish other changes in that reply, but never wake a
+                                // live discovery read for an unchanged repair echo.
+                                if snapshot_changed && catalog.approval_conflicts(mode) {
+                                    reader_config_changes.send_modify(|n| *n = n.wrapping_add(1));
                                 }
                             }
                             let _ = pending.reply.send(Ok(result));

@@ -2584,6 +2584,11 @@ async fn direct_model_switch_publishes_catalog_when_approval_repair_fails() {
     check_refused_approval("agy", "model", "B").await;
 }
 
+#[tokio::test]
+async fn declined_native_approval_publishes_changed_reply_catalog() {
+    check_refused_approval("agy", "approval", "plan").await;
+}
+
 async fn check_refused_approval(provider: &str, config_id: &str, value: &str) {
     let script = r#"import sys,json
 model='A';preset='default';policy='ask';reset=False;repairs=0
@@ -2599,10 +2604,11 @@ for line in sys.stdin:
             if model=='B':preset='refuse';policy='yolo'
         elif p['configId']=='reset':
             assert preset=='refuse' and p['value']=='restore';preset='default';reset=True
+        elif p['configId']=='approval' and p['value']=='plan':model='B';preset='refuse' # keep native ask
         elif p['configId']=='approval' and preset!='refuse':policy=p['value']
     if method in ('session/new','session/set_config_option'):
         result={'sessionId':'child','configOptions':[{'id':'approval','currentValue':policy,'options':[{'value':v} for v in ['ask','auto-edit','plan','yolo']]},({'id':'reset','currentValue':'idle','options':[{'value':'restore'}]} if preset=='refuse' else {'id':'preset','currentValue':preset,'options':[{'value':v} for v in ['default','refuse']]}),{'id':'model','category':'model','currentValue':model,'options':[{'name':v,'value':v} for v in ['A','B']]}]}
-    if p.get('configId')=='approval' and preset=='refuse':
+    if p.get('configId')=='approval' and preset=='refuse' and policy=='yolo':
         repairs+=1
         assert repairs<=6, 'unbounded approval repair RPCs'
         print(json.dumps({'method':'session/update','params':{'sessionId':'child','update':{'sessionUpdate':'config_option_update','configOptions':result['configOptions']}}}),flush=True)
@@ -2627,10 +2633,10 @@ for line in sys.stdin:
             && let Some(reset) = opts.iter().find(|o| o["id"] == "reset")
         {
             assert!(!opts.iter().any(|o| o["id"] == "preset"));
-            if config_id == "model" {
+            if matches!(config_id, "model" | "approval") {
                 assert!(
                     opts.iter()
-                        .any(|o| o["id"] == "model" && o["currentValue"] == value)
+                        .any(|o| o["id"] == "model" && o["currentValue"] == "B")
                 );
             }
             assert!(
@@ -2656,6 +2662,11 @@ for line in sys.stdin:
             true,
         ),
     ] {
+        // A declined plan write leaves native ask intact; only the preset/model
+        // variants intentionally drift to yolo and must reject this probe.
+        if id == 3 && config_id == "approval" {
+            continue;
+        }
         let mut params = params;
         params["sessionId"] = sid.clone();
         send_json(&mut w, &json!({"id":id,"method":method,"params":params})).await;
