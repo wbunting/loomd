@@ -1235,6 +1235,15 @@ async fn switch_handoff_is_consumed_by_first_delivered_prompt_not_cancelled_prep
 
 #[tokio::test]
 async fn switch_captures_delivery_acknowledged_during_candidate_discovery() {
+    check_switch_during_delivery(false).await;
+}
+
+#[tokio::test]
+async fn switch_rejects_unacknowledged_delivery_then_retries_on_same_session() {
+    check_switch_during_delivery(true).await;
+}
+
+async fn check_switch_during_delivery(retry: bool) {
     let sync = Arc::new(SlowDiscovery::default());
     let factory = Arc::new(MockFactory {
         discovery: Some(sync.clone()),
@@ -1276,14 +1285,32 @@ async fn switch_captures_delivery_acknowledged_during_candidate_discovery() {
     tokio::time::timeout(std::time::Duration::from_secs(5), sync.entered.notified())
         .await
         .unwrap();
+    if retry {
+        sync.release.notify_one(); // Candidate ready, but the original still holds the prompt.
+        let response = read_json(&mut lines).await;
+        assert_eq!(response["id"], 3);
+        assert!(
+            response["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("retry provider switch"),
+            "{response}"
+        );
+    }
     sync.turn_ack.notify_one();
     let completed = read_json(&mut lines).await;
     assert_eq!(completed["id"], 2);
     assert_eq!(completed["result"]["stopReason"], "end_turn");
-    sync.release.notify_one();
+    let switch_id = if retry {
+        send_json(&mut w,&json!({"id":5,"method":"session/set_config_option","params":{"sessionId":sid,"configId":"provider","value":"agy"}})).await;
+        5
+    } else {
+        sync.release.notify_one();
+        3
+    };
     loop {
         let msg = read_json(&mut lines).await;
-        if msg["id"] == 3 {
+        if msg["id"] == switch_id {
             assert!(msg["result"].is_object(), "{msg}");
             break;
         }
