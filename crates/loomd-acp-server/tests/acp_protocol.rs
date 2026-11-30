@@ -19,9 +19,6 @@ struct SlowDiscovery {
     turn_ack: tokio::sync::Notify,
     approval_staged: tokio::sync::Notify,
     pause_native: AtomicBool,
-    pause_interrupt: AtomicBool,
-    interrupt_started: tokio::sync::Notify,
-    interrupt_reply: tokio::sync::Notify,
     pause_effort_confirmation: AtomicBool,
     unsent: AtomicBool,
     stop_unsent: tokio::sync::Notify,
@@ -175,13 +172,6 @@ impl DriverSession for MockSession {
         panic!("must not forward to a retiring child");
     }
     async fn interrupt(&self) -> Result<()> {
-        if let Some(sync) = &self.discovery
-            && sync.pause_interrupt.swap(false, Ordering::SeqCst)
-        {
-            sync.interrupt_started.notify_one();
-            sync.interrupt_reply.notified().await;
-            return Ok(());
-        }
         if let Some(sync) = &self.discovery
             && sync.unsent.swap(false, Ordering::SeqCst)
         {
@@ -394,12 +384,17 @@ impl DriverFactory for MockFactory {
     async fn start(
         &self,
         provider_name: &str,
-        _provider_cfg: &ProviderConfig,
+        provider_cfg: &ProviderConfig,
         opts: SessionStartOptions,
     ) -> Result<(
         Arc<dyn DriverSession>,
         mpsc::UnboundedReceiver<RuntimeEvent>,
     )> {
+        if provider_name == "pi" && provider_cfg.command.first().is_some_and(|c| c == "python3") {
+            return loomd_drivers::DefaultDriverFactory::default()
+                .start(provider_name, provider_cfg, opts)
+                .await;
+        }
         let (tx, rx) = mpsc::unbounded_channel();
         let _ = tx.send(RuntimeEvent::SessionStarted {
             provider: provider_name.into(),
@@ -986,6 +981,9 @@ async fn handoff_discovery_allows_cancel_then_publishes_snapshot_before_watch() 
 
 #[tokio::test]
 async fn stalled_interrupt_does_not_hold_the_session_registry() {
+    let abort = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+        .await
+        .unwrap();
     let sync = Arc::new(SlowDiscovery::default());
     let factory = Arc::new(MockFactory {
         discovery: Some(sync.clone()),
@@ -996,6 +994,21 @@ async fn stalled_interrupt_does_not_hold_the_session_registry() {
     let mut lines = BufReader::new(r).lines();
     let mut cfg = Config::default();
     cfg.pi_compat.enabled = false;
+    // Use the real Pi reader: no abort response and no agent_end before shutdown.
+    let script=r#"import json,sys,socket
+for line in sys.stdin:
+    m=json.loads(line);cmd=m['type']; data={}
+    if cmd=='get_available_thinking_levels':data={'levels':[]}
+    elif cmd=='get_available_models':data={'models':[]}
+    elif cmd=='abort':
+        barrier=socket.create_connection(('127.0.0.1',PORT));continue
+    print(json.dumps({'type':'response','id':m['id'],'command':cmd,'success':True,'data':data}),flush=True)
+    if cmd=='prompt':
+        if m['message']=='unexpected EOF':break
+        print(json.dumps({'type':'message_update','assistantMessageEvent':{'type':'text_delta','delta':'waiting'}}),flush=True)
+"#.replace("PORT",&abort.local_addr().unwrap().port().to_string());
+    cfg.providers.get_mut("pi").unwrap().command =
+        vec!["python3".into(), "-u".into(), "-c".into(), script];
     let server = tokio::spawn(serve_io(
         sr,
         sw,
@@ -1028,14 +1041,14 @@ async fn stalled_interrupt_does_not_hold_the_session_registry() {
     tokio::time::timeout(deadline, sync.entered.notified())
         .await
         .unwrap();
-    sync.pause_interrupt.store(true, Ordering::SeqCst);
     send_json(
         &mut w,
         &json!({"method":"session/cancel","params":{"sessionId":sid}}),
     )
     .await;
-    tokio::time::timeout(deadline, sync.interrupt_started.notified())
+    let (_abort_socket, _) = tokio::time::timeout(deadline, abort.accept())
         .await
+        .unwrap()
         .unwrap();
     send_json(&mut w,&json!({"id":5,"method":"session/prompt","params":{"sessionId":other,"prompt":"independent"}})).await;
     loop {
@@ -1046,10 +1059,6 @@ async fn stalled_interrupt_does_not_hold_the_session_registry() {
         }
     }
     sync.release.notify_one();
-    tokio::time::timeout(deadline, sync.closing.notified())
-        .await
-        .expect("switch reached original shutdown before abort reply");
-    sync.allow_close.notify_one();
     let mut switched = false;
     let mut cancelled = false;
     while !switched || !cancelled {
@@ -1063,7 +1072,22 @@ async fn stalled_interrupt_does_not_hold_the_session_registry() {
             cancelled = true;
         }
     }
-    sync.interrupt_reply.notify_one();
+    send_json(&mut w, &json!({"id":6,"method":"session/new","params":{}})).await;
+    let fresh = loop {
+        let msg = read_json(&mut lines).await;
+        if msg["id"] == 6 {
+            break msg["result"]["sessionId"].clone();
+        }
+    };
+    send_json(&mut w,&json!({"id":7,"method":"session/prompt","params":{"sessionId":fresh,"prompt":"unexpected EOF"}})).await;
+    let lost = read_json(&mut lines).await;
+    assert_eq!(lost["id"], 7);
+    assert!(
+        lost["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("before turn completion")
+    );
     drop(w);
     server.await.unwrap().unwrap();
 }

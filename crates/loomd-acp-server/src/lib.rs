@@ -70,6 +70,8 @@ struct LiveAcpSession {
     pending_handoff: Option<String>,
     dispatch_gate: Arc<Mutex<()>>,
     cancel_preparation: tokio::sync::watch::Sender<u64>,
+    // Only explicit Stop requests, scoped to this driver (not handoff/close).
+    stop_requests: Arc<AtomicU64>,
     bridge: Option<Arc<PiExtensionBridge>>,
     config_watcher: Option<tokio::task::JoinHandle<()>>,
 }
@@ -494,6 +496,7 @@ impl ServerState {
                 if let Some(sess) = session {
                     let driver = {
                         let live = sess.lock().await;
+                        live.stop_requests.fetch_add(1, Ordering::SeqCst);
                         live.cancel_preparation
                             .send_modify(|n| *n = n.wrapping_add(1));
                         live.driver.clone()
@@ -638,6 +641,7 @@ impl ServerState {
             driver,
             events_rx: Arc::new(Mutex::new(events_rx)),
             pending_handoff: None,
+            stop_requests: Default::default(),
             cancel_preparation: tokio::sync::watch::channel(0).0,
             dispatch_gate: Default::default(),
             bridge,
@@ -827,6 +831,7 @@ impl ServerState {
             driver,
             events_rx: Arc::new(Mutex::new(events_rx)),
             pending_handoff,
+            stop_requests: Default::default(),
             cancel_preparation: tokio::sync::watch::channel(0).0,
             dispatch_gate: Default::default(),
             bridge,
@@ -1240,6 +1245,7 @@ impl ServerState {
             .cancel_preparation
             .send_modify(|n| *n = n.wrapping_add(1));
         guard.dispatch_gate = Default::default();
+        guard.stop_requests = Default::default();
         // Publish A before allowing the watcher to forward a newer buffered B.
         publish(&meta);
         guard.config_watcher = self.watch_config(sid, &sess_arc, &guard.driver, changes);
@@ -1271,12 +1277,14 @@ impl ServerState {
             None => prompt_text.clone(),
         };
 
-        let (dispatch_gate, mut cancel, registration) = {
+        let (dispatch_gate, mut cancel, registration, stop_requests, initial_stop) = {
             let live = sess_arc.lock().await;
             (
                 live.dispatch_gate.clone(),
                 live.cancel_preparation.subscribe(),
                 live.driver.prompt_epoch(),
+                live.stop_requests.clone(),
+                live.stop_requests.load(Ordering::SeqCst),
             )
         };
         let stopped = || self.send_result(id, &json!({"stopReason":"cancelled"}));
@@ -1356,7 +1364,7 @@ impl ServerState {
         drop(dispatch);
 
         let mut assistant_buf = String::new();
-        let mut stop_reason = StopReason::EndTurn;
+        let mut terminal = None;
         let mut rx = events_rx.lock().await;
 
         while let Some(event) = rx.recv().await {
@@ -1463,7 +1471,7 @@ impl ServerState {
                 RuntimeEvent::TurnCompleted {
                     stop_reason: sr, ..
                 } => {
-                    stop_reason = sr;
+                    terminal = Some(sr);
                     break;
                 }
                 RuntimeEvent::UiDialogRequested(dlg) => {
@@ -1493,6 +1501,18 @@ impl ServerState {
             );
         }
 
+        let stop_reason = match terminal {
+            Some(reason) => reason,
+            None if stop_requests.load(Ordering::SeqCst) != initial_stop => StopReason::Cancelled,
+            None => {
+                self.send_error(
+                    id,
+                    -32000,
+                    "provider event stream closed before turn completion",
+                );
+                return;
+            }
+        };
         if provider_name == "auto" {
             if stop_reason == StopReason::Error {
                 self.send_error(id, -32000, "auto turn failed".to_owned());
