@@ -47,6 +47,8 @@ pub struct SessionStartOptions {
     pub resume_native_id: Option<String>,
     /// Ranked candidates must not silently substitute another model.
     pub require_model: bool,
+    /// Keep the configured model across wrapped catalog changes, not just at startup.
+    pub pin_model: bool,
     pub effort: Option<String>,
     /// Additional system-level context (e.g. Pi Agent Skills catalog and tool guidelines)
     /// injected into the underlying harness when supported.
@@ -79,6 +81,7 @@ impl SessionStartOptions {
             thinking_level: None,
             resume_native_id,
             require_model: false,
+            pin_model: false,
             effort: None,
             system_context: None,
             mcp_servers: Vec::new(),

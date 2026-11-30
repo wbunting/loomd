@@ -119,6 +119,7 @@ impl Catalog {
 use loomd_core::driver::PromptDispatch;
 
 pub struct AcpSession {
+    pinned_model: Option<String>,
     weak: std::sync::Weak<Self>,
     provider_name: String,
     approval_mode: Arc<std::sync::RwLock<ApprovalMode>>,
@@ -139,6 +140,69 @@ pub struct AcpSession {
 }
 
 impl AcpSession {
+    // Caller owns config_gate. A preset (or policy reconciliation) can replace
+    // the entire catalog; a successful RPC alone does not confirm the model.
+    async fn restore_model_pin(&self) -> Result<()> {
+        if let Some(pin) = &self.pinned_model
+            && self.current_model().as_ref() != Some(pin)
+        {
+            self.write_model(pin).await?;
+            if self.current_model().as_ref() != Some(pin) {
+                return Err(CoreError::Protocol {
+                    provider: self.provider_name.clone(),
+                    message: format!("wrapped provider did not confirm ranked model {pin}"),
+                });
+            }
+        }
+        Ok(())
+    }
+    async fn write_model(&self, model: &str) -> Result<()> {
+        let sid = self
+            .session_id
+            .read()
+            .await
+            .clone()
+            .ok_or_else(|| CoreError::Protocol {
+                provider: self.provider_name.clone(),
+                message: "ACP session not initialized".to_owned(),
+            })?;
+
+        let cfg_id = self
+            .catalog
+            .read()
+            .unwrap()
+            .model_id
+            .clone()
+            .unwrap_or_else(|| "model".into());
+
+        let res = self
+            .rpc(
+                "session/set_config_option",
+                json!({
+                    "sessionId": sid,
+                    "configId": cfg_id,
+                    "value": model
+                }),
+                Some(model),
+                None,
+            )
+            .await;
+
+        if res.is_err() {
+            // Fallback to older ACP `session/set_model` if `set_config_option` is unsupported.
+            self.rpc(
+                "session/set_model",
+                json!({
+                    "sessionId": sid,
+                    "modelId": model
+                }),
+                Some(model),
+                None,
+            )
+            .await?;
+        }
+        self.reconcile_approval().await
+    }
     async fn rpc_call(&self, method: &str, params: Value) -> Result<Value> {
         self.rpc(method, params, None, None).await
     }
@@ -401,6 +465,7 @@ impl ProviderDriver for AcpDriver {
 
         let session = Arc::new_cyclic(|weak| AcpSession {
             weak: weak.clone(),
+            pinned_model: opts.model.clone().filter(|_| opts.pin_model),
             provider_name: opts.provider_name.clone(),
             approval_mode,
             local_approval_revision: AtomicU64::new(0),
@@ -536,6 +601,7 @@ impl ProviderDriver for AcpDriver {
             }
         }
 
+        session.restore_model_pin().await?;
         let _ = events_tx.send(RuntimeEvent::SessionStarted {
             provider: opts.provider_name,
             native_session_id: Some(sid),
@@ -633,6 +699,16 @@ impl DriverSession for AcpSession {
                 return Ok(PromptDispatch::CancelledBeforeSend);
             }
             let catalog = self.catalog.read().unwrap();
+            if self
+                .pinned_model
+                .as_ref()
+                .is_some_and(|pin| catalog.current_model.as_ref() != Some(pin))
+            {
+                return Err(CoreError::Protocol {
+                    provider: self.provider_name.clone(),
+                    message: "wrapped provider changed its ranked model before dispatch".into(),
+                });
+            }
             if catalog.approval_conflicts(*self.approval_mode.read().unwrap()) {
                 return Err(CoreError::Protocol {
                     provider: self.provider_name.clone(),
@@ -771,51 +847,7 @@ impl DriverSession for AcpSession {
 
     async fn set_model(&self, model: &str) -> Result<()> {
         let _gate = self.config_gate.lock().await;
-        let sid = self
-            .session_id
-            .read()
-            .await
-            .clone()
-            .ok_or_else(|| CoreError::Protocol {
-                provider: self.provider_name.clone(),
-                message: "ACP session not initialized".to_owned(),
-            })?;
-
-        let cfg_id = self
-            .catalog
-            .read()
-            .unwrap()
-            .model_id
-            .clone()
-            .unwrap_or_else(|| "model".into());
-
-        let res = self
-            .rpc(
-                "session/set_config_option",
-                json!({
-                    "sessionId": sid,
-                    "configId": cfg_id,
-                    "value": model
-                }),
-                Some(model),
-                None,
-            )
-            .await;
-
-        if res.is_err() {
-            // Fallback to older ACP `session/set_model` if `set_config_option` is unsupported.
-            self.rpc(
-                "session/set_model",
-                json!({
-                    "sessionId": sid,
-                    "modelId": model
-                }),
-                Some(model),
-                None,
-            )
-            .await?;
-        }
-        self.reconcile_approval().await
+        self.write_model(model).await
     }
 
     fn config_option_changes(&self) -> Option<tokio::sync::watch::Receiver<u64>> {
@@ -854,7 +886,8 @@ impl DriverSession for AcpSession {
             }),
         )
         .await?;
-        self.reconcile_approval().await
+        self.reconcile_approval().await?;
+        self.restore_model_pin().await
     }
 
     async fn list_models(&self) -> Result<Vec<ModelInfo>> {

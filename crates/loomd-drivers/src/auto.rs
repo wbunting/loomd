@@ -130,6 +130,7 @@ impl Chain {
             opts.model = entry.model.clone().or_else(|| cfg.model.clone());
             opts.resume_native_id = None;
             opts.require_model = true;
+            opts.pin_model = opts.model.is_some();
             opts.effort.clone_from(&entry.effort);
             if let Some(level) = entry
                 .effort

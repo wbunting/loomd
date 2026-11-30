@@ -193,6 +193,94 @@ for line in sys.stdin:
     }).await.unwrap();
 }
 
+#[tokio::test]
+async fn wrapped_preset_changes_direct_model_but_cannot_override_ranked_pin() {
+    let script = r#"import json,sys
+model='A';preset='default'
+def options():return [{'id':'engine','category':'model','currentValue':model,'options':[{'value':v,'name':v} for v in ['A','B']]},{'id':'preset','currentValue':preset,'options':[{'value':v} for v in ['default','dependent','refuse']]}]
+def emit(m):print(json.dumps(m),flush=True)
+for line in sys.stdin:
+    m=json.loads(line);method=m.get('method');p=m.get('params',{});res={}
+    if method=='initialize':res={'protocolVersion':1}
+    elif method=='session/new':res={'sessionId':'wrapped','configOptions':options()}
+    elif method=='session/set_config_option':
+        if p['configId']=='preset':preset=p['value'];model='B'
+        elif p['configId']=='engine' and preset!='refuse':model=p['value']
+        res={'configOptions':options()}
+    elif method=='session/prompt':
+        emit({'method':'session/update','params':{'sessionId':'wrapped','update':{'sessionUpdate':'agent_message_chunk','content':{'type':'text','text':model}}}});res={'stopReason':'end_turn'}
+    if 'id' in m:emit({'id':m['id'],'result':res})
+"#;
+    for ranked in [true, false] {
+        let mut cfg = loomd_core::Config::default();
+        cfg.pi_compat.enabled = false;
+        cfg.providers.get_mut("agy").unwrap().command =
+            vec!["python3".into(), "-u".into(), "-c".into(), script.into()];
+        cfg.defaults.ranking = vec![loomd_core::config::RankedProvider {
+            provider: "agy".into(),
+            model: Some("A".into()),
+            effort: None,
+        }];
+        let cwd = std::env::temp_dir();
+        let registry = loomd_pi_compat::PiCompatRegistry::load(&cfg.pi_compat, &cwd);
+        let factory: Arc<dyn loomd_core::DriverFactory> =
+            Arc::new(loomd_drivers::DefaultDriverFactory::default());
+        let opts = SessionStartOptions::new(
+            if ranked { "auto" } else { "agy" }.into(),
+            cwd,
+            ApprovalMode::Ask,
+            Some("A".into()),
+            None,
+        );
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let started = loomd_drivers::start_selected(&cfg, &factory, &registry, opts)
+                .await
+                .unwrap();
+            let session = started.driver;
+            let mut events = started.events;
+            session
+                .set_config_option("preset", &serde_json::json!("dependent"))
+                .await
+                .unwrap();
+            session.send_prompt("report model").await.unwrap();
+            let mut report = String::new();
+            loop {
+                match events.recv().await.unwrap() {
+                    RuntimeEvent::TextDelta { text } => report.push_str(&text),
+                    RuntimeEvent::TurnCompleted { stop_reason, .. } => {
+                        assert_eq!(stop_reason, loomd_core::StopReason::EndTurn);
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            assert_eq!(report, if ranked { "A" } else { "B" });
+            if ranked {
+                assert!(
+                    session
+                        .set_config_option("preset", &serde_json::json!("refuse"))
+                        .await
+                        .is_err()
+                );
+                session.send_prompt("must not run on B").await.unwrap();
+                loop {
+                    match events.recv().await.unwrap() {
+                        RuntimeEvent::TextDelta { text } => panic!("unexpected prompt on {text}"),
+                        RuntimeEvent::TurnCompleted { stop_reason, .. } => {
+                            assert_eq!(stop_reason, loomd_core::StopReason::Error);
+                            break;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            session.close().await.unwrap();
+        })
+        .await
+        .unwrap();
+    }
+}
+
 async fn exercise(kind: &str, initial: ApprovalMode, resume: bool) {
     let (driver_kind, driver): (DriverKind, Box<dyn ProviderDriver>) = match kind {
         "codex" => (DriverKind::CodexAppServer, Box::new(CodexDriver)),
