@@ -1803,6 +1803,89 @@ for line in sys.stdin:
 }
 
 #[tokio::test]
+async fn wrapped_local_policy_applies_before_a_pending_option_write_returns() {
+    use std::io::Write;
+    let barrier = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let script=r#"
+import json,sys,socket
+opts=[{'id':'effort','type':'select','currentValue':'low','options':[{'value':'low'},{'value':'high'}]}]
+def emit(x): print(json.dumps(x),flush=True)
+def reply(i,r): emit({'id':i,'result':r})
+def marker(text): emit({'method':'session/update','params':{'sessionId':'wrapped','update':{'sessionUpdate':'agent_message_chunk','content':{'type':'text','text':text}}}})
+for line in sys.stdin:
+    m=json.loads(line); meth=m.get('method'); i=m.get('id')
+    if meth=='initialize':reply(i,{'protocolVersion':1})
+    elif meth=='session/new':reply(i,{'sessionId':'wrapped','configOptions':opts})
+    elif meth=='session/prompt':turn=i;marker('turn running')
+    elif meth=='session/set_config_option':
+        assert m['params']['configId']=='effort'; effort=i
+        with socket.create_connection(('127.0.0.1',PORT), timeout=5) as gate:
+            marker('write paused');assert gate.recv(1)==b'!'
+        emit({'id':'permit','method':'session/request_permission','params':{'sessionId':'wrapped','toolCall':{'title':'Restricted action'},'options':[{'optionId':'allow','kind':'allow_once','name':'Allow'}]}})
+    elif i=='permit':
+        assert m['result']['outcome']['outcome']=='cancelled';opts[0]['currentValue']='high';reply(effort,{'configOptions':opts});reply(turn,{'stopReason':'end_turn'})
+"#.replace("PORT",&barrier.local_addr().unwrap().port().to_string());
+    let mut cfg = Config::default();
+    cfg.pi_compat.enabled = false;
+    cfg.providers.get_mut("agy").unwrap().command =
+        vec!["python3".into(), "-u".into(), "-c".into(), script];
+    let (mut w, sr) = tokio::io::duplex(65536);
+    let (sw, r) = tokio::io::duplex(65536);
+    let mut lines = BufReader::new(r).lines();
+    let server = tokio::spawn(serve_io(
+        sr,
+        sw,
+        cfg,
+        Arc::new(loomd_drivers::DefaultDriverFactory::default()),
+        AcpServerOptions {
+            pinned_provider: Some("agy".into()),
+            default_model: None,
+            approval: ApprovalMode::Yolo,
+            cwd: std::env::temp_dir(),
+            ephemeral: true,
+        },
+    ));
+    send_json(&mut w, &json!({"id":1,"method":"session/new","params":{}})).await;
+    let sid = read_json(&mut lines).await["result"]["sessionId"].clone();
+    send_json(
+        &mut w,
+        &json!({"id":2,"method":"session/prompt","params":{"sessionId":sid,"prompt":"hold turn"}}),
+    )
+    .await;
+    while read_json(&mut lines).await["params"]["update"]["content"]["text"] != "turn running" {}
+    send_json(&mut w,&json!({"id":3,"method":"session/set_config_option","params":{"sessionId":sid,"configId":"effort","value":"high"}})).await;
+    while read_json(&mut lines).await["params"]["update"]["content"]["text"] != "write paused" {}
+    send_json(&mut w,&json!({"id":4,"method":"session/set_config_option","params":{"sessionId":sid,"configId":"approval","value":"ask"}})).await;
+    let policy = read_json(&mut lines).await;
+    assert_eq!(policy["id"], 4);
+    assert!(
+        policy["result"]["configOptions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|o| o["id"] == "approval" && o["currentValue"] == "ask")
+    );
+    barrier.accept().unwrap().0.write_all(b"!").unwrap();
+    let permission = read_json(&mut lines).await;
+    assert_eq!(permission["method"], "session/request_permission");
+    send_json(
+        &mut w,
+        &json!({"id":permission["id"],"result":{"outcome":{"outcome":"cancelled"}}}),
+    )
+    .await;
+    let mut ids = vec![];
+    for _ in 0..2 {
+        let response = read_json(&mut lines).await;
+        assert!(response["result"].is_object(), "{response}");
+        ids.push(response["id"].as_i64().unwrap());
+    }
+    ids.sort();
+    assert_eq!(ids, [2, 3]);
+    drop(w);
+    server.await.unwrap().unwrap();
+}
+
+#[tokio::test]
 async fn pi_permission_requests_observe_downgrade_during_effort_confirmation() {
     let script = r#"
 import json,sys

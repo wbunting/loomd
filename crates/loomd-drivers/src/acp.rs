@@ -112,7 +112,7 @@ impl Catalog {
 
 pub struct AcpSession {
     provider_name: String,
-    approval_mode: Arc<RwLock<ApprovalMode>>,
+    approval_mode: Arc<std::sync::RwLock<ApprovalMode>>,
     config_gate: Mutex<()>,
     session_id: RwLock<Option<String>>,
     catalog: Arc<std::sync::RwLock<Catalog>>,
@@ -200,7 +200,7 @@ impl AcpSession {
         Ok(())
     }
     async fn reconcile_approval(&self) -> Result<()> {
-        let mode = *self.approval_mode.read().await;
+        let mode = *self.approval_mode.read().unwrap();
         self.enforce_approval(mode, false).await
     }
 
@@ -257,7 +257,7 @@ impl ProviderDriver for AcpDriver {
         let reader_events = events_tx.clone();
         let reader_stdin = spawned.stdin_tx.clone();
         let reader_provider = opts.provider_name.clone();
-        let approval_mode = Arc::new(RwLock::new(opts.approval));
+        let approval_mode = Arc::new(std::sync::RwLock::new(opts.approval));
         let reader_approval = Arc::clone(&approval_mode);
 
         tokio::spawn(async move {
@@ -335,9 +335,10 @@ impl ProviderDriver for AcpDriver {
                     let params = msg.get("params").cloned().unwrap_or(Value::Null);
                     if has_id {
                         let rpc_id = msg.get("id").cloned().unwrap_or(Value::Null);
+                        let mode = *reader_approval.read().unwrap();
                         handle_acp_server_request(
                             &reader_provider,
-                            *reader_approval.read().await,
+                            mode,
                             rpc_id,
                             method,
                             &params,
@@ -584,9 +585,9 @@ impl DriverSession for AcpSession {
         });
         // RPC registration and context preparation above can yield. Check again
         // at enqueue, atomically with respect to incoming catalog snapshots.
-        let mode = *self.approval_mode.read().await;
         let queued = {
             let catalog = self.catalog.read().unwrap();
+            let mode = *self.approval_mode.read().unwrap();
             if catalog.approval_conflicts(mode) {
                 Err(CoreError::Protocol {
                     provider: self.provider_name.clone(),
@@ -683,11 +684,19 @@ impl DriverSession for AcpSession {
             })
     }
 
+    fn set_local_approval(&self, mode: ApprovalMode) -> bool {
+        let catalog = self.catalog.read().unwrap();
+        if catalog.controlled_approval || catalog.supports_native_approval() {
+            return false;
+        }
+        *self.approval_mode.write().unwrap() = mode;
+        true
+    }
     async fn set_approval_mode(&self, mode: ApprovalMode) -> Result<()> {
         let _gate = self.config_gate.lock().await;
         self.enforce_approval(mode, true).await?;
         // ACP has no universal permission mode: resolve permission requests locally otherwise.
-        *self.approval_mode.write().await = mode;
+        *self.approval_mode.write().unwrap() = mode;
         Ok(())
     }
 
@@ -745,6 +754,14 @@ impl DriverSession for AcpSession {
     }
 
     async fn config_options(&self) -> Result<Vec<Value>> {
+        // With no native permission policy to reconcile, this is a snapshot
+        // read. A permission response need not wait for unrelated child I/O.
+        {
+            let catalog = self.catalog.read().unwrap();
+            if !catalog.controlled_approval && !catalog.supports_native_approval() {
+                return Ok(catalog.options.clone());
+            }
+        }
         let _gate = self.config_gate.lock().await;
         self.reconcile_approval().await?;
         Ok(self.catalog.read().unwrap().options.clone())
