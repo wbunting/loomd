@@ -272,6 +272,13 @@ impl ServerState {
                     tracing::warn!(%sid, %err, "could not persist wrapped model update");
                     continue;
                 }
+                let options = match driver.config_options().await {
+                    Ok(opts) => opts,
+                    Err(err) => {
+                        tracing::warn!(%sid,%err,"cannot publish wrapped configuration");
+                        continue;
+                    }
+                };
                 let metadata = Self::build_session_metadata(
                     &config,
                     &sid,
@@ -279,7 +286,7 @@ impl ServerState {
                     guard.model.as_deref(),
                     guard.approval,
                     &models,
-                    driver.config_options().await.unwrap_or_default(),
+                    options,
                 );
                 let _ = sender.send(json!({ "jsonrpc": "2.0", "method": "session/update",
                     "params": { "sessionId": sid, "update": {
@@ -460,6 +467,17 @@ impl ServerState {
         };
 
         let models = driver.list_models().await.unwrap_or_default();
+        let options = match driver.config_options().await {
+            Ok(opts) => opts,
+            Err(err) => {
+                if let Some(b) = &bridge {
+                    b.shutdown().await;
+                }
+                let _ = driver.close().await;
+                self.send_error(id, -32000, err.to_string());
+                return;
+            }
+        };
         let response = Self::build_session_metadata(
             &self.config,
             &record.id,
@@ -467,7 +485,7 @@ impl ServerState {
             active_model.as_deref(),
             self.opts.approval,
             &models,
-            driver.config_options().await.unwrap_or_default(),
+            options,
         );
 
         let live = Arc::new(Mutex::new(LiveAcpSession {
@@ -494,6 +512,13 @@ impl ServerState {
         if let Some(existing) = self.sessions.lock().await.get(sid).cloned() {
             let guard = existing.lock().await;
             let models = guard.driver.list_models().await.unwrap_or_default();
+            let options = match guard.driver.config_options().await {
+                Ok(opts) => opts,
+                Err(err) => {
+                    self.send_error(id, -32000, err.to_string());
+                    return;
+                }
+            };
             let meta = Self::build_session_metadata(
                 &self.config,
                 sid,
@@ -501,7 +526,7 @@ impl ServerState {
                 guard.model.as_deref(),
                 guard.approval,
                 &models,
-                guard.driver.config_options().await.unwrap_or_default(),
+                options,
             );
             self.send_result(id, &meta);
             return;
@@ -565,6 +590,17 @@ impl ServerState {
         }
         let active_model = resumed_model.or(record.model);
         let models = driver.list_models().await.unwrap_or_default();
+        let options = match driver.config_options().await {
+            Ok(opts) => opts,
+            Err(err) => {
+                if let Some(b) = &bridge {
+                    b.shutdown().await;
+                }
+                let _ = driver.close().await;
+                self.send_error(id, -32000, err.to_string());
+                return;
+            }
+        };
         let meta = Self::build_session_metadata(
             &self.config,
             &record.id,
@@ -572,7 +608,7 @@ impl ServerState {
             active_model.as_deref(),
             self.opts.approval,
             &models,
-            driver.config_options().await.unwrap_or_default(),
+            options,
         );
 
         let pending_handoff = if record.provider == "auto" {
@@ -644,6 +680,13 @@ impl ServerState {
         if let Some(session) = session {
             let guard = session.lock().await;
             let models = guard.driver.list_models().await.unwrap_or_default();
+            let options = match guard.driver.config_options().await {
+                Ok(opts) => opts,
+                Err(err) => {
+                    self.send_error(id, -32000, err.to_string());
+                    return;
+                }
+            };
             let meta = Self::build_session_metadata(
                 &self.config,
                 sid,
@@ -651,7 +694,7 @@ impl ServerState {
                 guard.driver.current_model().as_deref(),
                 guard.approval,
                 &models,
-                guard.driver.config_options().await.unwrap_or_default(),
+                options,
             );
             self.send_session_update(sid, &json!({ "sessionUpdate": "config_option_update", "configOptions": meta["configOptions"] }));
         }
@@ -725,6 +768,13 @@ impl ServerState {
             return;
         }
         let models = guard.driver.list_models().await.unwrap_or_default();
+        let options = match guard.driver.config_options().await {
+            Ok(opts) => opts,
+            Err(err) => {
+                self.send_error(id, -32000, err.to_string());
+                return;
+            }
+        };
         let meta = Self::build_session_metadata(
             &self.config,
             sid,
@@ -732,7 +782,7 @@ impl ServerState {
             guard.model.as_deref(),
             guard.approval,
             &models,
-            guard.driver.config_options().await.unwrap_or_default(),
+            options,
         );
         self.send_result(
             id,

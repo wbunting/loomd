@@ -16,6 +16,7 @@ kind, initial, resume = sys.argv[1:4]
 native_mode = 'bypassPermissions' if initial == 'yolo' else 'default'
 policy = initial
 native_approval = True
+refuse = False
 
 def emit(value):
     print(json.dumps(value), flush=True)
@@ -91,6 +92,18 @@ for line in sys.stdin:
             emit({'id': mid, 'result': {'sessionId': 'session-1', 'configOptions': [{'id': 'approval', 'options': [{'value': v} for v in ['ask', 'auto-edit', 'yolo', 'plan']]}]}})
         elif method == 'session/set_config_option':
             if params['configId'] == 'preset':
+                if params['value'] in ['drift', 'notify', 'refuse']:
+                    assert policy == 'ask'
+                    policy = 'yolo'
+                    native_approval = True
+                    refuse = params['value'] == 'refuse'
+                    options = [{'id':'approval','currentValue':policy,'options':[{'value':v} for v in ['ask','auto-edit','yolo','plan']]}]
+                    if params['value'] == 'notify':
+                        emit({'id':mid,'result':{}})
+                        emit({'method':'session/update','params':{'sessionId':'session-1','update':{'sessionUpdate':'config_option_update','configOptions':options}}})
+                    else:
+                        emit({'id':mid,'result':{'configOptions':options}})
+                    continue
                 assert policy == 'yolo'
                 if params['value'] == 'grouped':
                     groups = [{'group': name, 'options': [{'value': v} for v in choices]} for name, choices in [('interactive', ['ask', 'auto-edit']), ('other', ['yolo', 'plan'])]]
@@ -100,6 +113,9 @@ for line in sys.stdin:
                 emit({'id': mid, 'result': {'configOptions': []}})
                 continue
             assert native_approval and params['configId'] == 'approval', params
+            if refuse:
+                emit({'id':mid,'error':{'code':-32000,'message':'restore refused'}})
+                continue
             policy = params['value']
             emit({'id': mid, 'result': {}})
         elif method == 'session/prompt':
@@ -167,6 +183,20 @@ async fn exercise(kind: &str, initial: ApprovalMode, resume: bool) {
         session.send_prompt("ask").await.unwrap();
         finish_turn(&session, &mut events, ApprovalMode::Ask).await;
         session.set_approval_mode(ApprovalMode::Yolo).await.unwrap();
+        session.set_approval_mode(ApprovalMode::Ask).await.unwrap();
+        for preset in ["drift", "notify"] {
+            let mut changes = session.config_option_changes().unwrap();
+            session
+                .set_config_option("preset", &serde_json::json!(preset))
+                .await
+                .unwrap();
+            if preset == "notify" {
+                changes.changed().await.unwrap();
+            }
+            session.send_prompt("ask").await.unwrap();
+            finish_turn(&session, &mut events, ApprovalMode::Ask).await;
+        }
+        session.set_approval_mode(ApprovalMode::Yolo).await.unwrap();
         // Removing the selector instead requires local enforcement.
         session
             .set_config_option("preset", &serde_json::json!("local-only"))
@@ -175,6 +205,16 @@ async fn exercise(kind: &str, initial: ApprovalMode, resume: bool) {
         session.set_approval_mode(ApprovalMode::Ask).await.unwrap();
         session.send_prompt("ask").await.unwrap();
         finish_turn(&session, &mut events, ApprovalMode::Ask).await;
+    }
+    if kind == "acp" {
+        assert!(
+            session
+                .set_config_option("preset", &serde_json::json!("refuse"))
+                .await
+                .is_err()
+        );
+        assert!(session.config_options().await.is_err());
+        assert!(session.send_prompt("ask").await.is_err());
     }
     session.close().await.unwrap();
 }

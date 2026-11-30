@@ -25,6 +25,7 @@ pub struct AcpDriver;
 struct PendingRpc {
     reply: oneshot::Sender<std::result::Result<Value, String>>,
     requested_model: Option<String>,
+    requested_approval: Option<ApprovalMode>,
 }
 type RpcPendingMap = Arc<Mutex<Option<HashMap<u64, PendingRpc>>>>;
 
@@ -68,6 +69,14 @@ impl Catalog {
                 })
         })
     }
+    fn approval_conflicts(&self, mode: ApprovalMode) -> bool {
+        self.options.iter().any(|o| {
+            o["id"] == "approval"
+                && o["currentValue"]
+                    .as_str()
+                    .is_some_and(|v| v != mode.as_str())
+        })
+    }
     fn apply(&mut self, payload: &Value) {
         if let Some(options) = payload["configOptions"].as_array() {
             self.options.clone_from(options);
@@ -99,6 +108,7 @@ impl Catalog {
 pub struct AcpSession {
     provider_name: String,
     approval_mode: Arc<RwLock<ApprovalMode>>,
+    config_gate: Mutex<()>,
     session_id: RwLock<Option<String>>,
     catalog: Arc<std::sync::RwLock<Catalog>>,
     config_changes: tokio::sync::watch::Sender<u64>,
@@ -113,13 +123,14 @@ pub struct AcpSession {
 
 impl AcpSession {
     async fn rpc_call(&self, method: &str, params: Value) -> Result<Value> {
-        self.rpc_with_model(method, params, None).await
+        self.rpc(method, params, None, None).await
     }
-    async fn rpc_with_model(
+    async fn rpc(
         &self,
         method: &str,
         params: Value,
         model: Option<&str>,
+        approval: Option<ApprovalMode>,
     ) -> Result<Value> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = oneshot::channel();
@@ -136,6 +147,7 @@ impl AcpSession {
                 PendingRpc {
                     reply: tx,
                     requested_model: model.map(str::to_owned),
+                    requested_approval: approval,
                 },
             );
 
@@ -161,6 +173,30 @@ impl AcpSession {
             provider: self.provider_name.clone(),
             message,
         })
+    }
+
+    async fn enforce_approval(&self, mode: ApprovalMode, force: bool) -> Result<()> {
+        let (supported, conflict) = {
+            let c = self.catalog.read().unwrap();
+            (c.supports_native_approval(), c.approval_conflicts(mode))
+        };
+        if supported && (force || conflict) {
+            self.rpc("session/set_config_option", json!({"sessionId":self.session_id.read().await.clone(),"configId":"approval","value":mode.as_str()}), None, Some(mode)).await?;
+        }
+        if self.catalog.read().unwrap().approval_conflicts(mode) {
+            return Err(CoreError::Protocol {
+                provider: self.provider_name.clone(),
+                message: format!(
+                    "wrapped agent did not confirm approval policy {}",
+                    mode.as_str()
+                ),
+            });
+        }
+        Ok(())
+    }
+    async fn reconcile_approval(&self) -> Result<()> {
+        let mode = *self.approval_mode.read().await;
+        self.enforce_approval(mode, false).await
     }
 
     fn rpc_notify(&self, method: &str, params: &Value) -> Result<()> {
@@ -272,6 +308,18 @@ impl ProviderDriver for AcpDriver {
                             {
                                 reader_catalog.write().unwrap().confirm_model(&model);
                             }
+                            // An empty success acknowledges the write. Never overwrite an explicit
+                            // returned policy, or a notification later on the wire.
+                            if let Some(mode) = pending.requested_approval
+                                && !result["configOptions"].is_array()
+                            {
+                                let mut catalog = reader_catalog.write().unwrap();
+                                if let Some(o) =
+                                    catalog.options.iter_mut().find(|o| o["id"] == "approval")
+                                {
+                                    o["currentValue"] = json!(mode.as_str());
+                                }
+                            }
                             let _ = pending.reply.send(Ok(result));
                         }
                     }
@@ -313,6 +361,7 @@ impl ProviderDriver for AcpDriver {
         let session = Arc::new(AcpSession {
             provider_name: opts.provider_name.clone(),
             approval_mode,
+            config_gate: Mutex::new(()),
             session_id: RwLock::new(None),
             catalog,
             config_changes,
@@ -479,6 +528,8 @@ impl DriverSession for AcpSession {
     }
 
     async fn send_prompt(&self, prompt: &str) -> Result<()> {
+        let _gate = self.config_gate.lock().await;
+        self.reconcile_approval().await?;
         let sid = self
             .session_id
             .read()
@@ -504,6 +555,7 @@ impl DriverSession for AcpSession {
                 PendingRpc {
                     reply: tx,
                     requested_model: None,
+                    requested_approval: None,
                 },
             );
 
@@ -525,12 +577,31 @@ impl DriverSession for AcpSession {
                 ]
             }
         });
-        self.stdin_tx
-            .send(payload.to_string())
-            .map_err(|_| CoreError::ProcessExited {
-                provider: self.provider_name.clone(),
-                detail: "stdin channel closed".to_owned(),
-            })?;
+        // RPC registration and context preparation above can yield. Check again
+        // at enqueue, atomically with respect to incoming catalog snapshots.
+        let mode = *self.approval_mode.read().await;
+        let queued = {
+            let catalog = self.catalog.read().unwrap();
+            if catalog.approval_conflicts(mode) {
+                Err(CoreError::Protocol {
+                    provider: self.provider_name.clone(),
+                    message: "wrapped approval changed while submitting prompt".into(),
+                })
+            } else {
+                self.stdin_tx
+                    .send(payload.to_string())
+                    .map_err(|_| CoreError::ProcessExited {
+                        provider: self.provider_name.clone(),
+                        detail: "stdin channel closed".into(),
+                    })
+            }
+        };
+        if let Err(err) = queued {
+            if let Some(pending) = self.pending_rpc.lock().await.as_mut() {
+                pending.remove(&id);
+            }
+            return Err(err);
+        }
 
         let events_tx = self.events_tx.clone();
         tokio::spawn(async move {
@@ -608,23 +679,15 @@ impl DriverSession for AcpSession {
     }
 
     async fn set_approval_mode(&self, mode: ApprovalMode) -> Result<()> {
-        if self.catalog.read().unwrap().supports_native_approval() {
-            self.rpc_call(
-                "session/set_config_option",
-                json!({
-                    "sessionId": self.session_id.read().await.clone(),
-                    "configId": "approval",
-                    "value": mode.as_str()
-                }),
-            )
-            .await?;
-        }
+        let _gate = self.config_gate.lock().await;
+        self.enforce_approval(mode, true).await?;
         // ACP has no universal permission mode: resolve permission requests locally otherwise.
         *self.approval_mode.write().await = mode;
         Ok(())
     }
 
     async fn set_model(&self, model: &str) -> Result<()> {
+        let _gate = self.config_gate.lock().await;
         let sid = self
             .session_id
             .read()
@@ -644,7 +707,7 @@ impl DriverSession for AcpSession {
             .unwrap_or_else(|| "model".into());
 
         let res = self
-            .rpc_with_model(
+            .rpc(
                 "session/set_config_option",
                 json!({
                     "sessionId": sid,
@@ -652,22 +715,24 @@ impl DriverSession for AcpSession {
                     "value": model
                 }),
                 Some(model),
+                None,
             )
             .await;
 
         if res.is_err() {
             // Fallback to older ACP `session/set_model` if `set_config_option` is unsupported.
-            self.rpc_with_model(
+            self.rpc(
                 "session/set_model",
                 json!({
                     "sessionId": sid,
                     "modelId": model
                 }),
                 Some(model),
+                None,
             )
             .await?;
         }
-        Ok(())
+        self.reconcile_approval().await
     }
 
     fn config_option_changes(&self) -> Option<tokio::sync::watch::Receiver<u64>> {
@@ -675,10 +740,13 @@ impl DriverSession for AcpSession {
     }
 
     async fn config_options(&self) -> Result<Vec<Value>> {
+        let _gate = self.config_gate.lock().await;
+        self.reconcile_approval().await?;
         Ok(self.catalog.read().unwrap().options.clone())
     }
 
     async fn set_config_option(&self, id: &str, value: &Value) -> Result<()> {
+        let _gate = self.config_gate.lock().await;
         let sid = self
             .session_id
             .read()
@@ -695,7 +763,7 @@ impl DriverSession for AcpSession {
             }),
         )
         .await?;
-        Ok(())
+        self.reconcile_approval().await
     }
 
     async fn list_models(&self) -> Result<Vec<ModelInfo>> {
@@ -707,6 +775,7 @@ impl DriverSession for AcpSession {
     }
 
     async fn set_thinking_level(&self, level: ThinkingLevel) -> Result<()> {
+        let _gate = self.config_gate.lock().await;
         let cfg_id = self
             .catalog
             .read()
@@ -724,7 +793,7 @@ impl DriverSession for AcpSession {
         if result.get("configOptions").is_none() {
             self.catalog.write().unwrap().thinking = Some(level);
         }
-        Ok(())
+        self.reconcile_approval().await
     }
 
     async fn available_thinking_levels(&self) -> Result<Vec<ThinkingLevel>> {
