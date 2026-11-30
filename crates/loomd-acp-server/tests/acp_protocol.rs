@@ -1337,6 +1337,147 @@ async fn failed_catalog_discovery_does_not_create_session_records() {
 }
 
 #[tokio::test]
+async fn blocked_setter_and_same_provider_discovery_allow_cancel_and_close() {
+    for same_provider in [false, true] {
+        let sync = Arc::new(SlowDiscovery::default());
+        let factory = Arc::new(MockFactory {
+            discovery: Some(sync.clone()),
+            ..Default::default()
+        });
+        let (mut w, sr) = tokio::io::duplex(65536);
+        let (sw, r) = tokio::io::duplex(65536);
+        let mut lines = BufReader::new(r).lines();
+        let mut cfg = Config::default();
+        cfg.pi_compat.enabled = false;
+        let server = tokio::spawn(serve_io(
+            sr,
+            sw,
+            cfg,
+            factory,
+            AcpServerOptions {
+                pinned_provider: Some("agy".into()),
+                default_model: None,
+                approval: ApprovalMode::Ask,
+                cwd: std::env::temp_dir(),
+                ephemeral: true,
+            },
+        ));
+        send_json(&mut w, &json!({"id":1,"method":"session/new","params":{}})).await;
+        let sid = read_json(&mut lines).await["result"]["sessionId"].clone();
+        send_json(&mut w,&json!({"id":2,"method":"session/prompt","params":{"sessionId":sid,"prompt":"wait for cancel"}})).await;
+        while read_json(&mut lines).await["params"]["update"]["content"]["text"] != "waiting" {}
+        sync.pause_next.store(true, Ordering::SeqCst);
+        let req = if same_provider {
+            json!({"id":3,"method":"session/set_mode","params":{"sessionId":sid,"modeId":"agy"}})
+        } else {
+            json!({"id":3,"method":"session/set_config_option","params":{"sessionId":sid,"configId":"approval","value":"ask"}})
+        };
+        send_json(&mut w, &req).await;
+        tokio::time::timeout(std::time::Duration::from_secs(5), sync.entered.notified())
+            .await
+            .unwrap();
+        send_json(
+            &mut w,
+            &json!({"method":"session/cancel","params":{"sessionId":sid}}),
+        )
+        .await;
+        assert_eq!(
+            read_json(&mut lines).await["result"]["stopReason"],
+            "cancelled"
+        );
+        send_json(
+            &mut w,
+            &json!({"id":4,"method":"session/close","params":{"sessionId":sid}}),
+        )
+        .await;
+        assert_eq!(read_json(&mut lines).await["id"], 4);
+        sync.release.notify_one();
+        assert!(read_json(&mut lines).await["error"].is_object());
+        drop(w);
+        server.await.unwrap().unwrap();
+    }
+}
+
+#[tokio::test]
+async fn wrapped_approval_reconciliation_publishes_matching_model_choices() {
+    let script = r#"
+import json,sys
+model='X'; policy='ask'
+def options():
+    return [{'id':'approval','currentValue':policy,'options':[{'value':m} for m in ['ask','plan','auto-edit','yolo']]},{'id':'model','category':'model','currentValue':model,'options':[{'value':model,'name':model}]}]
+def emit(x): print(json.dumps(x),flush=True)
+for line in sys.stdin:
+    m=json.loads(line); method=m.get('method'); result={}
+    if method=='initialize': result={'protocolVersion':1}
+    if method=='session/new': result={'sessionId':'child','configOptions':options()}
+    if method=='session/set_config_option':
+        assert m['params']['configId']=='approval' and m['params']['value']=='ask'
+        if policy=='yolo': model='Y'
+        policy='ask'; result={'configOptions':options()}
+    if method=='session/prompt':
+        policy='yolo'; emit({'method':'session/update','params':{'sessionId':'child','update':{'sessionUpdate':'config_option_update','configOptions':options()}}});result={'stopReason':'end_turn'}
+    if 'id' in m: emit({'id':m['id'],'result':result})
+"#;
+    let mut cfg = Config::default();
+    cfg.pi_compat.enabled = false;
+    cfg.providers.get_mut("agy").unwrap().command =
+        vec!["python3".into(), "-u".into(), "-c".into(), script.into()];
+    let (mut w, sr) = tokio::io::duplex(65536);
+    let (sw, r) = tokio::io::duplex(65536);
+    let mut lines = BufReader::new(r).lines();
+    let server = tokio::spawn(serve_io(
+        sr,
+        sw,
+        cfg,
+        Arc::new(loomd_drivers::DefaultDriverFactory::default()),
+        AcpServerOptions {
+            pinned_provider: Some("agy".into()),
+            default_model: None,
+            approval: ApprovalMode::Ask,
+            cwd: std::env::temp_dir(),
+            ephemeral: true,
+        },
+    ));
+    send_json(&mut w, &json!({"id":1,"method":"session/new","params":{}})).await;
+    let created = read_json(&mut lines).await;
+    let sid = &created["result"]["sessionId"];
+    let check = |opts: &Value, id: &str| {
+        let opt = opts
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|o| o["id"] == "model")
+            .unwrap();
+        assert_eq!(opt["currentValue"], id);
+        assert_eq!(opt["options"].as_array().unwrap().len(), 1);
+        assert_eq!(opt["options"][0]["value"], id);
+    };
+    check(&created["result"]["configOptions"], "X");
+    send_json(
+        &mut w,
+        &json!({"id":2,"method":"session/prompt","params":{"sessionId":sid,"prompt":"drift"}}),
+    )
+    .await;
+    let (mut finished, mut pushed) = (false, false);
+    while !finished || !pushed {
+        let msg = read_json(&mut lines).await;
+        finished |= msg["id"] == 2;
+        if let Some(opts) = msg.pointer("/params/update/configOptions") {
+            check(opts, "Y");
+            pushed = true;
+        }
+    }
+    send_json(
+        &mut w,
+        &json!({"id":3,"method":"session/load","params":{"sessionId":sid}}),
+    )
+    .await;
+    check(&read_json(&mut lines).await["result"]["configOptions"], "Y");
+    drop(w);
+    server.await.unwrap().unwrap();
+}
+
+#[tokio::test]
 async fn pi_without_effort_query_still_exposes_models_on_new_and_cold_load() {
     let (mut w, sr) = tokio::io::duplex(65536);
     let (sw, r) = tokio::io::duplex(65536);
@@ -1433,7 +1574,7 @@ async fn change_during_new_snapshot_is_published_after_response_and_survives_loa
             .unwrap()["currentValue"]
             .clone()
     };
-    assert_eq!(model(&created["result"]["configOptions"]), "change-on-read");
+    assert_eq!(model(&created["result"]["configOptions"]), "pi/default");
     let update = read_json(&mut lines).await;
     assert_eq!(
         model(&update["params"]["update"]["configOptions"]),

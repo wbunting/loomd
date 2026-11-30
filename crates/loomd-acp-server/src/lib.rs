@@ -35,6 +35,7 @@ struct LiveAcpSession {
     // Invalidate reads staged before an outer setter, even when its response
     // is the only source of a new wrapped catalog (no driver notification).
     config_revision: u64,
+    config_writes: Arc<Mutex<()>>,
     provider_name: String,
     cwd: PathBuf,
     approval: ApprovalMode,
@@ -278,7 +279,6 @@ impl ServerState {
                     }
                     guard.config_revision
                 };
-                let models = driver.list_models().await.unwrap_or_default();
                 let options = match driver.config_options().await {
                     Ok(opts) => opts,
                     Err(err) => {
@@ -286,6 +286,7 @@ impl ServerState {
                         continue;
                     }
                 };
+                let models = driver.list_models().await.unwrap_or_default();
                 let Some(live) = session.upgrade() else {
                     break;
                 };
@@ -477,9 +478,6 @@ impl ServerState {
 
         let changes = driver.config_option_changes();
         let native_id = driver.native_session_id();
-        let active_model = driver.current_model().or(requested_model);
-
-        let models = driver.list_models().await.unwrap_or_default();
         let options = match driver.config_options().await {
             Ok(opts) => opts,
             Err(err) => {
@@ -491,6 +489,8 @@ impl ServerState {
                 return;
             }
         };
+        let models = driver.list_models().await.unwrap_or_default();
+        let active_model = driver.current_model().or(requested_model);
         let record = match self.store.lock().await.create_session(
             "ACP session",
             &requested_provider,
@@ -522,6 +522,7 @@ impl ServerState {
         let live = Arc::new(Mutex::new(LiveAcpSession {
             closed: false,
             config_revision: 0,
+            config_writes: Default::default(),
             provider_name: requested_provider,
             cwd,
             approval: self.opts.approval,
@@ -554,8 +555,8 @@ impl ServerState {
                     (guard.driver.clone(), guard.config_revision)
                 };
                 let changes = driver.config_option_changes();
-                let models = driver.list_models().await.unwrap_or_default();
                 let options = driver.config_options().await;
+                let models = driver.list_models().await.unwrap_or_default();
                 let guard = existing.lock().await;
                 if guard.closed {
                     self.send_error(id, -32002, "session closed during load");
@@ -627,6 +628,18 @@ impl ServerState {
         };
 
         let changes = driver.config_option_changes();
+        let options = match driver.config_options().await {
+            Ok(opts) => opts,
+            Err(err) => {
+                if let Some(b) = &bridge {
+                    b.shutdown().await;
+                }
+                let _ = driver.close().await;
+                self.send_error(id, -32000, err.to_string());
+                return;
+            }
+        };
+        let models = driver.list_models().await.unwrap_or_default();
         let resumed_model = driver.current_model();
         // A resumed provider may no longer support the stored selection. Save what
         // it actually selected before acknowledging load, even for an idle session.
@@ -646,18 +659,6 @@ impl ServerState {
             return;
         }
         let active_model = resumed_model.or(record.model);
-        let models = driver.list_models().await.unwrap_or_default();
-        let options = match driver.config_options().await {
-            Ok(opts) => opts,
-            Err(err) => {
-                if let Some(b) = &bridge {
-                    b.shutdown().await;
-                }
-                let _ = driver.close().await;
-                self.send_error(id, -32000, err.to_string());
-                return;
-            }
-        };
         let meta = Self::build_session_metadata(
             &self.config,
             &record.id,
@@ -683,6 +684,7 @@ impl ServerState {
         let live = Arc::new(Mutex::new(LiveAcpSession {
             closed: false,
             config_revision: 0,
+            config_writes: Default::default(),
             provider_name: record.provider,
             cwd,
             approval: self.opts.approval,
@@ -763,63 +765,107 @@ impl ServerState {
             }
             return;
         }
-        let mut guard = sess_arc.lock().await;
-        match config_id {
-            "model" => {
-                if let Err(err) = guard.driver.set_model(string_value).await {
-                    self.send_error(id, -32000, err.to_string());
-                    return;
-                }
+        let writes = sess_arc.lock().await.config_writes.clone();
+        let _write = writes.lock().await;
+        let driver = {
+            let guard = sess_arc.lock().await;
+            if guard.closed {
+                self.send_error(id, -32002, "session closed");
+                return;
             }
+            guard.driver.clone()
+        };
+        let mut approval = None;
+        let result = match config_id {
+            "model" => driver.set_model(string_value).await,
             "approval" => match string_value.parse::<ApprovalMode>() {
                 Ok(mode) => {
-                    if let Err(err) = guard.driver.set_approval_mode(mode).await {
-                        self.send_error(id, -32000, err.to_string());
-                        return;
-                    }
-                    guard.approval = mode;
+                    approval = Some(mode);
+                    driver.set_approval_mode(mode).await
                 }
                 Err(err) => {
                     self.send_error(id, -32602, err.to_string());
                     return;
                 }
             },
-            other => {
-                if let Err(err) = guard.driver.set_config_option(other, value).await {
-                    self.send_error(id, -32602, err.to_string());
-                    return;
-                }
-            }
-        }
-
-        guard.config_revision = guard.config_revision.wrapping_add(1);
-        if let Err(err) = guard.sync_model(sid, &self.store).await {
-            self.send_error(id, -32000, err.to_string());
+            other => driver.set_config_option(other, value).await,
+        };
+        if let Err(err) = result {
+            self.send_error(
+                id,
+                if matches!(config_id, "model" | "approval") {
+                    -32000
+                } else {
+                    -32602
+                },
+                err.to_string(),
+            );
             return;
         }
-        let models = guard.driver.list_models().await.unwrap_or_default();
-        let options = match guard.driver.config_options().await {
-            Ok(opts) => opts,
-            Err(err) => {
+        let revision = {
+            let mut guard = sess_arc.lock().await;
+            if guard.closed || !Arc::ptr_eq(&guard.driver, &driver) {
+                self.send_error(id, -32000, "session changed during setter");
+                return;
+            }
+            if let Some(mode) = approval {
+                guard.approval = mode;
+            }
+            guard.config_revision = guard.config_revision.wrapping_add(1);
+            if let Err(err) = guard.sync_model(sid, &self.store).await {
                 self.send_error(id, -32000, err.to_string());
                 return;
             }
+            guard.config_revision
         };
-        let meta = Self::build_session_metadata(
-            &self.config,
-            sid,
-            &guard.provider_name,
-            guard.model.as_deref(),
-            guard.approval,
-            &models,
-            options,
-        );
-        self.send_result(
-            id,
-            &json!({
-                "configOptions": meta.get("configOptions").cloned().unwrap_or_else(|| json!([]))
-            }),
-        );
+        if let Err(msg) = self
+            .publish_live_catalog(sid, &sess_arc, &driver, revision, |meta| {
+                self.send_result(id, &json!({"configOptions":meta["configOptions"]}))
+            })
+            .await
+        {
+            self.send_error(id, -32000, msg);
+        }
+    }
+
+    async fn publish_live_catalog(
+        &self,
+        sid: &str,
+        session: &Mutex<LiveAcpSession>,
+        driver: &Arc<dyn DriverSession>,
+        revision: u64,
+        publish: impl FnOnce(&Value) + Send,
+    ) -> std::result::Result<(), String> {
+        loop {
+            let changes = driver.config_option_changes();
+            // A native approval restoration in config_options may change the model catalog.
+            let options = driver.config_options().await.map_err(|e| e.to_string())?;
+            let models = driver.list_models().await.unwrap_or_default();
+            let mut guard = session.lock().await;
+            if guard.closed
+                || !Arc::ptr_eq(driver, &guard.driver)
+                || revision != guard.config_revision
+            {
+                return Err("session changed during catalog discovery".into());
+            }
+            if changes.is_some_and(|rx| rx.has_changed().unwrap_or(false)) {
+                continue;
+            }
+            guard
+                .sync_model(sid, &self.store)
+                .await
+                .map_err(|e| e.to_string())?;
+            publish(&Self::build_session_metadata(
+                &self.config,
+                sid,
+                &guard.provider_name,
+                guard.model.as_deref(),
+                guard.approval,
+                &models,
+                options,
+            ));
+            return Ok(());
+        }
     }
 
     async fn switch_session_provider(
@@ -842,7 +888,12 @@ impl ServerState {
             .cloned()
             .ok_or_else(|| format!("session not found: {sid}"))?;
 
+        let writes = sess_arc.lock().await.config_writes.clone();
+        let _write = writes.lock().await;
         let guard = sess_arc.lock().await;
+        if guard.closed {
+            return Err("session closed".into());
+        }
         let original = guard.driver.clone();
         let approval = guard.approval;
         let provider = resolved.provider.as_str();
@@ -868,9 +919,11 @@ impl ServerState {
             && resolved.model.is_none()
             && resolved.effort.is_none()
         {
-            let (_, meta) = snapshot(original, guard.model.clone()).await?;
-            publish(&meta);
-            return Ok(());
+            let revision = guard.config_revision;
+            drop(guard);
+            return self
+                .publish_live_catalog(sid, &sess_arc, &original, revision, publish)
+                .await;
         }
         let cwd = guard.cwd.clone();
         drop(guard); // Starting/discovering an external provider must not block cancel.
