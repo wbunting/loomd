@@ -32,6 +32,8 @@ struct PendingApproval {
 
 pub struct AcpSession {
     provider_name: String,
+    approval_mode: Arc<RwLock<ApprovalMode>>,
+    approval_config_id: RwLock<Option<String>>,
     session_id: RwLock<Option<String>>,
     current_model: Arc<RwLock<Option<String>>>,
     available_models: Arc<RwLock<Vec<ModelInfo>>>,
@@ -141,7 +143,8 @@ impl ProviderDriver for AcpDriver {
         let reader_events = events_tx.clone();
         let reader_stdin = spawned.stdin_tx.clone();
         let reader_provider = opts.provider_name.clone();
-        let approval_mode = opts.approval;
+        let approval_mode = Arc::new(RwLock::new(opts.approval));
+        let reader_approval = Arc::clone(&approval_mode);
 
         tokio::spawn(async move {
             let mut lines = spawned.stdout.lines();
@@ -191,7 +194,7 @@ impl ProviderDriver for AcpDriver {
                         let rpc_id = msg.get("id").cloned().unwrap_or(Value::Null);
                         handle_acp_server_request(
                             &reader_provider,
-                            approval_mode,
+                            *reader_approval.read().await,
                             rpc_id,
                             method,
                             &params,
@@ -227,6 +230,8 @@ impl ProviderDriver for AcpDriver {
 
         let session = Arc::new(AcpSession {
             provider_name: opts.provider_name.clone(),
+            approval_mode,
+            approval_config_id: RwLock::new(None),
             session_id: RwLock::new(None),
             current_model,
             available_models,
@@ -327,6 +332,26 @@ impl ProviderDriver for AcpDriver {
             })?
             .to_owned();
         *session.session_id.write().await = Some(sid.clone());
+
+        // Only forward native policy values when the agent advertises loomd-compatible options.
+        if let Some(options) = session_result
+            .get("configOptions")
+            .and_then(Value::as_array)
+        {
+            *session.approval_config_id.write().await = options.iter().find_map(|option| {
+                (option["id"] == "approval"
+                    && option
+                        .get("options")
+                        .and_then(Value::as_array)
+                        .is_some_and(|values| {
+                            ["ask", "auto-edit", "yolo", "plan"]
+                                .iter()
+                                .all(|mode| values.iter().any(|v| v["value"] == *mode))
+                        }))
+                .then(|| "approval".to_owned())
+            });
+        }
+        session.set_approval_mode(opts.approval).await?;
 
         // Extract standard ACP configOptions (model selector + thinking level) & models metadata
         let (detected_model, model_cfg_id, models) = extract_acp_models(&session_result);
@@ -544,6 +569,23 @@ impl DriverSession for AcpSession {
                 provider: self.provider_name.clone(),
                 detail: "stdin channel closed".to_owned(),
             })
+    }
+
+    async fn set_approval_mode(&self, mode: ApprovalMode) -> Result<()> {
+        if let Some(config_id) = self.approval_config_id.read().await.clone() {
+            self.rpc_call(
+                "session/set_config_option",
+                json!({
+                    "sessionId": self.session_id.read().await.clone(),
+                    "configId": config_id,
+                    "value": mode.as_str()
+                }),
+            )
+            .await?;
+        }
+        // ACP has no universal permission mode: resolve permission requests locally otherwise.
+        *self.approval_mode.write().await = mode;
+        Ok(())
     }
 
     async fn set_model(&self, model: &str) -> Result<()> {

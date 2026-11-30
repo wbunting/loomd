@@ -571,7 +571,12 @@ impl ServerState {
             }
             "approval" => match value.parse::<ApprovalMode>() {
                 Ok(mode) => {
-                    sess_arc.lock().await.approval = mode;
+                    let mut guard = sess_arc.lock().await;
+                    if let Err(err) = guard.driver.set_approval_mode(mode).await {
+                        self.send_error(id, -32000, err.to_string());
+                        return;
+                    }
+                    guard.approval = mode;
                 }
                 Err(err) => {
                     self.send_error(id, -32602, err.to_string());
