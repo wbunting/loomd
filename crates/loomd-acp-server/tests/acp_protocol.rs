@@ -15,6 +15,8 @@ use tokio::sync::{Mutex, mpsc};
 
 #[derive(Default)]
 struct SlowDiscovery {
+    pause_next: AtomicBool,
+    trigger: std::sync::Mutex<Option<tokio::sync::watch::Sender<u64>>>,
     entered: tokio::sync::Notify,
     release: tokio::sync::Notify,
     closing: tokio::sync::Notify,
@@ -184,6 +186,17 @@ impl DriverSession for MockSession {
     }
 
     async fn config_options(&self) -> Result<Vec<Value>> {
+        if self.provider == "agy"
+            && let Some(sync) = &self.discovery
+        {
+            *sync.trigger.lock().unwrap() = Some(self.config_changes.clone());
+            if sync.pause_next.swap(false, Ordering::SeqCst) {
+                let effort = self.effort.lock().await.clone();
+                sync.entered.notify_one();
+                sync.release.notified().await;
+                return Ok(vec![json!({"id":"effort","currentValue":effort})]);
+            }
+        }
         if self.provider == "claude"
             && let Some(sync) = &self.discovery
         {
@@ -217,6 +230,10 @@ impl DriverSession for MockSession {
     }
 
     async fn set_config_option(&self, id: &str, value: &Value) -> Result<()> {
+        if id == "silent-effort" {
+            *self.effort.lock().await = value.as_str().unwrap().to_owned();
+            return Ok(());
+        }
         if id == "preset" {
             *self.model.lock().await = value.as_str().map(str::to_string);
             return Ok(());
@@ -871,6 +888,95 @@ async fn handoff_discovery_allows_cancel_then_publishes_snapshot_before_watch() 
         drop(w);
         server.await.unwrap().unwrap();
     }
+}
+
+#[tokio::test]
+async fn staged_catalog_reads_do_not_overwrite_a_setter_or_block_close_and_cancel() {
+    let sync = Arc::new(SlowDiscovery::default());
+    let factory = Arc::new(MockFactory {
+        discovery: Some(sync.clone()),
+        ..Default::default()
+    });
+    let (mut w, sr) = tokio::io::duplex(65536);
+    let (sw, r) = tokio::io::duplex(65536);
+    let mut lines = BufReader::new(r).lines();
+    let mut cfg = Config::default();
+    cfg.pi_compat.enabled = false;
+    let server = tokio::spawn(serve_io(
+        sr,
+        sw,
+        cfg,
+        factory,
+        AcpServerOptions {
+            pinned_provider: Some("agy".into()),
+            default_model: None,
+            approval: ApprovalMode::Ask,
+            cwd: std::env::temp_dir(),
+            ephemeral: true,
+        },
+    ));
+    send_json(&mut w, &json!({"id":1,"method":"session/new","params":{}})).await;
+    let sid = read_json(&mut lines).await["result"]["sessionId"].clone();
+    sync.pause_next.store(true, Ordering::SeqCst);
+    sync.trigger
+        .lock()
+        .unwrap()
+        .as_ref()
+        .unwrap()
+        .send_modify(|n| *n += 1);
+    tokio::time::timeout(std::time::Duration::from_secs(5), sync.entered.notified())
+        .await
+        .unwrap();
+    send_json(&mut w,&json!({"id":2,"method":"session/set_config_option","params":{"sessionId":sid,"configId":"silent-effort","value":"high"}})).await;
+    let changed = read_json(&mut lines).await;
+    assert!(
+        changed["result"]["configOptions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|o| o["id"] == "effort" && o["currentValue"] == "high")
+    );
+    sync.release.notify_one();
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(100), lines.next_line())
+            .await
+            .is_err(),
+        "stale watcher update"
+    );
+    send_json(&mut w, &json!({"id":3,"method":"session/new","params":{}})).await;
+    let other = read_json(&mut lines).await["result"]["sessionId"].clone();
+    send_json(&mut w,&json!({"id":4,"method":"session/prompt","params":{"sessionId":other,"prompt":"wait for cancel"}})).await;
+    while read_json(&mut lines).await["params"]["update"]["content"]["text"] != "waiting" {}
+    sync.pause_next.store(true, Ordering::SeqCst);
+    send_json(
+        &mut w,
+        &json!({"id":5,"method":"session/load","params":{"sessionId":sid}}),
+    )
+    .await;
+    tokio::time::timeout(std::time::Duration::from_secs(5), sync.entered.notified())
+        .await
+        .unwrap();
+    send_json(
+        &mut w,
+        &json!({"method":"session/cancel","params":{"sessionId":other}}),
+    )
+    .await;
+    assert_eq!(
+        read_json(&mut lines).await["result"]["stopReason"],
+        "cancelled"
+    );
+    send_json(
+        &mut w,
+        &json!({"id":6,"method":"session/close","params":{"sessionId":sid}}),
+    )
+    .await;
+    assert_eq!(read_json(&mut lines).await["id"], 6);
+    sync.release.notify_one();
+    let stale = read_json(&mut lines).await;
+    assert_eq!(stale["id"], 5);
+    assert!(stale["error"].is_object());
+    drop(w);
+    server.await.unwrap().unwrap();
 }
 
 #[tokio::test]

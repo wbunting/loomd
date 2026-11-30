@@ -31,6 +31,10 @@ pub struct AcpServerOptions {
 }
 
 struct LiveAcpSession {
+    closed: bool,
+    // Invalidate reads staged before an outer setter, even when its response
+    // is the only source of a new wrapped catalog (no driver notification).
+    config_revision: u64,
     provider_name: String,
     cwd: PathBuf,
     approval: ApprovalMode,
@@ -44,6 +48,7 @@ struct LiveAcpSession {
 
 impl LiveAcpSession {
     async fn shutdown(&mut self) {
+        self.closed = true;
         // Ranked drivers publish child retirement while closing. Teardown is not
         // a catalog change: stop observing it before the driver drops its child.
         if let Some(task) = self.config_watcher.take() {
@@ -263,6 +268,16 @@ impl ServerState {
                 // Provider RPCs can stall. Never hold the live-session lock (or a
                 // strong session reference) while discovering capabilities.
                 let generation = *changes.borrow_and_update();
+                let revision = {
+                    let Some(live) = session.upgrade() else {
+                        break;
+                    };
+                    let guard = live.lock().await;
+                    if guard.closed || !Arc::ptr_eq(&guard.driver, &driver) {
+                        break;
+                    }
+                    guard.config_revision
+                };
                 let models = driver.list_models().await.unwrap_or_default();
                 let options = match driver.config_options().await {
                     Ok(opts) => opts,
@@ -277,6 +292,9 @@ impl ServerState {
                 let mut guard = live.lock().await;
                 if !Arc::ptr_eq(&guard.driver, &driver) || guard.config_watcher.is_none() {
                     break;
+                }
+                if guard.closed || guard.config_revision != revision {
+                    continue;
                 }
                 let db = store.lock().await;
                 // Recheck after the last await; persist and publish one generation.
@@ -502,6 +520,8 @@ impl ServerState {
         );
 
         let live = Arc::new(Mutex::new(LiveAcpSession {
+            closed: false,
+            config_revision: 0,
             provider_name: requested_provider,
             cwd,
             approval: self.opts.approval,
@@ -522,27 +542,51 @@ impl ServerState {
             return;
         };
 
-        if let Some(existing) = self.sessions.lock().await.get(sid).cloned() {
-            let guard = existing.lock().await;
-            let models = guard.driver.list_models().await.unwrap_or_default();
-            let options = match guard.driver.config_options().await {
-                Ok(opts) => opts,
-                Err(err) => {
-                    self.send_error(id, -32000, err.to_string());
+        let existing = { self.sessions.lock().await.get(sid).cloned() };
+        if let Some(existing) = existing {
+            loop {
+                let (driver, revision) = {
+                    let guard = existing.lock().await;
+                    if guard.closed {
+                        self.send_error(id, -32002, "session closed during load");
+                        return;
+                    }
+                    (guard.driver.clone(), guard.config_revision)
+                };
+                let changes = driver.config_option_changes();
+                let models = driver.list_models().await.unwrap_or_default();
+                let options = driver.config_options().await;
+                let guard = existing.lock().await;
+                if guard.closed {
+                    self.send_error(id, -32002, "session closed during load");
                     return;
                 }
-            };
-            let meta = Self::build_session_metadata(
-                &self.config,
-                sid,
-                &guard.provider_name,
-                guard.model.as_deref(),
-                guard.approval,
-                &models,
-                options,
-            );
-            self.send_result(id, &meta);
-            return;
+                if !Arc::ptr_eq(&guard.driver, &driver)
+                    || guard.config_revision != revision
+                    || changes.is_some_and(|rx| rx.has_changed().unwrap_or(false))
+                {
+                    continue;
+                }
+                match options {
+                    Ok(options) => self.send_result(
+                        id,
+                        &Self::build_session_metadata(
+                            &self.config,
+                            sid,
+                            &guard.provider_name,
+                            driver
+                                .current_model()
+                                .or_else(|| guard.model.clone())
+                                .as_deref(),
+                            guard.approval,
+                            &models,
+                            options,
+                        ),
+                    ),
+                    Err(err) => self.send_error(id, -32000, err.to_string()),
+                }
+                return;
+            }
         }
 
         let record = match self.store.lock().await.get_session(sid) {
@@ -637,6 +681,8 @@ impl ServerState {
             None
         };
         let live = Arc::new(Mutex::new(LiveAcpSession {
+            closed: false,
+            config_revision: 0,
             provider_name: record.provider,
             cwd,
             approval: self.opts.approval,
@@ -706,20 +752,20 @@ impl ServerState {
             return;
         };
 
-        match config_id {
-            "provider" => {
-                if let Err(msg) = self
-                    .switch_session_provider(sid, string_value, |meta| {
-                        self.send_result(id, &json!({"configOptions":meta["configOptions"]}));
-                    })
-                    .await
-                {
-                    self.send_error(id, -32000, msg);
-                }
-                return;
+        if config_id == "provider" {
+            if let Err(msg) = self
+                .switch_session_provider(sid, string_value, |meta| {
+                    self.send_result(id, &json!({"configOptions":meta["configOptions"]}));
+                })
+                .await
+            {
+                self.send_error(id, -32000, msg);
             }
+            return;
+        }
+        let mut guard = sess_arc.lock().await;
+        match config_id {
             "model" => {
-                let guard = sess_arc.lock().await;
                 if let Err(err) = guard.driver.set_model(string_value).await {
                     self.send_error(id, -32000, err.to_string());
                     return;
@@ -727,7 +773,6 @@ impl ServerState {
             }
             "approval" => match string_value.parse::<ApprovalMode>() {
                 Ok(mode) => {
-                    let mut guard = sess_arc.lock().await;
                     if let Err(err) = guard.driver.set_approval_mode(mode).await {
                         self.send_error(id, -32000, err.to_string());
                         return;
@@ -740,7 +785,6 @@ impl ServerState {
                 }
             },
             other => {
-                let guard = sess_arc.lock().await;
                 if let Err(err) = guard.driver.set_config_option(other, value).await {
                     self.send_error(id, -32602, err.to_string());
                     return;
@@ -748,7 +792,7 @@ impl ServerState {
             }
         }
 
-        let mut guard = sess_arc.lock().await;
+        guard.config_revision = guard.config_revision.wrapping_add(1);
         if let Err(err) = guard.sync_model(sid, &self.store).await {
             self.send_error(id, -32000, err.to_string());
             return;
@@ -885,6 +929,7 @@ impl ServerState {
             if let Err(err) = persisted {
                 // The durable row is unchanged, but its driver is stopped. Remove
                 // only this instance so a subsequent load can reopen the record.
+                guard.closed = true;
                 drop(guard);
                 let mut sessions = self.sessions.lock().await;
                 if sessions
