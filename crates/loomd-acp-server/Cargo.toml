@@ -19,3 +19,4 @@ uuid.workspace = true
 
 [dev-dependencies]
 async-trait.workspace = true
+rusqlite.workspace = true

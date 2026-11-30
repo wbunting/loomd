@@ -47,6 +47,8 @@ pub struct SessionStartOptions {
     pub resume_native_id: Option<String>,
     /// Ranked candidates must not silently substitute another model.
     pub require_model: bool,
+    /// Keep the configured model across wrapped catalog changes, not just at startup.
+    pub pin_model: bool,
     pub effort: Option<String>,
     /// Additional system-level context (e.g. Pi Agent Skills catalog and tool guidelines)
     /// injected into the underlying harness when supported.
@@ -79,6 +81,7 @@ impl SessionStartOptions {
             thinking_level: None,
             resume_native_id,
             require_model: false,
+            pin_model: false,
             effort: None,
             system_context: None,
             mcp_servers: Vec::new(),
@@ -89,9 +92,15 @@ impl SessionStartOptions {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PromptDispatch {
+    Sent,
+    CancelledBeforeSend,
+}
+
 /// Live, stateful session bound to an underlying agent CLI process.
 #[async_trait]
-pub trait DriverSession: Send + Sync {
+pub trait DriverSession: Send + Sync + 'static {
     /// Logical provider name from `config.toml`.
     fn provider_name(&self) -> &str;
 
@@ -108,11 +117,43 @@ pub trait DriverSession: Send + Sync {
     /// Events stream asynchronously via the channel returned by `ProviderDriver::start_session`.
     async fn send_prompt(&self, prompt: &str) -> Result<()>;
 
+    /// Report whether the body was delivered. No turn events are emitted for
+    /// CancelledBeforeSend; callers can retain one-shot context and reply directly.
+    async fn dispatch_prompt(&self, prompt: &str) -> Result<PromptDispatch> {
+        self.send_prompt(prompt).await?;
+        Ok(PromptDispatch::Sent)
+    }
+
+    /// Wrapped drivers can register their enqueue/cancel ordering before outer hooks run.
+    fn prompt_epoch(&self) -> Option<tokio::sync::watch::Receiver<u64>> {
+        None
+    }
+    async fn dispatch_registered(
+        &self,
+        prompt: &str,
+        _registration: Option<tokio::sync::watch::Receiver<u64>>,
+    ) -> Result<PromptDispatch> {
+        self.dispatch_prompt(prompt).await
+    }
+
     /// Request interruption/cancellation of the currently running turn.
     async fn interrupt(&self) -> Result<()>;
 
     /// Change the live tool policy. Implementations must update both native protocol
     /// settings (where available) and their handling of future permission requests.
+    /// Apply an independent, process-local approval policy without provider I/O.
+    /// False leaves policy unchanged and requires the serialized async setter.
+    fn set_local_approval(&self, _mode: ApprovalMode) -> bool {
+        false
+    }
+    /// Capture the ordering of a native write before releasing the session lock.
+    /// Drivers with a local fast path must not commit over a later local policy.
+    fn prepare_approval_write(
+        self: Arc<Self>,
+        mode: ApprovalMode,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send + 'static>> {
+        Box::pin(async move { self.set_approval_mode(mode).await })
+    }
     async fn set_approval_mode(&self, _mode: ApprovalMode) -> Result<()> {
         Err(CoreError::Unsupported {
             provider: self.provider_name().to_owned(),
@@ -139,6 +180,48 @@ pub trait DriverSession: Send + Sync {
 
     /// Switch the model inside the current session, if supported.
     async fn set_model(&self, model: &str) -> Result<()>;
+
+    fn config_option_changes(&self) -> Option<tokio::sync::watch::Receiver<u64>> {
+        None
+    }
+
+    /// Non-model ACP options supported by the active wrapped session.
+    async fn config_options(&self) -> Result<Vec<serde_json::Value>> {
+        Ok(Vec::new())
+    }
+
+    /// Metadata for an already-live client. Discovery is not authorization to
+    /// dispatch a prompt or confirmation that a candidate is ready for handoff.
+    async fn live_config_options(&self) -> Result<Vec<serde_json::Value>> {
+        self.config_options().await
+    }
+
+    /// Options advertised for write validation. A protocol driver with a local
+    /// catalog can validate recovery writes even when policy reconciliation fails.
+    async fn config_options_for_write(&self) -> Result<Vec<serde_json::Value>> {
+        self.config_options().await
+    }
+
+    /// Routers can validate an option outside the caller's write lock. Pin the
+    /// child that advertised it so a failover cannot redirect the mutation.
+    async fn prepare_option_target(&self, _id: &str) -> Result<Option<Arc<dyn DriverSession>>> {
+        Ok(None)
+    }
+    async fn set_prepared_option(
+        &self,
+        _target: Option<Arc<dyn DriverSession>>,
+        id: &str,
+        value: &serde_json::Value,
+    ) -> Result<()> {
+        self.set_config_option(id, value).await
+    }
+
+    async fn set_config_option(&self, id: &str, _value: &serde_json::Value) -> Result<()> {
+        Err(crate::error::CoreError::Protocol {
+            provider: self.provider_name().to_owned(),
+            message: format!("unsupported config option: {id}"),
+        })
+    }
 
     /// Return known/advertised models for this session, if available.
     async fn list_models(&self) -> Result<Vec<ModelInfo>> {

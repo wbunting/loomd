@@ -1019,7 +1019,8 @@ fn handle_runtime_event(
                 );
                 runtime.assistant_buf.clear();
             }
-            let keep_blocked = stop_reason == StopReason::Error && runtime.turn_blocked_by_error;
+            let keep_blocked = matches!(stop_reason, StopReason::Error | StopReason::TransportLost)
+                && runtime.turn_blocked_by_error;
             runtime.turn_blocked_by_error = false;
             if !keep_blocked {
                 runtime

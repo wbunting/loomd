@@ -96,10 +96,20 @@ pub fn spawn_line_process(
 }
 
 /// Gracefully terminate a spawned child process.
-pub async fn shutdown_child(child: &Arc<Mutex<Child>>) {
+pub async fn shutdown_child(child: &Arc<Mutex<Child>>) -> Result<()> {
     let mut guard = child.lock().await;
-    let _ = guard.start_kill();
-    let _ = tokio::time::timeout(std::time::Duration::from_secs(2), guard.wait()).await;
+    if guard.try_wait()?.is_none() {
+        guard.start_kill()?;
+        tokio::time::timeout(std::time::Duration::from_secs(2), guard.wait())
+            .await
+            .map_err(|_| {
+                std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "provider did not exit after kill",
+                )
+            })??;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -157,6 +167,6 @@ mod tests {
             .await
             .expect("read line");
         assert_eq!(line.trim(), "ENV=unset EXPLICIT=ok");
-        shutdown_child(&spawned.child).await;
+        shutdown_child(&spawned.child).await.unwrap();
     }
 }

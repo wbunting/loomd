@@ -22,25 +22,126 @@ use crate::process::{shutdown_child, spawn_line_process};
 #[derive(Debug, Default)]
 pub struct AcpDriver;
 
-type RpcPendingMap =
-    Arc<Mutex<Option<HashMap<u64, oneshot::Sender<std::result::Result<Value, String>>>>>>;
+struct PendingRpc {
+    reply: oneshot::Sender<std::result::Result<Value, String>>,
+    requested_model: Option<String>,
+    requested_approval: Option<ApprovalMode>,
+}
+type RpcPendingMap = Arc<Mutex<Option<HashMap<u64, PendingRpc>>>>;
 
 struct PendingApproval {
     rpc_id: Value,
     options: Vec<ApprovalOption>,
 }
 
+/// Config options are replacement snapshots. Legacy models are independent and
+/// survive an options-only update. Publish raw and typed views under one lock.
+#[derive(Default)]
+struct Catalog {
+    // Once a native policy write succeeds, keep checking explicit reports of drift.
+    controlled_approval: bool,
+    options: Vec<Value>,
+    legacy_models: Value,
+    // A catalog-less agent can still acknowledge a model switch.
+    confirmed_model: Option<String>,
+    current_model: Option<String>,
+    models: Vec<ModelInfo>,
+    model_id: Option<String>,
+    thinking: Option<ThinkingLevel>,
+    thinking_id: Option<String>,
+    levels: Vec<ThinkingLevel>,
+}
+
+impl Catalog {
+    fn supports_native_approval(&self) -> bool {
+        fn has_choice(entries: &[Value], mode: &str) -> bool {
+            entries
+                .iter()
+                .any(|entry| match entry["options"].as_array() {
+                    Some(group) => has_choice(group, mode),
+                    None => entry["value"].as_str() == Some(mode),
+                })
+        }
+        self.options.iter().any(|option| {
+            option["id"] == "approval"
+                && option["options"].as_array().is_some_and(|values| {
+                    ["ask", "auto-edit", "yolo", "plan"]
+                        .iter()
+                        .all(|mode| has_choice(values, mode))
+                })
+        })
+    }
+    // A removed selector cannot enforce a native policy. Keep the history bit
+    // so an incompatible selector reappearing later is still checked for drift.
+    fn approval_is_local(&self) -> bool {
+        !self.supports_native_approval()
+            && !(self.controlled_approval && self.options.iter().any(|o| o["id"] == "approval"))
+    }
+    fn approval_conflicts(&self, mode: ApprovalMode) -> bool {
+        if self.approval_is_local() {
+            return false;
+        }
+        self.options.iter().any(|o| {
+            o["id"] == "approval"
+                && o["currentValue"]
+                    .as_str()
+                    .is_some_and(|v| v != mode.as_str())
+        })
+    }
+    /// Return whether an observer's catalog changed, not merely whether the
+    /// provider sent a snapshot. Some children echo it on every policy write.
+    fn apply(&mut self, payload: &Value) -> bool {
+        let changed = payload["configOptions"]
+            .as_array()
+            .is_some_and(|opts| opts != &self.options)
+            || payload
+                .get("models")
+                .is_some_and(|models| models != &self.legacy_models);
+        // An empty setter reply can update these independently of the raw options.
+        let previous_model = self.current_model.take();
+        let previous_thinking = self.thinking;
+        if let Some(options) = payload["configOptions"].as_array() {
+            self.options.clone_from(options);
+            (self.thinking, self.thinking_id, self.levels) = extract_acp_thinking(payload);
+        }
+        if let Some(models) = payload.get("models") {
+            self.legacy_models = models.clone();
+        }
+        let had_selector = self.model_id.is_some();
+        (self.current_model, self.model_id, self.models) = extract_acp_models(
+            &json!({"configOptions": self.options, "models": self.legacy_models}),
+        );
+        if had_selector || self.model_id.is_some() || payload.get("models").is_some() {
+            self.confirmed_model = None;
+        }
+        if self.current_model.is_none() {
+            self.current_model.clone_from(&self.confirmed_model);
+        }
+        changed || previous_model != self.current_model || previous_thinking != self.thinking
+    }
+    fn confirm_model(&mut self, model: &str) {
+        self.confirmed_model = Some(model.into());
+        if self.legacy_models.is_object() {
+            self.legacy_models["currentModelId"] = json!(model);
+        }
+        self.current_model = Some(model.into());
+    }
+}
+
+use loomd_core::driver::PromptDispatch;
+
 pub struct AcpSession {
+    pinned_model: Option<String>,
+    weak: std::sync::Weak<Self>,
     provider_name: String,
-    approval_mode: Arc<RwLock<ApprovalMode>>,
-    approval_config_id: RwLock<Option<String>>,
+    approval_mode: Arc<std::sync::RwLock<ApprovalMode>>,
+    local_approval_revision: AtomicU64,
+    config_gate: Arc<Mutex<()>>,
+    // Serialize cancel with the final, non-awaiting enqueue to the child.
+    prompt_epoch: tokio::sync::watch::Sender<u64>,
     session_id: RwLock<Option<String>>,
-    current_model: Arc<RwLock<Option<String>>>,
-    available_models: Arc<RwLock<Vec<ModelInfo>>>,
-    model_config_id: Arc<RwLock<Option<String>>>,
-    thinking_level: RwLock<Option<ThinkingLevel>>,
-    thinking_config_id: RwLock<Option<String>>,
-    available_thinking: RwLock<Vec<ThinkingLevel>>,
+    catalog: Arc<std::sync::RwLock<Catalog>>,
+    config_changes: tokio::sync::watch::Sender<u64>,
     pending_system_context: Mutex<Option<String>>,
     next_id: AtomicU64,
     stdin_tx: mpsc::UnboundedSender<String>,
@@ -51,7 +152,113 @@ pub struct AcpSession {
 }
 
 impl AcpSession {
+    // Caller owns config_gate. A preset (or policy reconciliation) can replace
+    // the entire catalog; a successful RPC alone does not confirm the model.
+    fn notify_config_change(&self) {
+        self.config_changes.send_modify(|n| *n = n.wrapping_add(1));
+    }
+
+    // A successful wrapped RPC has already applied its reply to the catalog.
+    // If the postcondition fails, the caller gets an error rather than that catalog.
+    async fn finish_wrapped_write(&self, expected_effort: Option<ThinkingLevel>) -> Result<()> {
+        let result = self.reconcile_option_write().await.and_then(|()| {
+            if let Some(level) = expected_effort
+                && self.current_thinking_level() != Some(level)
+            {
+                return Err(CoreError::Protocol {
+                    provider: self.provider_name.clone(),
+                    message: format!(
+                        "ACP did not confirm requested thinking level {}",
+                        level.as_str()
+                    ),
+                });
+            }
+            Ok(())
+        });
+        if result.is_err() {
+            self.notify_config_change();
+        }
+        result
+    }
+    async fn reconcile_option_write(&self) -> Result<()> {
+        self.reconcile_approval().await?;
+        self.restore_model_pin().await
+    }
+    async fn restore_model_pin(&self) -> Result<()> {
+        if let Some(pin) = &self.pinned_model
+            && self.current_model().as_ref() != Some(pin)
+        {
+            self.write_model(pin).await?;
+            if self.current_model().as_ref() != Some(pin) {
+                return Err(CoreError::Protocol {
+                    provider: self.provider_name.clone(),
+                    message: format!("wrapped provider did not confirm ranked model {pin}"),
+                });
+            }
+        }
+        Ok(())
+    }
+    async fn write_model(&self, model: &str) -> Result<()> {
+        let sid = self
+            .session_id
+            .read()
+            .await
+            .clone()
+            .ok_or_else(|| CoreError::Protocol {
+                provider: self.provider_name.clone(),
+                message: "ACP session not initialized".to_owned(),
+            })?;
+
+        let cfg_id = self
+            .catalog
+            .read()
+            .unwrap()
+            .model_id
+            .clone()
+            .unwrap_or_else(|| "model".into());
+
+        let res = self
+            .rpc(
+                "session/set_config_option",
+                json!({
+                    "sessionId": sid,
+                    "configId": cfg_id,
+                    "value": model
+                }),
+                Some(model),
+                None,
+            )
+            .await;
+
+        if res.is_err() {
+            // Fallback to older ACP `session/set_model` if `set_config_option` is unsupported.
+            self.rpc(
+                "session/set_model",
+                json!({
+                    "sessionId": sid,
+                    "modelId": model
+                }),
+                Some(model),
+                None,
+            )
+            .await?;
+        }
+        // The model RPC succeeded even if restoring the owned approval policy
+        // fails. In that case no setter result will carry the applied catalog.
+        self.reconcile_approval()
+            .await
+            .inspect_err(|_| self.notify_config_change())
+    }
     async fn rpc_call(&self, method: &str, params: Value) -> Result<Value> {
+        self.rpc(method, params, None, None).await
+    }
+    async fn rpc(
+        &self,
+        method: &str,
+        params: Value,
+        model: Option<&str>,
+        approval: Option<ApprovalMode>,
+    ) -> Result<Value> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = oneshot::channel();
         self.pending_rpc
@@ -62,7 +269,14 @@ impl AcpSession {
                 provider: self.provider_name.clone(),
                 detail: "stdout closed".into(),
             })?
-            .insert(id, tx);
+            .insert(
+                id,
+                PendingRpc {
+                    reply: tx,
+                    requested_model: model.map(str::to_owned),
+                    requested_approval: approval,
+                },
+            );
 
         let payload = json!({
             "jsonrpc": "2.0",
@@ -86,6 +300,57 @@ impl AcpSession {
             provider: self.provider_name.clone(),
             message,
         })
+    }
+
+    async fn enforce_approval(&self, mode: ApprovalMode, force: bool) -> Result<()> {
+        let (supported, conflict) = {
+            let c = self.catalog.read().unwrap();
+            (c.supports_native_approval(), c.approval_conflicts(mode))
+        };
+        if supported && (force || conflict) {
+            self.rpc("session/set_config_option", json!({"sessionId":self.session_id.read().await.clone(),"configId":"approval","value":mode.as_str()}), None, Some(mode)).await?;
+        }
+        if self.catalog.read().unwrap().approval_conflicts(mode) {
+            return Err(CoreError::Protocol {
+                provider: self.provider_name.clone(),
+                message: format!(
+                    "wrapped agent did not confirm approval policy {}",
+                    mode.as_str()
+                ),
+            });
+        }
+        Ok(())
+    }
+    async fn apply_approval_write(&self, mode: ApprovalMode, revision: u64) -> Result<()> {
+        let _gate = self.config_gate.lock().await;
+        let superseded = || CoreError::Protocol {
+            provider: self.provider_name.clone(),
+            message: "approval write superseded".into(),
+        };
+        if self.local_approval_revision.load(Ordering::Relaxed) != revision {
+            return Err(superseded());
+        }
+        let result = self.enforce_approval(mode, true).await;
+        {
+            let mut policy = self.approval_mode.write().unwrap();
+            if self.local_approval_revision.load(Ordering::Relaxed) == revision {
+                result?;
+                *policy = mode;
+                return Ok(());
+            }
+        }
+        // A late reply may also restore a native selector. Repair drift
+        // against the current policy, never the obsolete requested one.
+        let repair = self.reconcile_approval().await;
+        // No setter result will carry the late reply's catalog. Publish the
+        // final snapshot even if restoring the newer policy itself failed.
+        self.notify_config_change();
+        repair?;
+        Err(superseded())
+    }
+    async fn reconcile_approval(&self) -> Result<()> {
+        let mode = *self.approval_mode.read().unwrap();
+        self.enforce_approval(mode, false).await
     }
 
     fn rpc_notify(&self, method: &str, params: &Value) -> Result<()> {
@@ -131,19 +396,17 @@ impl ProviderDriver for AcpDriver {
         let pending_rpc: RpcPendingMap = Arc::new(Mutex::new(Some(HashMap::new())));
         let pending_approvals: Arc<Mutex<HashMap<String, PendingApproval>>> =
             Arc::new(Mutex::new(HashMap::new()));
-        let current_model = Arc::new(RwLock::new(opts.model.clone()));
-        let available_models = Arc::new(RwLock::new(Vec::new()));
-        let model_config_id = Arc::new(RwLock::new(None));
+        let catalog = Arc::new(std::sync::RwLock::new(Catalog::default()));
+        let (config_changes, _) = tokio::sync::watch::channel(0u64);
 
         let reader_rpc = Arc::clone(&pending_rpc);
         let reader_approvals = Arc::clone(&pending_approvals);
-        let reader_model = Arc::clone(&current_model);
-        let reader_models = Arc::clone(&available_models);
-        let reader_model_cfg_id = Arc::clone(&model_config_id);
+        let reader_catalog = catalog.clone();
+        let reader_config_changes = config_changes.clone();
         let reader_events = events_tx.clone();
         let reader_stdin = spawned.stdin_tx.clone();
         let reader_provider = opts.provider_name.clone();
-        let approval_mode = Arc::new(RwLock::new(opts.approval));
+        let approval_mode = Arc::new(std::sync::RwLock::new(opts.approval));
         let reader_approval = Arc::clone(&approval_mode);
 
         tokio::spawn(async move {
@@ -158,13 +421,28 @@ impl ProviderDriver for AcpDriver {
                     continue;
                 };
 
+                let snapshot_changed = if let Some(snapshot) =
+                    msg.get("result").or_else(|| msg.pointer("/params/update"))
+                    && (snapshot["configOptions"].is_array() || snapshot.get("models").is_some())
+                {
+                    reader_catalog.write().unwrap().apply(snapshot)
+                } else {
+                    false
+                };
+                if snapshot_changed
+                    && msg.get("method").and_then(Value::as_str) == Some("session/update")
+                {
+                    reader_config_changes
+                        .send_modify(|generation| *generation = generation.wrapping_add(1));
+                }
+
                 let has_method = msg.get("method").and_then(Value::as_str).is_some();
                 let has_id = msg.get("id").is_some_and(|v| !v.is_null());
 
                 if has_id && !has_method {
                     // JSON-RPC response to one of our requests
                     if let Some(id) = msg.get("id").and_then(Value::as_u64)
-                        && let Some(tx) = reader_rpc
+                        && let Some(pending) = reader_rpc
                             .lock()
                             .await
                             .as_mut()
@@ -180,9 +458,34 @@ impl ProviderDriver for AcpDriver {
                                 .get("data")
                                 .filter(|v| !v.is_null())
                                 .map_or(err_msg.clone(), |d| format!("{err_msg}: {d}"));
-                            let _ = tx.send(Err(detail));
+                            let _ = pending.reply.send(Err(detail));
                         } else {
-                            let _ = tx.send(Ok(msg.get("result").cloned().unwrap_or(Value::Null)));
+                            let result = msg.get("result").cloned().unwrap_or(Value::Null);
+                            // Confirm on the single reader, before applying any later notification.
+                            if let Some(model) = pending.requested_model
+                                && extract_acp_models(&result).0.is_none()
+                            {
+                                reader_catalog.write().unwrap().confirm_model(&model);
+                            }
+                            // An empty success acknowledges the write. Never overwrite an explicit
+                            // returned policy, or a notification later on the wire.
+                            if let Some(mode) = pending.requested_approval {
+                                let mut catalog = reader_catalog.write().unwrap();
+                                catalog.controlled_approval = true;
+                                if !result["configOptions"].is_array()
+                                    && let Some(o) =
+                                        catalog.options.iter_mut().find(|o| o["id"] == "approval")
+                                {
+                                    o["currentValue"] = json!(mode.as_str());
+                                }
+                                // A declined policy yields an outer error, not a catalog.
+                                // Publish other changes in that reply, but never wake a
+                                // live discovery read for an unchanged repair echo.
+                                if snapshot_changed && catalog.approval_conflicts(mode) {
+                                    reader_config_changes.send_modify(|n| *n = n.wrapping_add(1));
+                                }
+                            }
+                            let _ = pending.reply.send(Ok(result));
                         }
                     }
                     continue;
@@ -192,9 +495,10 @@ impl ProviderDriver for AcpDriver {
                     let params = msg.get("params").cloned().unwrap_or(Value::Null);
                     if has_id {
                         let rpc_id = msg.get("id").cloned().unwrap_or(Value::Null);
+                        let mode = *reader_approval.read().unwrap();
                         handle_acp_server_request(
                             &reader_provider,
-                            *reader_approval.read().await,
+                            mode,
                             rpc_id,
                             method,
                             &params,
@@ -204,16 +508,8 @@ impl ProviderDriver for AcpDriver {
                         )
                         .await;
                     } else {
-                        handle_acp_notification(
-                            &reader_provider,
-                            method,
-                            &params,
-                            &reader_model,
-                            &reader_models,
-                            &reader_model_cfg_id,
-                            &reader_events,
-                        )
-                        .await;
+                        handle_acp_notification(&reader_provider, method, &params, &reader_events)
+                            .await;
                     }
                 }
             }
@@ -228,22 +524,17 @@ impl ProviderDriver for AcpDriver {
             reader_rpc.lock().await.take();
         });
 
-        let session = Arc::new(AcpSession {
+        let session = Arc::new_cyclic(|weak| AcpSession {
+            weak: weak.clone(),
+            pinned_model: opts.model.clone().filter(|_| opts.pin_model),
             provider_name: opts.provider_name.clone(),
             approval_mode,
-            approval_config_id: RwLock::new(None),
+            local_approval_revision: AtomicU64::new(0),
+            config_gate: Default::default(),
+            prompt_epoch: tokio::sync::watch::channel(0).0,
             session_id: RwLock::new(None),
-            current_model,
-            available_models,
-            model_config_id,
-            thinking_level: RwLock::new(
-                opts.effort
-                    .as_deref()
-                    .and_then(|s| s.parse::<ThinkingLevel>().ok())
-                    .or(opts.thinking_level),
-            ),
-            thinking_config_id: RwLock::new(None),
-            available_thinking: RwLock::new(ThinkingLevel::standard().to_vec()),
+            catalog,
+            config_changes,
             pending_system_context: Mutex::new(opts.system_context.clone()),
             next_id: AtomicU64::new(1),
             stdin_tx: spawned.stdin_tx,
@@ -333,61 +624,21 @@ impl ProviderDriver for AcpDriver {
             .to_owned();
         *session.session_id.write().await = Some(sid.clone());
 
-        // Only forward native policy values when the agent advertises loomd-compatible options.
-        if let Some(options) = session_result
-            .get("configOptions")
-            .and_then(Value::as_array)
-        {
-            *session.approval_config_id.write().await = options.iter().find_map(|option| {
-                (option["id"] == "approval"
-                    && option
-                        .get("options")
-                        .and_then(Value::as_array)
-                        .is_some_and(|values| {
-                            ["ask", "auto-edit", "yolo", "plan"]
-                                .iter()
-                                .all(|mode| values.iter().any(|v| v["value"] == *mode))
-                        }))
-                .then(|| "approval".to_owned())
-            });
-        }
         session.set_approval_mode(opts.approval).await?;
 
-        // Extract standard ACP configOptions (model selector + thinking level) & models metadata
-        let (detected_model, model_cfg_id, models) = extract_acp_models(&session_result);
-        if model_cfg_id.is_some() {
-            *session.model_config_id.write().await = model_cfg_id;
+        if opts.effort.is_none()
+            && let Some(level) = opts.thinking_level
+        {
+            let _ = session.set_thinking_level(level).await;
         }
-        if !models.is_empty() {
-            *session.available_models.write().await = models;
-        }
-
-        let (detected_thinking, thinking_cfg_id, avail_thinking) =
-            extract_acp_thinking(&session_result);
-        *session.thinking_config_id.write().await = thinking_cfg_id;
-        if !avail_thinking.is_empty() {
-            *session.available_thinking.write().await = avail_thinking;
-        }
-        if let Some(requested_thinking) = opts.thinking_level {
-            let _ = session.set_thinking_level(requested_thinking).await;
-        } else if let Some(lvl) = detected_thinking {
-            *session.thinking_level.write().await = Some(lvl);
-        }
-
-        if let Some(requested_model) = opts.model.as_deref() {
-            if detected_model.as_deref() != Some(requested_model)
-                && let Err(err) = session.set_model(requested_model).await
-            {
-                if opts.require_model {
-                    return Err(err);
-                }
-                tracing::debug!(provider = %opts.provider_name, %err, "ACP initial model switch skipped");
-                if let Some(model) = detected_model {
-                    *session.current_model.write().await = Some(model);
-                }
+        if let Some(model) = opts.model.as_deref()
+            && session.current_model().as_deref() != Some(model)
+            && let Err(err) = session.set_model(model).await
+        {
+            if opts.require_model {
+                return Err(err);
             }
-        } else if let Some(model) = detected_model {
-            *session.current_model.write().await = Some(model);
+            tracing::debug!(provider = %opts.provider_name, %err, "ACP initial model switch skipped");
         }
 
         if let Some(level) = opts.effort.as_deref() {
@@ -413,10 +664,30 @@ impl ProviderDriver for AcpDriver {
             }
         }
 
+        session.reconcile_option_write().await?;
+        if let Some(level) = opts.effort.as_deref() {
+            let catalog = session.catalog.read().unwrap();
+            if !catalog
+                .options
+                .iter()
+                .any(|o| o["id"] == "thought_level" && o["currentValue"] == level)
+                || session
+                    .pinned_model
+                    .as_ref()
+                    .is_some_and(|pin| catalog.current_model.as_ref() != Some(pin))
+            {
+                return Err(CoreError::Protocol {
+                    provider: opts.provider_name,
+                    message: format!(
+                        "ACP final model/effort snapshot does not confirm requested thought_level {level}"
+                    ),
+                });
+            }
+        }
         let _ = events_tx.send(RuntimeEvent::SessionStarted {
             provider: opts.provider_name,
             native_session_id: Some(sid),
-            model: session.current_model.read().await.clone(),
+            model: session.current_model(),
         });
 
         Ok((session, events_rx))
@@ -434,7 +705,7 @@ impl DriverSession for AcpSession {
     }
 
     fn current_model(&self) -> Option<String> {
-        self.current_model.try_read().ok().and_then(|g| g.clone())
+        self.catalog.read().unwrap().current_model.clone()
     }
 
     fn capabilities(&self) -> DriverCapabilities {
@@ -449,6 +720,56 @@ impl DriverSession for AcpSession {
     }
 
     async fn send_prompt(&self, prompt: &str) -> Result<()> {
+        if self.dispatch_prompt(prompt).await? == PromptDispatch::CancelledBeforeSend {
+            let _ = self.events_tx.send(RuntimeEvent::TurnCompleted {
+                stop_reason: StopReason::Cancelled,
+                usage: None,
+            });
+        }
+        Ok(())
+    }
+    async fn dispatch_prompt(&self, prompt: &str) -> Result<PromptDispatch> {
+        self.dispatch_registered(prompt, self.prompt_epoch()).await
+    }
+    fn prompt_epoch(&self) -> Option<tokio::sync::watch::Receiver<u64>> {
+        Some(self.prompt_epoch.subscribe())
+    }
+    async fn dispatch_registered(
+        &self,
+        prompt: &str,
+        registration: Option<tokio::sync::watch::Receiver<u64>>,
+    ) -> Result<PromptDispatch> {
+        let mut cancelled = registration.unwrap_or_else(|| self.prompt_epoch.subscribe());
+        if cancelled.has_changed().unwrap_or(true) {
+            return Ok(PromptDispatch::CancelledBeforeSend);
+        }
+        let epoch = *cancelled.borrow();
+        let gate = tokio::select! {biased; _=cancelled.changed()=>return Ok(PromptDispatch::CancelledBeforeSend),g=self.config_gate.clone().lock_owned()=>g};
+        // Native approval writes and unsolicited catalog updates can also move
+        // the model. Repair against the committed policy before final enqueue.
+        let conflict = {
+            let catalog = self.catalog.read().unwrap();
+            catalog.approval_conflicts(*self.approval_mode.read().unwrap())
+                || self
+                    .pinned_model
+                    .as_ref()
+                    .is_some_and(|pin| catalog.current_model.as_ref() != Some(pin))
+        };
+        let _gate = if conflict {
+            // Once a restoration RPC is on the wire it must keep the config gate
+            // until its reply, even if the waiting turn has already been stopped.
+            let session = self.weak.upgrade().expect("live ACP session");
+            let restore = tokio::spawn(async move {
+                let result = session.reconcile_option_write().await;
+                // This internal write has no outer setter response. Publish even
+                // on partial failure or Stop: the child may already have changed.
+                session.notify_config_change();
+                result.map(|()| gate)
+            });
+            tokio::select! {biased;_=cancelled.changed()=>return Ok(PromptDispatch::CancelledBeforeSend),res=restore=>res.map_err(|e|CoreError::Config(e.to_string()))??}
+        } else {
+            gate
+        };
         let sid = self
             .session_id
             .read()
@@ -456,45 +777,63 @@ impl DriverSession for AcpSession {
             .clone()
             .ok_or_else(|| CoreError::Protocol {
                 provider: self.provider_name.clone(),
-                message: "ACP session not initialized".to_owned(),
+                message: "ACP session not initialized".into(),
             })?;
-
+        let mut context = self.pending_system_context.lock().await;
+        let mut table = self.pending_rpc.lock().await;
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = oneshot::channel();
-        self.pending_rpc
-            .lock()
-            .await
-            .as_mut()
-            .ok_or_else(|| CoreError::ProcessExited {
+        {
+            // If cancel wins, leave both context and RPC table untouched. Otherwise
+            // interrupt must enqueue its notification after this prompt.
+            let generation = self.prompt_epoch.borrow();
+            if *generation != epoch {
+                return Ok(PromptDispatch::CancelledBeforeSend);
+            }
+            let catalog = self.catalog.read().unwrap();
+            if self
+                .pinned_model
+                .as_ref()
+                .is_some_and(|pin| catalog.current_model.as_ref() != Some(pin))
+            {
+                return Err(CoreError::Protocol {
+                    provider: self.provider_name.clone(),
+                    message: "wrapped provider changed its ranked model before dispatch".into(),
+                });
+            }
+            if catalog.approval_conflicts(*self.approval_mode.read().unwrap()) {
+                return Err(CoreError::Protocol {
+                    provider: self.provider_name.clone(),
+                    message: "wrapped approval changed while submitting prompt".into(),
+                });
+            }
+            let pending = table.as_mut().ok_or_else(|| CoreError::ProcessExited {
                 provider: self.provider_name.clone(),
                 detail: "stdout closed".into(),
-            })?
-            .insert(id, tx);
-
-        let effective_prompt = match self.pending_system_context.lock().await.take() {
-            Some(ctx) if !ctx.trim().is_empty() => {
-                format!("<loomd_context>\n{ctx}\n</loomd_context>\n\n{prompt}")
-            }
-            _ => prompt.to_owned(),
-        };
-
-        let payload = json!({
-            "jsonrpc": "2.0",
-            "id": id,
-            "method": "session/prompt",
-            "params": {
-                "sessionId": sid,
-                "prompt": [
-                    { "type": "text", "text": effective_prompt }
-                ]
-            }
-        });
-        self.stdin_tx
-            .send(payload.to_string())
-            .map_err(|_| CoreError::ProcessExited {
-                provider: self.provider_name.clone(),
-                detail: "stdin channel closed".to_owned(),
             })?;
+            let body = match context.as_ref() {
+                Some(ctx) if !ctx.trim().is_empty() => {
+                    format!("<loomd_context>\n{ctx}\n</loomd_context>\n\n{prompt}")
+                }
+                _ => prompt.to_owned(),
+            };
+            let payload = json!({"jsonrpc":"2.0","id":id,"method":"session/prompt","params":{"sessionId":sid,"prompt":[{"type":"text","text":body}]}});
+            self.stdin_tx
+                .send(payload.to_string())
+                .map_err(|_| CoreError::ProcessExited {
+                    provider: self.provider_name.clone(),
+                    detail: "stdin channel closed".into(),
+                })?;
+            pending.insert(
+                id,
+                PendingRpc {
+                    reply: tx,
+                    requested_model: None,
+                    requested_approval: None,
+                },
+            );
+            context.take();
+        }
 
         let events_tx = self.events_tx.clone();
         tokio::spawn(async move {
@@ -529,21 +868,26 @@ impl DriverSession for AcpSession {
                         fatal: true,
                     });
                     let _ = events_tx.send(RuntimeEvent::TurnCompleted {
-                        stop_reason: StopReason::Error,
+                        stop_reason: StopReason::TransportLost,
                         usage: None,
                     });
                 }
             }
         });
 
-        Ok(())
+        Ok(PromptDispatch::Sent)
     }
 
     async fn interrupt(&self) -> Result<()> {
-        if let Some(sid) = self.session_id.read().await.clone() {
-            self.rpc_notify("session/cancel", &json!({ "sessionId": sid }))?;
-        }
-        Ok(())
+        let sid = self.session_id.read().await.clone();
+        let mut result = Ok(());
+        self.prompt_epoch.send_modify(|epoch| {
+            *epoch = epoch.wrapping_add(1);
+            if let Some(sid) = sid {
+                result = self.rpc_notify("session/cancel", &json!({"sessionId":sid}));
+            }
+        });
+        result
     }
 
     async fn respond_approval(&self, request_id: &str, decision: ApprovalDecision) -> Result<()> {
@@ -571,24 +915,70 @@ impl DriverSession for AcpSession {
             })
     }
 
-    async fn set_approval_mode(&self, mode: ApprovalMode) -> Result<()> {
-        if let Some(config_id) = self.approval_config_id.read().await.clone() {
-            self.rpc_call(
-                "session/set_config_option",
-                json!({
-                    "sessionId": self.session_id.read().await.clone(),
-                    "configId": config_id,
-                    "value": mode.as_str()
-                }),
-            )
-            .await?;
+    fn set_local_approval(&self, mode: ApprovalMode) -> bool {
+        let catalog = self.catalog.read().unwrap();
+        if !catalog.approval_is_local() {
+            return false;
         }
-        // ACP has no universal permission mode: resolve permission requests locally otherwise.
-        *self.approval_mode.write().await = mode;
-        Ok(())
+        let mut policy = self.approval_mode.write().unwrap();
+        self.local_approval_revision.fetch_add(1, Ordering::Relaxed);
+        *policy = mode;
+        true
+    }
+    fn prepare_approval_write(
+        self: Arc<Self>,
+        mode: ApprovalMode,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send + 'static>> {
+        let revision = self.local_approval_revision.load(Ordering::Relaxed);
+        Box::pin(async move { self.apply_approval_write(mode, revision).await })
+    }
+    async fn set_approval_mode(&self, mode: ApprovalMode) -> Result<()> {
+        self.apply_approval_write(mode, self.local_approval_revision.load(Ordering::Relaxed))
+            .await
     }
 
     async fn set_model(&self, model: &str) -> Result<()> {
+        let _gate = self.config_gate.lock().await;
+        self.write_model(model).await
+    }
+
+    fn config_option_changes(&self) -> Option<tokio::sync::watch::Receiver<u64>> {
+        Some(self.config_changes.subscribe())
+    }
+
+    async fn live_config_options(&self) -> Result<Vec<Value>> {
+        match self.config_options().await {
+            Err(err @ CoreError::Protocol { .. }) => {
+                // The child may advertise its only recovery control in the same
+                // snapshot that refuses native approval. The server owns the
+                // displayed approval selector; dispatch still checks native policy.
+                tracing::warn!(%err,"publishing advertised controls despite native policy refusal");
+                self.config_options_for_write().await
+            }
+            result => result,
+        }
+    }
+
+    async fn config_options_for_write(&self) -> Result<Vec<Value>> {
+        Ok(self.catalog.read().unwrap().options.clone())
+    }
+
+    async fn config_options(&self) -> Result<Vec<Value>> {
+        // With no native permission policy to reconcile, this is a snapshot
+        // read. A permission response need not wait for unrelated child I/O.
+        {
+            let catalog = self.catalog.read().unwrap();
+            if catalog.approval_is_local() {
+                return Ok(catalog.options.clone());
+            }
+        }
+        let _gate = self.config_gate.lock().await;
+        self.reconcile_approval().await?;
+        Ok(self.catalog.read().unwrap().options.clone())
+    }
+
+    async fn set_config_option(&self, id: &str, value: &Value) -> Result<()> {
+        let _gate = self.config_gate.lock().await;
         let sid = self
             .session_id
             .read()
@@ -596,86 +986,54 @@ impl DriverSession for AcpSession {
             .clone()
             .ok_or_else(|| CoreError::Protocol {
                 provider: self.provider_name.clone(),
-                message: "ACP session not initialized".to_owned(),
+                message: "ACP session not initialized".into(),
             })?;
-
-        let cfg_id = self
-            .model_config_id
-            .read()
-            .await
-            .clone()
-            .unwrap_or_else(|| "model".to_owned());
-
-        let res = self
-            .rpc_call(
-                "session/set_config_option",
-                json!({
-                    "sessionId": sid,
-                    "configId": cfg_id,
-                    "value": model
-                }),
-            )
-            .await;
-
-        if let Ok(val) = res {
-            let (detected_model, detected_cfg_id, models) = extract_acp_models(&val);
-            if let Some(id) = detected_cfg_id {
-                *self.model_config_id.write().await = Some(id);
-            }
-            if !models.is_empty() {
-                *self.available_models.write().await = models;
-            }
-            *self.current_model.write().await =
-                Some(detected_model.unwrap_or_else(|| model.to_owned()));
-        } else {
-            // Fallback to older ACP `session/set_model` if `set_config_option` is unsupported.
-            self.rpc_call(
-                "session/set_model",
-                json!({
-                    "sessionId": sid,
-                    "modelId": model
-                }),
-            )
-            .await?;
-            *self.current_model.write().await = Some(model.to_owned());
-        }
-        Ok(())
+        self.rpc_call(
+            "session/set_config_option",
+            json!({
+                "sessionId": sid, "configId": id, "value": value
+            }),
+        )
+        .await?;
+        self.finish_wrapped_write(None).await
     }
 
     async fn list_models(&self) -> Result<Vec<ModelInfo>> {
-        Ok(self.available_models.read().await.clone())
+        Ok(self.catalog.read().unwrap().models.clone())
     }
 
     fn current_thinking_level(&self) -> Option<ThinkingLevel> {
-        self.thinking_level.try_read().ok().and_then(|g| *g)
+        self.catalog.read().unwrap().thinking
     }
 
     async fn set_thinking_level(&self, level: ThinkingLevel) -> Result<()> {
-        if let (Some(sid), Some(cfg_id)) = (
-            self.session_id.read().await.clone(),
-            self.thinking_config_id.read().await.clone(),
-        ) {
-            let _ = self
-                .rpc_call(
-                    "session/set_config_option",
-                    json!({
-                        "sessionId": sid,
-                        "configId": cfg_id,
-                        "value": level.as_str()
-                    }),
-                )
-                .await;
+        let _gate = self.config_gate.lock().await;
+        let cfg_id = self
+            .catalog
+            .read()
+            .unwrap()
+            .thinking_id
+            .clone()
+            .ok_or_else(|| CoreError::Config("agent does not advertise effort".into()))?;
+        let sid = self.session_id.read().await.clone();
+        let result = self
+            .rpc_call(
+                "session/set_config_option",
+                json!({"sessionId":sid,"configId":cfg_id,"value":level.as_str()}),
+            )
+            .await?;
+        if result.get("configOptions").is_none() {
+            self.catalog.write().unwrap().thinking = Some(level);
         }
-        *self.thinking_level.write().await = Some(level);
-        Ok(())
+        self.finish_wrapped_write(Some(level)).await
     }
 
     async fn available_thinking_levels(&self) -> Result<Vec<ThinkingLevel>> {
-        Ok(self.available_thinking.read().await.clone())
+        Ok(self.catalog.read().unwrap().levels.clone())
     }
 
     async fn close(&self) -> Result<()> {
-        shutdown_child(&self.child).await;
+        shutdown_child(&self.child).await?;
         Ok(())
     }
 }
@@ -765,9 +1123,6 @@ async fn handle_acp_notification(
     provider: &str,
     method: &str,
     params: &Value,
-    current_model: &Arc<RwLock<Option<String>>>,
-    available_models: &Arc<RwLock<Vec<ModelInfo>>>,
-    model_config_id: &Arc<RwLock<Option<String>>>,
     events_tx: &mpsc::UnboundedSender<RuntimeEvent>,
 ) {
     if method != "session/update" {
@@ -782,18 +1137,8 @@ async fn handle_acp_notification(
         .unwrap_or_default();
 
     match kind {
-        "config_option_update" => {
-            let (detected_model, detected_cfg_id, models) = extract_acp_models(update);
-            if let Some(id) = detected_cfg_id {
-                *model_config_id.write().await = Some(id);
-            }
-            if !models.is_empty() {
-                *available_models.write().await = models;
-            }
-            if let Some(model) = detected_model {
-                *current_model.write().await = Some(model);
-            }
-        }
+        // Already applied to the latest snapshot and delivered via the watch channel.
+        "config_option_update" => {}
         "agent_message_chunk" => {
             if let Some(text) = update.pointer("/content/text").and_then(Value::as_str)
                 && !text.is_empty()
@@ -1081,7 +1426,10 @@ fn extract_acp_thinking(
     {
         for opt in opts {
             let id = opt.get("id").and_then(Value::as_str).unwrap_or_default();
-            let category = opt.get("category").and_then(Value::as_str).unwrap_or_default();
+            let category = opt
+                .get("category")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
             let is_thinking = matches!(
                 category,
                 "thought_level" | "thinking" | "reasoning_effort" | "effort"
@@ -1207,6 +1555,29 @@ mod tests {
         assert_eq!(models[2].provider.as_deref(), Some("openai"));
     }
 
+    #[test]
+    fn legacy_models_survive_option_replacement_and_effort_uses_latest_selector() {
+        let effort = |id: &str, v: &str| json!({"id":id,"category":"thought_level","currentValue":v,"options":[{"value":"low"},{"value":"high"}]});
+        let mut c = Catalog::default();
+        c.apply(&json!({"models":{"currentModelId":"legacy","availableModels":[{"modelId":"legacy"}]}, "configOptions":[effort("effort","low")]}));
+        c.apply(&json!({"configOptions":[effort("depth","high")]}));
+        assert_eq!(c.current_model.as_deref(), Some("legacy"));
+        assert_eq!(c.models[0].id, "legacy");
+        assert_eq!(c.thinking, Some(ThinkingLevel::High));
+        assert_eq!(c.thinking_id.as_deref(), Some("depth"));
+        assert_eq!(c.levels, vec![ThinkingLevel::Low, ThinkingLevel::High]);
+        let mut config_only = Catalog::default();
+        config_only.apply(&json!({"configOptions":[{"id":"engine","category":"model","currentValue":"old","options":[{"value":"old"}]},effort("depth","low")]}));
+        assert_eq!(config_only.current_model.as_deref(), Some("old"));
+        config_only.apply(&json!({"configOptions":[]}));
+        assert!(config_only.current_model.is_none() && config_only.models.is_empty());
+        assert!(
+            config_only.thinking.is_none()
+                && config_only.thinking_id.is_none()
+                && config_only.levels.is_empty()
+        );
+    }
+
     #[tokio::test]
     async fn acp_driver_applies_config_option_updates_and_set_model() {
         let script = r#"
@@ -1223,6 +1594,8 @@ for line in sys.stdin:
         print(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"protocolVersion": 1, "agentCapabilities": {}}}), flush=True)
     elif method == "session/new":
         print(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"sessionId": "acp-1"}}), flush=True)
+        for n in range(3):
+            print(json.dumps({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"acp-1","update":{"sessionUpdate":"config_option_update","configOptions":[{"id":"effort","currentValue":str(n)}]}}}),flush=True)
         print(json.dumps({
             "jsonrpc": "2.0",
             "method": "session/update",
@@ -1243,8 +1616,22 @@ for line in sys.stdin:
                 }
             }
         }), flush=True)
+    elif method == "session/set_model":
+        print(json.dumps({"jsonrpc":"2.0","id":mid,"result":{}}),flush=True)
     elif method == "session/set_config_option":
         val = params.get("value")
+        if val in ("clear-catalog", "effort-only"):
+            print(json.dumps({"jsonrpc":"2.0","id":mid,"result":{"configOptions":[{"id":"effort","currentValue":"low"}]}}),flush=True)
+            continue
+        if val == "unlisted":
+            print(json.dumps({"jsonrpc":"2.0","id":mid,"error":{"code":-32601,"message":"use legacy set_model"}}),flush=True)
+            continue
+        if val == "legacy":
+            print(json.dumps({"jsonrpc":"2.0","id":mid,"result":{"models":{"currentModelId":"a","availableModels":[{"modelId":"a"},{"modelId":"b"}]},"configOptions":[]}}),flush=True)
+            continue
+        if val == "b":
+            print(json.dumps({"jsonrpc":"2.0","id":mid,"result":{"configOptions":[{"id":"effort","currentValue":"high"}]}}),flush=True)
+            continue
         print(json.dumps({
             "jsonrpc": "2.0",
             "id": mid,
@@ -1282,7 +1669,7 @@ for line in sys.stdin:
             None,
             None,
         );
-        let (session, _rx) = AcpDriver.start_session(&cfg, opts).await.unwrap();
+        let (session, mut events) = AcpDriver.start_session(&cfg, opts).await.unwrap();
 
         // Wait briefly for the async config_option_update notification to be processed.
         let mut models = Vec::new();
@@ -1296,8 +1683,43 @@ for line in sys.stdin:
         assert_eq!(models.len(), 2);
         assert_eq!(session.current_model().as_deref(), Some("model-a"));
 
+        // The model RPC reply is a barrier: all preceding idle notifications
+        // have finished dispatch, not just their snapshot writes.
+        assert_eq!(session.config_options().await.unwrap()[0]["id"], "model");
         session.set_model("model-b").await.unwrap();
+        while let Ok(event) = events.try_recv() {
+            assert!(!matches!(event, RuntimeEvent::ProviderExtension { .. }));
+        }
         assert_eq!(session.current_model().as_deref(), Some("model-b"));
+        session
+            .set_config_option("preset", &json!("model-a"))
+            .await
+            .unwrap();
+        assert_eq!(session.current_model().as_deref(), Some("model-a"));
+        assert_eq!(
+            session.config_options().await.unwrap()[0]["currentValue"],
+            "model-a"
+        );
+        session
+            .set_config_option("preset", &json!("clear-catalog"))
+            .await
+            .unwrap();
+        assert_eq!(session.current_model(), None);
+        session.set_model("unlisted").await.unwrap();
+        session
+            .set_config_option("effort", &json!("effort-only"))
+            .await
+            .unwrap();
+        assert_eq!(session.current_model().as_deref(), Some("unlisted"));
+        assert!(session.list_models().await.unwrap().is_empty());
+        session
+            .set_config_option("preset", &json!("legacy"))
+            .await
+            .unwrap();
+        assert_eq!(session.current_model().as_deref(), Some("a"));
+        session.set_model("b").await.unwrap();
+        assert_eq!(session.current_model().as_deref(), Some("b"));
+        assert_eq!(session.list_models().await.unwrap().len(), 2);
         let _ = session.close().await;
     }
 }

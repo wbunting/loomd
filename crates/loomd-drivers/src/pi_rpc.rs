@@ -25,7 +25,7 @@ pub struct PiRpcDriver;
 
 pub struct PiRpcSession {
     provider_name: String,
-    approval_mode: Arc<RwLock<ApprovalMode>>,
+    approval_mode: Arc<std::sync::RwLock<ApprovalMode>>,
     session_id: RwLock<Option<String>>,
     current_model: RwLock<Option<String>>,
     thinking_level: RwLock<Option<ThinkingLevel>>,
@@ -136,7 +136,7 @@ impl ProviderDriver for PiRpcDriver {
         let reader_events = events_tx.clone();
         let reader_stdin = spawned.stdin_tx.clone();
         let reader_provider = opts.provider_name.clone();
-        let approval_mode = Arc::new(RwLock::new(opts.approval));
+        let approval_mode = Arc::new(std::sync::RwLock::new(opts.approval));
         let reader_approval = Arc::clone(&approval_mode);
 
         tokio::spawn(async move {
@@ -179,7 +179,7 @@ impl ProviderDriver for PiRpcDriver {
                     }
                     "extension_ui_request" => {
                         handle_pi_extension_ui(
-                            *reader_approval.read().await,
+                            *reader_approval.read().unwrap(),
                             &msg,
                             &reader_stdin,
                             &reader_events,
@@ -264,10 +264,8 @@ impl ProviderDriver for PiRpcDriver {
                             let output_t = u.get("output").and_then(Value::as_u64);
                             let cache_read = u.get("cacheRead").and_then(Value::as_u64);
                             let cache_write = u.get("cacheWrite").and_then(Value::as_u64);
-                            let total_ctx = u
-                                .get("totalTokens")
-                                .and_then(Value::as_u64)
-                                .or_else(|| {
+                            let total_ctx =
+                                u.get("totalTokens").and_then(Value::as_u64).or_else(|| {
                                     Some(
                                         input_t.unwrap_or(0)
                                             + cache_read.unwrap_or(0)
@@ -377,7 +375,10 @@ impl ProviderDriver for PiRpcDriver {
                 }
                 *session.current_model.write().await = Some(provider_prefix);
             }
-            if let Some(cw) = state.pointer("/model/contextWindow").and_then(Value::as_u64) {
+            if let Some(cw) = state
+                .pointer("/model/contextWindow")
+                .and_then(Value::as_u64)
+            {
                 *session.context_window.write().await = Some(cw);
             }
             if let Some(level_str) = state.get("thinkingLevel").and_then(Value::as_str)
@@ -524,9 +525,12 @@ impl DriverSession for PiRpcSession {
         Ok(out)
     }
 
+    fn set_local_approval(&self, mode: ApprovalMode) -> bool {
+        *self.approval_mode.write().unwrap() = mode;
+        true
+    }
     async fn set_approval_mode(&self, mode: ApprovalMode) -> Result<()> {
-        // Pi has no native permission-mode RPC; confirmations come from extensions.
-        *self.approval_mode.write().await = mode;
+        self.set_local_approval(mode);
         Ok(())
     }
 
@@ -564,6 +568,67 @@ impl DriverSession for PiRpcSession {
                 },
             );
         *self.current_model.write().await = Some(resolved);
+        Ok(())
+    }
+
+    async fn config_options(&self) -> Result<Vec<Value>> {
+        let levels = match self
+            .rpc_command(json!({"type": "get_available_thinking_levels"}))
+            .await
+        {
+            Ok(levels) => levels,
+            // Older Pi implementations may not expose effort discovery. Omit only
+            // that picker; transport failures and other command errors still propagate.
+            Err(CoreError::Protocol { message, .. })
+                if [
+                    "unknown command",
+                    "unsupported command",
+                    "unrecognized command",
+                    "method not found",
+                ]
+                .iter()
+                .any(|prefix| message.trim().to_ascii_lowercase().starts_with(prefix)) =>
+            {
+                return Ok(Vec::new());
+            }
+            Err(err) => return Err(err),
+        };
+        let options: Vec<Value> = levels["levels"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .map(|level| json!({"value": level, "name": level}))
+            .collect();
+        if options.len() < 2 {
+            return Ok(Vec::new());
+        }
+        let state = self.rpc_command(json!({"type": "get_state"})).await?;
+        Ok(vec![json!({
+            "id": "effort", "name": "Effort", "category": "thought_level", "type": "select",
+            "currentValue": state["thinkingLevel"], "options": options
+        })])
+    }
+
+    async fn set_config_option(&self, id: &str, value: &Value) -> Result<()> {
+        if id != "effort" {
+            return Err(CoreError::Protocol {
+                provider: self.provider_name.clone(),
+                message: format!("unsupported config option: {id}"),
+            });
+        }
+        self.rpc_command(json!({"type": "set_thinking_level", "level": value}))
+            .await?;
+        let state = self.rpc_command(json!({"type": "get_state"})).await?;
+        if state["thinkingLevel"] != *value {
+            return Err(CoreError::Protocol {
+                provider: self.provider_name.clone(),
+                message: "Pi did not confirm requested effort".into(),
+            });
+        }
+        *self.thinking_level.write().await = state["thinkingLevel"]
+            .as_str()
+            .and_then(|level| level.parse().ok());
         Ok(())
     }
 
@@ -703,7 +768,7 @@ impl DriverSession for PiRpcSession {
     }
 
     async fn close(&self) -> Result<()> {
-        shutdown_child(&self.child).await;
+        shutdown_child(&self.child).await?;
         Ok(())
     }
 }
