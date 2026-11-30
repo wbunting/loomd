@@ -104,6 +104,8 @@ pub enum StopReason {
     MaxTokens,
     Refusal,
     Error,
+    /// The provider disappeared without returning a terminal reply.
+    TransportLost,
     Other(String),
 }
 

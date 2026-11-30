@@ -1501,10 +1501,12 @@ impl ServerState {
             );
         }
 
-        let stop_reason = match terminal {
-            Some(reason) => reason,
-            None if stop_requests.load(Ordering::SeqCst) != initial_stop => StopReason::Cancelled,
-            None => {
+        let stop_reason = terminal.unwrap_or(StopReason::TransportLost);
+        let stop_str = match stop_reason {
+            StopReason::TransportLost if stop_requests.load(Ordering::SeqCst) != initial_stop => {
+                "cancelled"
+            }
+            StopReason::TransportLost => {
                 self.send_error(
                     id,
                     -32000,
@@ -1512,14 +1514,10 @@ impl ServerState {
                 );
                 return;
             }
-        };
-        if provider_name == "auto" {
-            if stop_reason == StopReason::Error {
+            StopReason::Error if provider_name == "auto" => {
                 self.send_error(id, -32000, "auto turn failed".to_owned());
                 return;
             }
-        }
-        let stop_str = match stop_reason {
             StopReason::Cancelled => "cancelled",
             StopReason::MaxTokens => "max_tokens",
             StopReason::Refusal => "refusal",

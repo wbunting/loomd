@@ -390,7 +390,9 @@ impl DriverFactory for MockFactory {
         Arc<dyn DriverSession>,
         mpsc::UnboundedReceiver<RuntimeEvent>,
     )> {
-        if provider_name == "pi" && provider_cfg.command.first().is_some_and(|c| c == "python3") {
+        if matches!(provider_name, "pi" | "agy")
+            && provider_cfg.command.first().is_some_and(|c| c == "python3")
+        {
             return loomd_drivers::DefaultDriverFactory::default()
                 .start(provider_name, provider_cfg, opts)
                 .await;
@@ -981,6 +983,15 @@ async fn handoff_discovery_allows_cancel_then_publishes_snapshot_before_watch() 
 
 #[tokio::test]
 async fn stalled_interrupt_does_not_hold_the_session_registry() {
+    check_unanswered_turn("pi").await;
+}
+
+#[tokio::test]
+async fn wrapped_acp_unanswered_turn_is_not_normal_completion() {
+    check_unanswered_turn("agy").await;
+}
+
+async fn check_unanswered_turn(provider: &str) {
     let abort = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
         .await
         .unwrap();
@@ -995,7 +1006,7 @@ async fn stalled_interrupt_does_not_hold_the_session_registry() {
     let mut cfg = Config::default();
     cfg.pi_compat.enabled = false;
     // Use the real Pi reader: no abort response and no agent_end before shutdown.
-    let script=r#"import json,sys,socket
+    let script=if provider=="pi" {r#"import json,sys,socket
 for line in sys.stdin:
     m=json.loads(line);cmd=m['type']; data={}
     if cmd=='get_available_thinking_levels':data={'levels':[]}
@@ -1006,8 +1017,16 @@ for line in sys.stdin:
     if cmd=='prompt':
         if m['message']=='unexpected EOF':break
         print(json.dumps({'type':'message_update','assistantMessageEvent':{'type':'text_delta','delta':'waiting'}}),flush=True)
-"#.replace("PORT",&abort.local_addr().unwrap().port().to_string());
-    cfg.providers.get_mut("pi").unwrap().command =
+"#} else {r#"import json,sys,socket
+for line in sys.stdin:
+    m=json.loads(line); method=m.get('method'); i=m.get('id')
+    if method=='session/prompt':
+        if m['params']['prompt'][0]['text']=='unexpected EOF':break
+        print(json.dumps({'method':'session/update','params':{'sessionId':'wrapped','update':{'sessionUpdate':'agent_message_chunk','content':{'type':'text','text':'waiting'}}}}),flush=True);continue
+    if method=='session/cancel':barrier=socket.create_connection(('127.0.0.1',PORT));continue
+    if i is not None: print(json.dumps({'id':i,'result':{'protocolVersion':1} if method=='initialize' else {'sessionId':'wrapped'}}),flush=True)
+"#}.replace("PORT",&abort.local_addr().unwrap().port().to_string());
+    cfg.providers.get_mut(provider).unwrap().command =
         vec!["python3".into(), "-u".into(), "-c".into(), script];
     let server = tokio::spawn(serve_io(
         sr,
@@ -1015,7 +1034,7 @@ for line in sys.stdin:
         cfg,
         factory,
         AcpServerOptions {
-            pinned_provider: Some("pi".into()),
+            pinned_provider: Some(provider.into()),
             default_model: None,
             approval: ApprovalMode::Ask,
             cwd: std::env::temp_dir(),
@@ -1080,8 +1099,13 @@ for line in sys.stdin:
         }
     };
     send_json(&mut w,&json!({"id":7,"method":"session/prompt","params":{"sessionId":fresh,"prompt":"unexpected EOF"}})).await;
-    let lost = read_json(&mut lines).await;
-    assert_eq!(lost["id"], 7);
+    let lost = loop {
+        let msg = read_json(&mut lines).await;
+        if msg["id"] == 7 {
+            break msg;
+        }
+        assert_eq!(msg["method"], "session/update");
+    };
     assert!(
         lost["error"]["message"]
             .as_str()

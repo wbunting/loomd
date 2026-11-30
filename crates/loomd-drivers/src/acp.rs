@@ -700,7 +700,7 @@ impl DriverSession for AcpSession {
                         fatal: true,
                     });
                     let _ = events_tx.send(RuntimeEvent::TurnCompleted {
-                        stop_reason: StopReason::Error,
+                        stop_reason: StopReason::TransportLost,
                         usage: None,
                     });
                 }
