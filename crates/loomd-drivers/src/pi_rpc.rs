@@ -765,7 +765,7 @@ impl DriverSession for PiRpcSession {
     }
 
     async fn close(&self) -> Result<()> {
-        shutdown_child(&self.child).await;
+        shutdown_child(&self.child).await?;
         Ok(())
     }
 }

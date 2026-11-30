@@ -448,6 +448,18 @@ impl ServerState {
         let native_id = driver.native_session_id();
         let active_model = driver.current_model().or(requested_model);
 
+        let models = driver.list_models().await.unwrap_or_default();
+        let options = match driver.config_options().await {
+            Ok(opts) => opts,
+            Err(err) => {
+                if let Some(b) = &bridge {
+                    b.shutdown().await;
+                }
+                let _ = driver.close().await;
+                self.send_error(id, -32000, err.to_string());
+                return;
+            }
+        };
         let record = match self.store.lock().await.create_session(
             "ACP session",
             &requested_provider,
@@ -466,18 +478,6 @@ impl ServerState {
             }
         };
 
-        let models = driver.list_models().await.unwrap_or_default();
-        let options = match driver.config_options().await {
-            Ok(opts) => opts,
-            Err(err) => {
-                if let Some(b) = &bridge {
-                    b.shutdown().await;
-                }
-                let _ = driver.close().await;
-                self.send_error(id, -32000, err.to_string());
-                return;
-            }
-        };
         let response = Self::build_session_metadata(
             &self.config,
             &record.id,
@@ -850,10 +850,18 @@ impl ServerState {
             if !sessions.get(sid).is_some_and(|s| Arc::ptr_eq(s, &sess_arc)) {
                 return Err("session closed during provider switch".to_owned());
             }
-            let guard = sess_arc.lock().await;
+            let mut guard = sess_arc.lock().await;
             drop(sessions);
             if !Arc::ptr_eq(&guard.driver, &original) || guard.approval != approval {
                 return Err("session changed during provider switch".to_owned());
+            }
+            // Keep the validated candidate private until the original stops.
+            original.close().await.map_err(|e| e.to_string())?;
+            if let Some(task) = guard.config_watcher.take() {
+                task.abort();
+            }
+            if let Some(b) = guard.bridge.take() {
+                b.shutdown().await;
             }
             self.store
                 .lock()
@@ -878,10 +886,7 @@ impl ServerState {
                 return Err(err);
             }
         };
-        if let Some(task) = guard.config_watcher.take() {
-            task.abort();
-        }
-        let old_bridge = std::mem::replace(&mut guard.bridge, new_bridge);
+        guard.bridge = new_bridge;
         guard.provider_name = resolved.provider;
         guard.model = model;
         guard.driver = new_driver;
@@ -890,11 +895,6 @@ impl ServerState {
         // Publish A before allowing the watcher to forward a newer buffered B.
         publish(&meta);
         guard.config_watcher = self.watch_config(sid, &sess_arc, &guard.driver, changes);
-        drop(guard);
-        if let Some(b) = old_bridge {
-            b.shutdown().await;
-        }
-        let _ = original.close().await;
         Ok(())
     }
 

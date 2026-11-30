@@ -661,7 +661,7 @@ impl DriverSession for ClaudeSession {
         Ok(Some("Sent /compact to Claude.".to_owned()))
     }
     async fn close(&self) -> Result<()> {
-        shutdown_child(&self.child).await;
+        shutdown_child(&self.child).await?;
         if let Some(ref p) = self.mcp_config_path {
             let _ = std::fs::remove_file(p);
         }
