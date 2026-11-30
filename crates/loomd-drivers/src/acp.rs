@@ -71,8 +71,14 @@ impl Catalog {
                 })
         })
     }
+    // A removed selector cannot enforce a native policy. Keep the history bit
+    // so an incompatible selector reappearing later is still checked for drift.
+    fn approval_is_local(&self) -> bool {
+        !self.supports_native_approval()
+            && !(self.controlled_approval && self.options.iter().any(|o| o["id"] == "approval"))
+    }
     fn approval_conflicts(&self, mode: ApprovalMode) -> bool {
-        if !self.controlled_approval && !self.supports_native_approval() {
+        if self.approval_is_local() {
             return false;
         }
         self.options.iter().any(|o| {
@@ -686,7 +692,7 @@ impl DriverSession for AcpSession {
 
     fn set_local_approval(&self, mode: ApprovalMode) -> bool {
         let catalog = self.catalog.read().unwrap();
-        if catalog.controlled_approval || catalog.supports_native_approval() {
+        if !catalog.approval_is_local() {
             return false;
         }
         *self.approval_mode.write().unwrap() = mode;
@@ -758,7 +764,7 @@ impl DriverSession for AcpSession {
         // read. A permission response need not wait for unrelated child I/O.
         {
             let catalog = self.catalog.read().unwrap();
-            if !catalog.controlled_approval && !catalog.supports_native_approval() {
+            if catalog.approval_is_local() {
                 return Ok(catalog.options.clone());
             }
         }

@@ -1804,13 +1804,20 @@ for line in sys.stdin:
 
 #[tokio::test]
 async fn wrapped_local_policy_applies_before_a_pending_option_write_returns() {
+    for initially_native in [false, true] {
+        check_local_policy_during_write(initially_native).await;
+    }
+}
+async fn check_local_policy_during_write(initially_native: bool) {
     use std::io::Write;
     let barrier = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
     let script=r#"
 import json,sys,socket
+native=INIT_NATIVE; wrote_policy=False
 opts=[{'id':'effort','type':'select','currentValue':'low','options':[{'value':'low'},{'value':'high'}]}]
 def emit(x): print(json.dumps(x),flush=True)
 def reply(i,r): emit({'id':i,'result':r})
+if native: opts.extend([{'id':'preset','type':'select','options':[{'value':'local'}]}, {'id':'approval','type':'select','currentValue':'ask','options':[{'value':v} for v in ['ask','plan','auto-edit','yolo']]}])
 def marker(text): emit({'method':'session/update','params':{'sessionId':'wrapped','update':{'sessionUpdate':'agent_message_chunk','content':{'type':'text','text':text}}}})
 for line in sys.stdin:
     m=json.loads(line); meth=m.get('method'); i=m.get('id')
@@ -1818,13 +1825,18 @@ for line in sys.stdin:
     elif meth=='session/new':reply(i,{'sessionId':'wrapped','configOptions':opts})
     elif meth=='session/prompt':turn=i;marker('turn running')
     elif meth=='session/set_config_option':
-        assert m['params']['configId']=='effort'; effort=i
+        key=m['params']['configId']
+        if key=='approval':
+            assert native and m['params']['value']=='yolo';wrote_policy=True;opts[-1]['currentValue']='yolo';reply(i,{'configOptions':opts});continue
+        if key=='preset':
+            assert native and wrote_policy;native=False;opts=opts[:1];reply(i,{'configOptions':opts});continue
+        assert key=='effort'; effort=i
         with socket.create_connection(('127.0.0.1',PORT), timeout=5) as gate:
             marker('write paused');assert gate.recv(1)==b'!'
         emit({'id':'permit','method':'session/request_permission','params':{'sessionId':'wrapped','toolCall':{'title':'Restricted action'},'options':[{'optionId':'allow','kind':'allow_once','name':'Allow'}]}})
     elif i=='permit':
         assert m['result']['outcome']['outcome']=='cancelled';opts[0]['currentValue']='high';reply(effort,{'configOptions':opts});reply(turn,{'stopReason':'end_turn'})
-"#.replace("PORT",&barrier.local_addr().unwrap().port().to_string());
+"#.replace("PORT",&barrier.local_addr().unwrap().port().to_string()).replace("INIT_NATIVE",if initially_native {"True"} else {"False"});
     let mut cfg = Config::default();
     cfg.pi_compat.enabled = false;
     cfg.providers.get_mut("agy").unwrap().command =
@@ -1853,6 +1865,12 @@ for line in sys.stdin:
     )
     .await;
     while read_json(&mut lines).await["params"]["update"]["content"]["text"] != "turn running" {}
+    if initially_native {
+        send_json(&mut w,&json!({"id":5,"method":"session/set_config_option","params":{"sessionId":sid,"configId":"preset","value":"local"}})).await;
+        let reply = read_json(&mut lines).await;
+        assert_eq!(reply["id"], 5);
+        assert!(reply["result"].is_object(), "{reply}");
+    }
     send_json(&mut w,&json!({"id":3,"method":"session/set_config_option","params":{"sessionId":sid,"configId":"effort","value":"high"}})).await;
     while read_json(&mut lines).await["params"]["update"]["content"]["text"] != "write paused" {}
     send_json(&mut w,&json!({"id":4,"method":"session/set_config_option","params":{"sessionId":sid,"configId":"approval","value":"ask"}})).await;
