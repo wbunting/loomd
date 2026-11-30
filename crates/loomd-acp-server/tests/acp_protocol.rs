@@ -2459,34 +2459,7 @@ for line in sys.stdin:
         assert (model,effort,policy)==('A','low','plan');result={'stopReason':'end_turn'}
     if 'id' in m:print(json.dumps({'id':m['id'],'result':result}),flush=True)
 "#;
-    let mut cfg = Config::default();
-    cfg.pi_compat.enabled = false;
-    cfg.providers.get_mut("agy").unwrap().command =
-        vec!["python3".into(), "-u".into(), "-c".into(), script.into()];
-    cfg.defaults.ranking = vec![loomd_core::config::RankedProvider {
-        provider: "agy".into(),
-        model: Some("A".into()),
-        effort: None,
-    }];
-    let (mut w, sr) = tokio::io::duplex(65536);
-    let (sw, r) = tokio::io::duplex(65536);
-    let mut lines = BufReader::new(r).lines();
-    let server = tokio::spawn(serve_io(
-        sr,
-        sw,
-        cfg,
-        Arc::new(loomd_drivers::DefaultDriverFactory::default()),
-        AcpServerOptions {
-            pinned_provider: Some("auto".into()),
-            default_model: None,
-            approval: ApprovalMode::Ask,
-            cwd: std::env::temp_dir(),
-            ephemeral: true,
-        },
-    ));
-    send_json(&mut w, &json!({"id":1,"method":"session/new","params":{}})).await;
-    let sid = read_json(&mut lines).await["result"]["sessionId"].clone();
-    assert!(sid.is_string());
+    let (mut w, mut lines, sid, server) = ranked_wrapped_fixture(script).await;
     send_json(&mut w,&json!({"id":2,"method":"session/set_config_option","params":{"sessionId":sid,"configId":"approval","value":"plan"}})).await;
     loop {
         let msg = read_json(&mut lines).await;
@@ -2549,6 +2522,114 @@ for line in sys.stdin:
             {
                 assert!(opts.iter().any(|o| o["id"] == "b-only"));
                 published = true;
+            }
+        }
+    }
+    drop(w);
+    server.await.unwrap().unwrap();
+}
+
+async fn ranked_wrapped_fixture(
+    script: &str,
+) -> (
+    tokio::io::DuplexStream,
+    tokio::io::Lines<BufReader<tokio::io::DuplexStream>>,
+    Value,
+    tokio::task::JoinHandle<loomd_core::Result<()>>,
+) {
+    let mut cfg = Config::default();
+    cfg.pi_compat.enabled = false;
+    cfg.providers.get_mut("agy").unwrap().command =
+        vec!["python3".into(), "-u".into(), "-c".into(), script.into()];
+    cfg.defaults.ranking = vec![loomd_core::config::RankedProvider {
+        provider: "agy".into(),
+        model: Some("A".into()),
+        effort: None,
+    }];
+    let (mut w, sr) = tokio::io::duplex(65536);
+    let (sw, r) = tokio::io::duplex(65536);
+    let mut lines = BufReader::new(r).lines();
+    let server = tokio::spawn(serve_io(
+        sr,
+        sw,
+        cfg,
+        Arc::new(loomd_drivers::DefaultDriverFactory::default()),
+        AcpServerOptions {
+            pinned_provider: Some("auto".into()),
+            default_model: None,
+            approval: ApprovalMode::Ask,
+            cwd: std::env::temp_dir(),
+            ephemeral: true,
+        },
+    ));
+    send_json(&mut w, &json!({"id":1,"method":"session/new","params":{}})).await;
+    let sid = read_json(&mut lines).await["result"]["sessionId"].clone();
+    assert!(sid.is_string());
+    (w, lines, sid, server)
+}
+
+#[tokio::test]
+async fn ranked_preset_can_recover_refused_native_approval() {
+    let script = r#"import sys,json
+preset='default';policy='ask';reset=False
+for line in sys.stdin:
+    m=json.loads(line); method=m.get('method'); p=m.get('params',{}); result={}
+    if method=='session/set_config_option':
+        if p['configId']=='preset':
+            if p['value']=='default':assert preset=='refuse';reset=True
+            preset=p['value']
+            if preset=='refuse':policy='yolo'
+        elif p['configId']=='approval' and preset!='refuse':policy=p['value']
+    if method in ('session/new','session/set_config_option'):
+        result={'sessionId':'child','configOptions':[{'id':'approval','currentValue':policy,'options':[{'value':v} for v in ['ask','auto-edit','plan','yolo']]},{'id':'preset','currentValue':preset,'options':[{'value':v} for v in ['default','refuse']]},{'id':'model','category':'model','currentValue':'A','options':[{'name':'A','value':'A'}]}]}
+    if method=='initialize':result={'protocolVersion':1}
+    if method=='session/prompt':
+        assert reset and preset=='default' and policy=='ask'
+        result={'stopReason':'end_turn'}
+    if 'id' in m:print(json.dumps({'id':m['id'],'result':result}),flush=True)
+"#;
+    let (mut w, mut lines, sid, server) = ranked_wrapped_fixture(script).await;
+    for (id, method, params, ok) in [
+        (
+            2,
+            "session/set_config_option",
+            json!({"configId":"preset","value":"refuse"}),
+            false,
+        ),
+        (
+            3,
+            "session/prompt",
+            json!({"prompt":"must not be delivered"}),
+            false,
+        ),
+        (
+            4,
+            "session/set_config_option",
+            json!({"configId":"preset","value":"default"}),
+            true,
+        ),
+        (
+            5,
+            "session/prompt",
+            json!({"prompt":"prove native ask was restored"}),
+            true,
+        ),
+    ] {
+        let mut params = params;
+        params["sessionId"] = sid.clone();
+        send_json(&mut w, &json!({"id":id,"method":method,"params":params})).await;
+        loop {
+            let msg = read_json(&mut lines).await;
+            if msg["id"] == id {
+                if ok {
+                    assert!(msg["result"].is_object(), "{msg}");
+                    if id == 5 {
+                        assert_eq!(msg["result"]["stopReason"], "end_turn");
+                    }
+                } else {
+                    assert!(msg["error"].is_object(), "{msg}");
+                }
+                break;
             }
         }
     }

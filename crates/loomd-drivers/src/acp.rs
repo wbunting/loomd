@@ -915,6 +915,10 @@ impl DriverSession for AcpSession {
         Some(self.config_changes.subscribe())
     }
 
+    async fn config_options_for_write(&self) -> Result<Vec<Value>> {
+        Ok(self.catalog.read().unwrap().options.clone())
+    }
+
     async fn config_options(&self) -> Result<Vec<Value>> {
         // With no native permission policy to reconcile, this is a snapshot
         // read. A permission response need not wait for unrelated child I/O.

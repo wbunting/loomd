@@ -334,7 +334,7 @@ impl DriverSession for AutoSession {
     async fn prepare_option_target(&self, id: &str) -> Result<Option<Child>> {
         let child = self.child()?;
         if !child
-            .config_options()
+            .config_options_for_write()
             .await?
             .iter()
             .any(|opt| opt["id"] == id && writable_option(opt))

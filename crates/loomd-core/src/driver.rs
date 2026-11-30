@@ -190,6 +190,12 @@ pub trait DriverSession: Send + Sync + 'static {
         Ok(Vec::new())
     }
 
+    /// Options advertised for write validation. A protocol driver with a local
+    /// catalog can validate recovery writes even when policy reconciliation fails.
+    async fn config_options_for_write(&self) -> Result<Vec<serde_json::Value>> {
+        self.config_options().await
+    }
+
     /// Routers can validate an option outside the caller's write lock. Pin the
     /// child that advertised it so a failover cannot redirect the mutation.
     async fn prepare_option_target(&self, _id: &str) -> Result<Option<Arc<dyn DriverSession>>> {
