@@ -109,8 +109,10 @@ fn spawn_model_prefetch(
     let (tx, rx) = oneshot::channel();
     tokio::spawn(async move {
         let models = driver.list_models().await.unwrap_or_default();
-        let concrete =
-            resolve_concrete_provider(driver.provider_name(), driver.current_model().as_deref());
+        let concrete = resolve_concrete_provider(
+            driver.provider_name(),
+            driver.current_model().as_deref(),
+        );
         let _ = tx.send((concrete, models));
     });
     rx
@@ -274,11 +276,7 @@ fn sync_pi_resources(
     state.resources = ResourceSummary {
         skill_names: pi_compat.skills.iter().map(|s| s.name.clone()).collect(),
         prompt_names: pi_compat.prompts.iter().map(|p| p.name.clone()).collect(),
-        extension_names: pi_compat
-            .extensions
-            .iter()
-            .map(|e| e.name.clone())
-            .collect(),
+        extension_names: pi_compat.extensions.iter().map(|e| e.name.clone()).collect(),
         mcp_servers,
         theme_entries: pi_compat
             .themes
@@ -824,8 +822,7 @@ fn open_external_editor(
     let stamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_nanos());
-    let tmp_path =
-        std::env::temp_dir().join(format!("loomd-edit-{}-{stamp}.md", std::process::id()));
+    let tmp_path = std::env::temp_dir().join(format!("loomd-edit-{}-{stamp}.md", std::process::id()));
     std::fs::write(&tmp_path, &state.editor.text)?;
 
     let _ = disable_raw_mode();
@@ -1829,15 +1826,7 @@ async fn handle_picker_key(
                     _ => String::new(),
                 };
                 return handle_slash_command(
-                    cmd,
-                    &raw_picked,
-                    config,
-                    factory,
-                    store,
-                    cwd,
-                    session_id,
-                    state,
-                    runtime,
+                    cmd, &raw_picked, config, factory, store, cwd, session_id, state, runtime,
                 )
                 .await;
             }
@@ -2374,9 +2363,7 @@ async fn handle_slash_command(
                     .report_metadata(&state.provider, state.model.as_deref());
                 state.set_notice(format!("Model: {effective_model}"));
             }
-            Err(err) => {
-                state.push_notice(format!("Model switch failed: {err}"), NoticeLevel::Error)
-            }
+            Err(err) => state.push_notice(format!("Model switch failed: {err}"), NoticeLevel::Error),
         },
         SlashCommand::Thinking(None) => {
             let items = thinking_items(&state.available_thinking_levels, state.thinking_level);
@@ -2696,10 +2683,8 @@ async fn handle_slash_command(
                 runtime.pi_compat.extensions.len(),
             ));
             if !counts.is_empty() {
-                let summary: Vec<String> = counts
-                    .into_iter()
-                    .map(|(k, v)| format!("{k}:{v}"))
-                    .collect();
+                let summary: Vec<String> =
+                    counts.into_iter().map(|(k, v)| format!("{k}:{v}")).collect();
                 lines.push(format!("  Extension tiers: {}", summary.join(" · ")));
             }
             if !runtime.pi_compat.skills.is_empty() {
@@ -2797,7 +2782,13 @@ async fn handle_slash_command(
                     ExpandedInput::Skill { expanded, .. }
                     | ExpandedInput::PromptTemplate { expanded, .. } => {
                         submit_prompt_text(
-                            raw_input, &expanded, cwd, store, session_id, state, runtime,
+                            raw_input,
+                            &expanded,
+                            cwd,
+                            store,
+                            session_id,
+                            state,
+                            runtime,
                         )
                         .await;
                     }
@@ -2872,9 +2863,7 @@ async fn switch_provider(
         b.notify_event("session_start", serde_json::json!({})).await;
     }
 
-    let new_model = new_driver
-        .current_model()
-        .or_else(|| resolved.model.clone());
+    let new_model = new_driver.current_model().or_else(|| resolved.model.clone());
     let new_native = new_driver.native_session_id();
 
     if with_handoff {
@@ -3671,10 +3660,7 @@ mod pi_fidelity_tests {
         )
         .await
         .unwrap();
-        assert_eq!(
-            state.picker.as_ref().map(|p| p.kind),
-            Some(PickerKind::Model)
-        );
+        assert_eq!(state.picker.as_ref().map(|p| p.kind), Some(PickerKind::Model));
 
         // Select Claude Opus 5
         handle_key_event(
@@ -3764,8 +3750,7 @@ mod pi_fidelity_tests {
         if let Ok(dir) = std::env::var("LOOMD_DUMP_SNAPSHOTS") {
             let dir = PathBuf::from(dir);
             let _ = std::fs::create_dir_all(&dir);
-            let pi_compat =
-                PiCompatRegistry::load(&loomd_core::PiCompatConfig::default(), Path::new("."));
+            let pi_compat = PiCompatRegistry::load(&loomd_core::PiCompatConfig::default(), Path::new("."));
             let mut conv = AppState::with_cwd(
                 PathBuf::from("/srv/dev/worktrees/loomd/t3-f7e94a09-d25ae0630aa36a60"),
                 "pi".to_owned(),
@@ -4294,13 +4279,7 @@ mod pi_fidelity_tests {
         assert_eq!(state.provider, "codex");
         assert_eq!(state.model.as_deref(), Some("gpt-5.4"));
         assert_eq!(state.thinking_level, ThinkingLevel::High);
-        assert!(
-            runtime
-                .pending_handoff
-                .as_deref()
-                .unwrap()
-                .contains("ORBIT-77")
-        );
+        assert!(runtime.pending_handoff.as_deref().unwrap().contains("ORBIT-77"));
         assert!(
             state.items.iter().any(|i| matches!(
                 i,
@@ -4396,12 +4375,6 @@ mod pi_fidelity_tests {
         assert!(state.picker.is_none());
         assert_eq!(state.provider, "claude");
         assert_eq!(state.model.as_deref(), Some("claude-opus-4-6"));
-        assert!(
-            runtime
-                .pending_handoff
-                .as_deref()
-                .unwrap()
-                .contains("ORBIT-77")
-        );
+        assert!(runtime.pending_handoff.as_deref().unwrap().contains("ORBIT-77"));
     }
 }
