@@ -30,12 +30,32 @@ pub struct AcpServerOptions {
     pub ephemeral: bool,
 }
 
+// The preparation lease also retains a candidate whose shutdown needs retrying.
+#[derive(Default)]
+struct Candidate {
+    driver: Option<Arc<dyn DriverSession>>,
+    bridge: Option<Arc<PiExtensionBridge>>,
+}
+impl Candidate {
+    async fn stop(&mut self) -> Result<()> {
+        if let Some(b) = self.bridge.take() {
+            b.shutdown().await;
+        }
+        if let Some(driver) = &self.driver {
+            driver.close().await?;
+        }
+        self.driver = None;
+        Ok(())
+    }
+}
 struct LiveAcpSession {
     closed: bool,
     // Invalidate reads staged before an outer setter, even when its response
     // is the only source of a new wrapped catalog (no driver notification).
     config_revision: u64,
     config_writes: Arc<Mutex<()>>,
+    candidate: Arc<Mutex<Candidate>>,
+    stop_preparing: tokio::sync::watch::Sender<bool>,
     provider_name: String,
     cwd: PathBuf,
     approval: ApprovalMode,
@@ -50,6 +70,7 @@ struct LiveAcpSession {
 impl LiveAcpSession {
     async fn shutdown(&mut self) -> Result<()> {
         self.closed = true;
+        self.stop_preparing.send_replace(true);
         // Ranked drivers publish child retirement while closing. Teardown is not
         // a catalog change: stop observing it before the driver drops its child.
         if let Some(task) = self.config_watcher.take() {
@@ -58,7 +79,9 @@ impl LiveAcpSession {
         if let Some(bridge) = self.bridge.take() {
             bridge.shutdown().await;
         }
-        self.driver.close().await
+        let active = self.driver.close().await;
+        let candidate = self.candidate.lock().await.stop().await;
+        active.and(candidate)
     }
     async fn sync_model(&mut self, sid: &str, store: &Mutex<SessionStore>) -> Result<()> {
         let current = self.driver.current_model();
@@ -180,8 +203,8 @@ where
 
     // Close all active provider sessions cleanly on EOF.
     {
-        let mut sessions = state.sessions.lock().await;
-        for (sid, sess) in sessions.drain() {
+        let sessions = std::mem::take(&mut *state.sessions.lock().await);
+        for (sid, sess) in sessions {
             if let Err(err) = sess.lock().await.shutdown().await {
                 tracing::warn!(%sid,%err,"provider shutdown failed on EOF");
             }
@@ -538,6 +561,8 @@ impl ServerState {
             closed: false,
             config_revision: 0,
             config_writes: Default::default(),
+            candidate: Default::default(),
+            stop_preparing: tokio::sync::watch::channel(false).0,
             provider_name: requested_provider,
             cwd,
             approval: self.opts.approval,
@@ -700,6 +725,8 @@ impl ServerState {
             closed: false,
             config_revision: 0,
             config_writes: Default::default(),
+            candidate: Default::default(),
+            stop_preparing: tokio::sync::watch::channel(false).0,
             provider_name: record.provider,
             cwd,
             approval: self.opts.approval,
@@ -833,6 +860,7 @@ impl ServerState {
             }
             guard.config_revision
         };
+        drop(_write); // Publication may block, but a newer policy must take effect immediately.
         if let Err(msg) = self
             .publish_live_catalog(sid, &sess_arc, &driver, revision, |meta| {
                 self.send_result(id, &json!({"configOptions":meta["configOptions"]}))
@@ -939,8 +967,16 @@ impl ServerState {
                 .publish_live_catalog(sid, &sess_arc, &original, revision, publish)
                 .await;
         }
+        let mut lease = guard
+            .candidate
+            .clone()
+            .try_lock_owned()
+            .map_err(|_| "provider switch already in progress".to_owned())?;
+        let mut stop = guard.stop_preparing.subscribe();
+        let cancelled = || "session closed during provider switch".to_owned();
         let cwd = guard.cwd.clone();
         drop(guard); // Starting/discovering an external provider must not block cancel.
+        lease.stop().await.map_err(|e| e.to_string())?;
         let handoff = self
             .store
             .lock()
@@ -962,22 +998,28 @@ impl ServerState {
             events: new_rx,
             bridge: new_bridge,
             ..
-        } = start_selected(&self.config, &self.factory, &self.pi_compat, opts)
-            .await
-            .map_err(|e| e.to_string())?;
+        } = tokio::select! { biased;
+            _ = stop.changed() => return Err(cancelled()),
+            started = start_selected(&self.config,&self.factory,&self.pi_compat,opts) => started.map_err(|e|e.to_string())?,
+        };
+        lease.driver = Some(new_driver.clone());
+        lease.bridge = new_bridge.clone();
         let changes = new_driver.config_option_changes();
+        let mut remove_stopped = false;
         let prepared = async {
-            let (model, meta) = snapshot(new_driver.clone(), resolved.model.clone()).await?;
-            // A pending candidate must not delay policy changes to the active driver.
-            let _write = writes.lock().await;
-            // Order with close/load and concurrent switches. Never install into a
-            // detached session, or a session whose policy changed during discovery.
-            let sessions = self.sessions.lock().await;
-            if !sessions.get(sid).is_some_and(|s| Arc::ptr_eq(s, &sess_arc)) {
-                return Err("session closed during provider switch".to_owned());
-            }
-            let mut guard = sess_arc.lock().await;
-            drop(sessions);
+            // Only preparation is cancellable. Once we own the live lock, finish
+            // the handoff atomically with respect to close. Never wait for that
+            // lock uncancellably: close may already own it and be draining us.
+            let (model,meta,mut guard)=tokio::select! { biased;
+                _=stop.changed()=>return Err(cancelled()),
+                ready=async {
+                    let (model,meta)=snapshot(new_driver.clone(),resolved.model.clone()).await?;
+                    let _write=writes.lock().await;
+                    let sessions=self.sessions.lock().await;
+                    if !sessions.get(sid).is_some_and(|current|Arc::ptr_eq(current,&sess_arc)){return Err(cancelled());}
+                    Ok::<_,String>((model,meta,sess_arc.lock().await))
+                }=>ready?,
+            };
             if guard.closed
                 || guard.config_revision != revision
                 || !Arc::ptr_eq(&guard.driver, &original)
@@ -1003,14 +1045,7 @@ impl ServerState {
                 // The durable row is unchanged, but its driver is stopped. Remove
                 // only this instance so a subsequent load can reopen the record.
                 guard.closed = true;
-                drop(guard);
-                let mut sessions = self.sessions.lock().await;
-                if sessions
-                    .get(sid)
-                    .is_some_and(|live| Arc::ptr_eq(live, &sess_arc))
-                {
-                    sessions.remove(sid);
-                }
+                remove_stopped=true;
                 return Err(err.to_string());
             }
             Ok((guard, model, meta))
@@ -1019,13 +1054,22 @@ impl ServerState {
         let (mut guard, model, meta) = match prepared {
             Ok(tuple) => tuple,
             Err(err) => {
-                if let Some(b) = new_bridge {
-                    b.shutdown().await;
+                lease
+                    .stop()
+                    .await
+                    .map_err(|cleanup| format!("{err}; candidate shutdown failed: {cleanup}"))?;
+                drop(lease);
+                if remove_stopped {
+                    let mut sessions = self.sessions.lock().await;
+                    if sessions.get(sid).is_some_and(|s| Arc::ptr_eq(s, &sess_arc)) {
+                        sessions.remove(sid);
+                    }
                 }
-                let _ = new_driver.close().await;
                 return Err(err);
             }
         };
+        lease.driver = None;
+        lease.bridge = None;
         guard.bridge = new_bridge;
         guard.provider_name = resolved.provider;
         guard.model = model;

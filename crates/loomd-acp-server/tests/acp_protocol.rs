@@ -15,6 +15,8 @@ use tokio::sync::{Mutex, mpsc};
 
 #[derive(Default)]
 struct SlowDiscovery {
+    claude_starts: std::sync::atomic::AtomicUsize,
+    claude_closed: AtomicBool,
     pause_next: AtomicBool,
     trigger: std::sync::Mutex<Option<tokio::sync::watch::Sender<u64>>>,
     entered: tokio::sync::Notify,
@@ -278,6 +280,11 @@ impl DriverSession for MockSession {
             sync.closing.notify_one();
             sync.allow_close.notified().await;
         }
+        if self.provider == "claude"
+            && let Some(sync) = &self.discovery
+        {
+            sync.claude_closed.store(true, Ordering::SeqCst);
+        }
         self.stopped.store(true, Ordering::SeqCst);
         drop(model);
         if self.provider == "pi"
@@ -318,6 +325,11 @@ impl DriverFactory for MockFactory {
             model: opts.model.clone(),
             native_session_id: Some(format!("native-{provider_name}")),
         });
+        if provider_name == "claude"
+            && let Some(sync) = &self.discovery
+        {
+            sync.claude_starts.fetch_add(1, Ordering::SeqCst);
+        }
         let session = Arc::new(MockSession {
             stopped: Default::default(),
             discovery: self.discovery.clone(),
@@ -1394,6 +1406,89 @@ async fn policy_downgrade_invalidates_candidate_while_discovery_is_blocked() {
         read_json(&mut lines).await["result"]["modes"]["currentModeId"],
         "codex"
     );
+    drop(w);
+    server.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn close_drains_single_pending_candidate_and_setters_do_not_block_policy() {
+    let sync = Arc::new(SlowDiscovery::default());
+    let factory = Arc::new(MockFactory {
+        discovery: Some(sync.clone()),
+        ..Default::default()
+    });
+    let (mut w, sr) = tokio::io::duplex(65536);
+    let (sw, r) = tokio::io::duplex(65536);
+    let mut lines = BufReader::new(r).lines();
+    let mut cfg = Config::default();
+    cfg.pi_compat.enabled = false;
+    let server = tokio::spawn(serve_io(
+        sr,
+        sw,
+        cfg,
+        factory.clone(),
+        AcpServerOptions {
+            pinned_provider: Some("agy".into()),
+            default_model: None,
+            approval: ApprovalMode::Yolo,
+            cwd: std::env::temp_dir(),
+            ephemeral: true,
+        },
+    ));
+    send_json(&mut w, &json!({"id":1,"method":"session/new","params":{}})).await;
+    let sid = read_json(&mut lines).await["result"]["sessionId"].clone();
+    factory.approved.store(true, Ordering::SeqCst);
+    sync.pause_next.store(true, Ordering::SeqCst);
+    send_json(&mut w,&json!({"id":2,"method":"session/set_config_option","params":{"sessionId":sid,"configId":"model","value":"updated"}})).await;
+    tokio::time::timeout(std::time::Duration::from_secs(5), sync.entered.notified())
+        .await
+        .unwrap();
+    send_json(&mut w,&json!({"id":3,"method":"session/set_config_option","params":{"sessionId":sid,"configId":"approval","value":"ask"}})).await;
+    let policy = read_json(&mut lines).await;
+    assert_eq!(policy["id"], 3);
+    assert!(
+        policy["result"]["configOptions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|o| o["id"] == "approval" && o["currentValue"] == "ask")
+    );
+    assert!(!factory.approved.load(Ordering::SeqCst));
+    sync.release.notify_one();
+    let stale = read_json(&mut lines).await;
+    assert_eq!(stale["id"], 2);
+    assert!(stale["error"].is_object());
+    send_json(
+        &mut w,
+        &json!({"id":4,"method":"session/set_mode","params":{"sessionId":sid,"modeId":"claude"}}),
+    )
+    .await;
+    tokio::time::timeout(std::time::Duration::from_secs(5), sync.entered.notified())
+        .await
+        .unwrap();
+    send_json(&mut w,&json!({"id":5,"method":"session/set_config_option","params":{"sessionId":sid,"configId":"provider","value":"claude"}})).await;
+    let busy = read_json(&mut lines).await;
+    assert_eq!(busy["id"], 5);
+    assert!(busy["error"].is_object());
+    assert_eq!(sync.claude_starts.load(Ordering::SeqCst), 1);
+    send_json(
+        &mut w,
+        &json!({"id":6,"method":"session/close","params":{"sessionId":sid}}),
+    )
+    .await;
+    let mut ids = vec![];
+    for _ in 0..2 {
+        let msg = read_json(&mut lines).await;
+        ids.push(msg["id"].as_u64().unwrap());
+        if msg["id"] == 6 {
+            assert!(msg["result"].is_object());
+            assert!(sync.claude_closed.load(Ordering::SeqCst));
+        } else {
+            assert!(msg["error"].is_object());
+        }
+    }
+    ids.sort();
+    assert_eq!(ids, [4, 6]);
     drop(w);
     server.await.unwrap().unwrap();
 }
