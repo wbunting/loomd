@@ -43,7 +43,7 @@ printf '%s\n' '{"type":"result","is_error":false}'
         .unwrap();
         fs::write(
             dir.join("conf.toml"),
-            r#"
+            r"
 [defaults]
 provider = 'auto'
 ranking = [{provider='missing'}, {provider='first'}, {provider='backup',model='model-two'}]
@@ -58,7 +58,7 @@ command=['sh','first.sh']
 [providers.backup]
 driver='claude-stream-json'
 command=['sh','backup.sh']
-"#,
+",
         )
         .unwrap();
         Self(dir)

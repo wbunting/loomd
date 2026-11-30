@@ -8,8 +8,8 @@ use async_trait::async_trait;
 use loomd_core::{
     ApprovalDecision, ApprovalMode, ApprovalOption, ApprovalOptionKind, ApprovalRequest, CoreError,
     DriverCapabilities, DriverSession, McpServerSpec, ModelInfo, ProviderConfig, ProviderDriver,
-    RateLimitInfo, Result, RuntimeEvent, SessionStartOptions, StopReason, ToolCallStatus,
-    UsageStats,
+    RateLimitInfo, Result, RuntimeEvent, SessionStartOptions, StopReason, ThinkingLevel,
+    ToolCallStatus, UsageStats,
 };
 use serde_json::{Value, json};
 use tokio::io::AsyncBufReadExt;
@@ -31,6 +31,7 @@ pub struct ClaudeSession {
     provider_name: String,
     session_id: Arc<RwLock<Option<String>>>,
     current_model: Arc<RwLock<Option<String>>>,
+    thinking_level: Arc<RwLock<Option<ThinkingLevel>>>,
     available_models: Arc<RwLock<Vec<ModelInfo>>>,
     next_control_id: AtomicU64,
     stdin_tx: mpsc::UnboundedSender<String>,
@@ -126,6 +127,11 @@ impl ProviderDriver for ClaudeDriver {
 
         if let Some(ref model) = opts.model {
             ensure_flag_val(&mut args, "--model", model);
+        }
+        if let Some(level) = opts.thinking_level
+            && let Some(effort) = claude_effort_for_thinking(level)
+        {
+            ensure_flag_val(&mut args, "--effort", effort);
         }
         if let Some(ref resume_id) = opts.resume_native_id {
             ensure_flag_val(&mut args, "--resume", resume_id);
@@ -290,10 +296,7 @@ impl ProviderDriver for ClaudeDriver {
                                         .get("is_error")
                                         .and_then(Value::as_bool)
                                         .unwrap_or(false);
-                                    let output = block.get("content").map(|v| match v {
-                                        Value::String(s) => s.clone(),
-                                        other => other.to_string(),
-                                    });
+                                    let output = block.get("content").and_then(extract_claude_tool_output);
                                     let _ = reader_events.send(RuntimeEvent::ToolCall {
                                         id,
                                         title: "tool_result".to_owned(),
@@ -369,16 +372,34 @@ impl ProviderDriver for ClaudeDriver {
                             .get("is_error")
                             .and_then(Value::as_bool)
                             .unwrap_or(false);
-                        let usage = msg.get("usage").map(|u| UsageStats {
-                            input_tokens: u.get("input_tokens").and_then(Value::as_u64),
-                            output_tokens: u.get("output_tokens").and_then(Value::as_u64),
-                            cache_read_tokens: u
+                        let context_window = msg
+                            .get("modelUsage")
+                            .and_then(Value::as_object)
+                            .and_then(|map| {
+                                map.values()
+                                    .find_map(|v| v.get("contextWindow").and_then(Value::as_u64))
+                            });
+                        let usage = msg.get("usage").map(|u| {
+                            let input_t = u.get("input_tokens").and_then(Value::as_u64);
+                            let cache_read = u
                                 .get("cache_read_input_tokens")
-                                .and_then(Value::as_u64),
-                            cache_write_tokens: u
+                                .and_then(Value::as_u64);
+                            let cache_write = u
                                 .get("cache_creation_input_tokens")
-                                .and_then(Value::as_u64),
-                            cost_usd: msg.get("total_cost_usd").and_then(Value::as_f64),
+                                .and_then(Value::as_u64);
+                            UsageStats {
+                                input_tokens: input_t,
+                                output_tokens: u.get("output_tokens").and_then(Value::as_u64),
+                                cache_read_tokens: cache_read,
+                                cache_write_tokens: cache_write,
+                                cost_usd: msg.get("total_cost_usd").and_then(Value::as_f64),
+                                context_tokens: Some(
+                                    input_t.unwrap_or(0)
+                                        + cache_read.unwrap_or(0)
+                                        + cache_write.unwrap_or(0),
+                                ),
+                                context_window,
+                            }
                         });
                         if let Some(ref stats) = usage {
                             let _ = reader_events.send(RuntimeEvent::Usage(stats.clone()));
@@ -418,6 +439,13 @@ impl ProviderDriver for ClaudeDriver {
             provider_name: opts.provider_name.clone(),
             session_id,
             current_model,
+            thinking_level: Arc::new(RwLock::new(
+                opts.effort
+                    .as_deref()
+                    .and_then(|s| s.parse::<ThinkingLevel>().ok())
+                    .or(opts.thinking_level)
+                    .or(Some(ThinkingLevel::High)),
+            )),
             available_models,
             next_control_id: AtomicU64::new(1),
             stdin_tx: spawned.stdin_tx,
@@ -581,12 +609,80 @@ impl DriverSession for ClaudeSession {
         Ok(models)
     }
 
+    fn current_thinking_level(&self) -> Option<ThinkingLevel> {
+        self.thinking_level.try_read().ok().and_then(|g| *g)
+    }
+
+    async fn set_thinking_level(&self, level: ThinkingLevel) -> Result<()> {
+        *self.thinking_level.write().await = Some(level);
+        if let Some(effort) = claude_effort_for_thinking(level) {
+            let payload = json!({
+                "type": "control_request",
+                "request_id": format!("effort-{}", uuid::Uuid::new_v4()),
+                "request": {
+                    "subtype": "set_max_thinking_tokens",
+                    "effort": effort
+                }
+            });
+            let _ = self.stdin_tx.send(payload.to_string());
+        }
+        Ok(())
+    }
+
+    async fn available_thinking_levels(&self) -> Result<Vec<ThinkingLevel>> {
+        Ok(vec![
+            ThinkingLevel::Off,
+            ThinkingLevel::Low,
+            ThinkingLevel::Medium,
+            ThinkingLevel::High,
+            ThinkingLevel::Max,
+        ])
+    }
+
+    async fn compact(&self, instructions: Option<&str>) -> Result<Option<String>> {
+        let cmd = match instructions.filter(|s| !s.trim().is_empty()) {
+            Some(inst) => format!("/compact {inst}"),
+            None => "/compact".to_owned(),
+        };
+        self.send_prompt(&cmd).await?;
+        Ok(Some("Sent /compact to Claude.".to_owned()))
+    }
     async fn close(&self) -> Result<()> {
         shutdown_child(&self.child).await;
         if let Some(ref p) = self.mcp_config_path {
             let _ = std::fs::remove_file(p);
         }
         Ok(())
+    }
+}
+
+fn claude_effort_for_thinking(level: ThinkingLevel) -> Option<&'static str> {
+    match level {
+        ThinkingLevel::Off => None,
+        ThinkingLevel::Minimal | ThinkingLevel::Low => Some("low"),
+        ThinkingLevel::Medium => Some("medium"),
+        ThinkingLevel::High | ThinkingLevel::Xhigh => Some("high"),
+        ThinkingLevel::Max => Some("max"),
+    }
+}
+
+fn extract_claude_tool_output(val: &Value) -> Option<String> {
+    if let Some(s) = val.as_str() {
+        return Some(s.to_owned());
+    }
+    if let Some(arr) = val.as_array() {
+        let parts: Vec<&str> = arr
+            .iter()
+            .filter_map(|item| item.get("text").and_then(Value::as_str))
+            .collect();
+        if !parts.is_empty() {
+            return Some(parts.join("\n"));
+        }
+    }
+    if val.is_null() {
+        None
+    } else {
+        Some(val.to_string())
     }
 }
 
@@ -744,6 +840,8 @@ fn extract_claude_models(init_resp: &Value) -> (Option<String>, Vec<ModelInfo>) 
                 id: id.to_owned(),
                 name,
                 provider: Some("anthropic".to_owned()),
+                context_window: None,
+                supports_reasoning: None,
             });
             continue;
         }
@@ -753,6 +851,8 @@ fn extract_claude_models(init_resp: &Value) -> (Option<String>, Vec<ModelInfo>) 
                 id: id.to_owned(),
                 name,
                 provider: Some("anthropic".to_owned()),
+                context_window: None,
+                supports_reasoning: None,
             });
         }
     }

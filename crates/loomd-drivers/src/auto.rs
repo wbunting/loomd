@@ -8,8 +8,9 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use loomd_core::{
-    ApprovalDecision, Config, CoreError, DriverCapabilities, DriverFactory, DriverSession, Result,
-    RuntimeEvent, SessionStartOptions, StopReason, UiDialogResponse,
+    ApprovalDecision, Config, CoreError, DriverCapabilities, DriverFactory, DriverSession,
+    ModelInfo, Result, RuntimeEvent, SessionStartOptions, SlashCommandInfo, StopReason,
+    ThinkingLevel, UiDialogResponse,
 };
 use loomd_pi_compat::PiCompatRegistry;
 use tokio::sync::{mpsc, watch};
@@ -93,6 +94,13 @@ impl Chain {
             opts.resume_native_id = None;
             opts.require_model = true;
             opts.effort.clone_from(&entry.effort);
+            if let Some(level) = entry
+                .effort
+                .as_deref()
+                .and_then(|e| e.parse::<ThinkingLevel>().ok())
+            {
+                opts.thinking_level = Some(level);
+            }
             // Auto sessions can change harnesses mid-turn. Keep portable declarative
             // resources, but don't start a frontend-bound JS sidecar for a transient child.
             self.compat
@@ -165,6 +173,14 @@ impl DriverSession for AutoSession {
         })
     }
     fn capabilities(&self) -> DriverCapabilities {
+        if let Ok(child) = self.child() {
+            let mut caps = child.capabilities();
+            caps.supports_streaming = true;
+            caps.supports_approvals = true;
+            caps.supports_cancel = true;
+            caps.supports_model_switch = false;
+            return caps;
+        }
         DriverCapabilities {
             supports_streaming: true,
             supports_approvals: true,
@@ -193,8 +209,35 @@ impl DriverSession for AutoSession {
     async fn respond_ui_dialog(&self, id: &str, response: UiDialogResponse) -> Result<()> {
         self.child()?.respond_ui_dialog(id, response).await
     }
+    async fn list_commands(&self) -> Result<Vec<SlashCommandInfo>> {
+        self.child()?.list_commands().await
+    }
     async fn set_model(&self, _: &str) -> Result<()> {
         Err(error("auto models are selected by defaults.ranking"))
+    }
+    async fn list_models(&self) -> Result<Vec<ModelInfo>> {
+        self.child()?.list_models().await
+    }
+    fn current_thinking_level(&self) -> Option<ThinkingLevel> {
+        self.child().ok().and_then(|c| c.current_thinking_level())
+    }
+    async fn set_thinking_level(&self, level: ThinkingLevel) -> Result<()> {
+        self.child()?.set_thinking_level(level).await
+    }
+    async fn available_thinking_levels(&self) -> Result<Vec<ThinkingLevel>> {
+        self.child()?.available_thinking_levels().await
+    }
+    async fn steer(&self, prompt: &str) -> Result<()> {
+        self.child()?.steer(prompt).await
+    }
+    async fn follow_up(&self, prompt: &str) -> Result<()> {
+        self.child()?.follow_up(prompt).await
+    }
+    async fn compact(&self, instructions: Option<&str>) -> Result<Option<String>> {
+        self.child()?.compact(instructions).await
+    }
+    async fn set_session_name(&self, name: &str) -> Result<()> {
+        self.child()?.set_session_name(name).await
     }
     async fn close(&self) -> Result<()> {
         self.close.send_replace(true);

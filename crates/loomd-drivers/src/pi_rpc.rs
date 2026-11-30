@@ -6,8 +6,8 @@ use async_trait::async_trait;
 use loomd_core::{
     ApprovalDecision, ApprovalMode, ApprovalOption, ApprovalOptionKind, ApprovalRequest, CoreError,
     DriverCapabilities, DriverSession, ModelInfo, ProviderConfig, ProviderDriver, Result,
-    RuntimeEvent, SessionStartOptions, SlashCommandInfo, StopReason, ToolCallStatus, UiDialogKind,
-    UiDialogRequest, UiDialogResponse, UiWidgetPlacement, UsageStats,
+    RuntimeEvent, SessionStartOptions, SlashCommandInfo, StopReason, ThinkingLevel, ToolCallStatus,
+    UiDialogKind, UiDialogRequest, UiDialogResponse, UiWidgetPlacement, UsageStats,
 };
 use serde_json::{Value, json};
 use tokio::io::AsyncBufReadExt;
@@ -27,6 +27,8 @@ pub struct PiRpcSession {
     provider_name: String,
     session_id: RwLock<Option<String>>,
     current_model: RwLock<Option<String>>,
+    thinking_level: RwLock<Option<ThinkingLevel>>,
+    context_window: Arc<RwLock<Option<u64>>>,
     next_id: AtomicU64,
     stdin_tx: mpsc::UnboundedSender<String>,
     pending_rpc: PiPendingMap,
@@ -91,8 +93,13 @@ impl ProviderDriver for PiRpcDriver {
             args.push("--model".to_owned());
             args.push(model.clone());
         }
-        if let Some(level) = &opts.effort {
-            args.extend(["--thinking".into(), level.clone()]);
+        if let Some(level) = opts
+            .effort
+            .as_deref()
+            .or_else(|| opts.thinking_level.map(ThinkingLevel::as_str))
+        {
+            args.push("--thinking".to_owned());
+            args.push(level.to_owned());
         }
         if let Some(ref resume_id) = opts.resume_native_id {
             args.push("--session".to_owned());
@@ -121,8 +128,10 @@ impl ProviderDriver for PiRpcDriver {
 
         let (events_tx, events_rx) = mpsc::unbounded_channel();
         let pending_rpc: PiPendingMap = Arc::new(Mutex::new(Some(HashMap::new())));
+        let context_window: Arc<RwLock<Option<u64>>> = Arc::new(RwLock::new(None));
 
         let reader_rpc = Arc::clone(&pending_rpc);
+        let reader_ctx_win = Arc::clone(&context_window);
         let reader_events = events_tx.clone();
         let reader_stdin = spawned.stdin_tx.clone();
         let reader_provider = opts.provider_name.clone();
@@ -228,10 +237,7 @@ impl ProviderDriver for PiRpcDriver {
                             .unwrap_or("tool")
                             .to_owned();
                         let is_error = msg.get("isError").and_then(Value::as_bool).unwrap_or(false);
-                        let output = msg.get("result").map(|v| match v {
-                            Value::String(s) => s.clone(),
-                            other => other.to_string(),
-                        });
+                        let output = msg.get("result").and_then(extract_pi_tool_output);
                         let _ = reader_events.send(RuntimeEvent::ToolCall {
                             id,
                             title: title.clone(),
@@ -247,12 +253,28 @@ impl ProviderDriver for PiRpcDriver {
                     }
                     "turn_end" => {
                         if let Some(u) = msg.pointer("/message/usage") {
+                            let input_t = u.get("input").and_then(Value::as_u64);
+                            let output_t = u.get("output").and_then(Value::as_u64);
+                            let cache_read = u.get("cacheRead").and_then(Value::as_u64);
+                            let cache_write = u.get("cacheWrite").and_then(Value::as_u64);
+                            let total_ctx = u
+                                .get("totalTokens")
+                                .and_then(Value::as_u64)
+                                .or_else(|| {
+                                    Some(
+                                        input_t.unwrap_or(0)
+                                            + cache_read.unwrap_or(0)
+                                            + cache_write.unwrap_or(0),
+                                    )
+                                });
                             let stats = UsageStats {
-                                input_tokens: u.get("input").and_then(Value::as_u64),
-                                output_tokens: u.get("output").and_then(Value::as_u64),
-                                cache_read_tokens: u.get("cacheRead").and_then(Value::as_u64),
-                                cache_write_tokens: u.get("cacheWrite").and_then(Value::as_u64),
+                                input_tokens: input_t,
+                                output_tokens: output_t,
+                                cache_read_tokens: cache_read,
+                                cache_write_tokens: cache_write,
                                 cost_usd: u.pointer("/cost/total").and_then(Value::as_f64),
+                                context_tokens: total_ctx,
+                                context_window: *reader_ctx_win.read().await,
                             };
                             let _ = reader_events.send(RuntimeEvent::Usage(stats.clone()));
                             last_usage = Some(stats);
@@ -304,13 +326,15 @@ impl ProviderDriver for PiRpcDriver {
             provider_name: opts.provider_name.clone(),
             session_id: RwLock::new(opts.resume_native_id.clone()),
             current_model: RwLock::new(opts.model.clone()),
+            thinking_level: RwLock::new(opts.thinking_level),
+            context_window,
             next_id: AtomicU64::new(1),
             stdin_tx: spawned.stdin_tx,
             pending_rpc,
             child: spawned.child,
         });
 
-        // Query initial state (active model + session ID)
+        // Query initial state (active model + thinking level + context window + session ID)
         let state = session.rpc_command(json!({ "type": "get_state" })).await;
         let state = if opts.require_model {
             Some(state?)
@@ -344,6 +368,14 @@ impl ProviderDriver for PiRpcDriver {
                     });
                 }
                 *session.current_model.write().await = Some(provider_prefix);
+            }
+            if let Some(cw) = state.pointer("/model/contextWindow").and_then(Value::as_u64) {
+                *session.context_window.write().await = Some(cw);
+            }
+            if let Some(level_str) = state.get("thinkingLevel").and_then(Value::as_str)
+                && let Ok(level) = level_str.parse::<ThinkingLevel>()
+            {
+                *session.thinking_level.write().await = Some(level);
             }
             if let Some(sid) = state
                 .get("sessionFile")
@@ -499,6 +531,9 @@ impl DriverSession for PiRpcSession {
             obj.insert("provider".to_owned(), Value::String(provider.to_owned()));
         }
         let data = self.rpc_command(cmd).await?;
+        if let Some(cw) = data.get("contextWindow").and_then(Value::as_u64) {
+            *self.context_window.write().await = Some(cw);
+        }
         let resolved = data
             .get("id")
             .and_then(Value::as_str)
@@ -588,10 +623,14 @@ impl DriverSession for PiRpcSession {
                         .filter(|s| !s.is_empty())
                         .unwrap_or(&full_id)
                         .to_owned();
+                    let context_window = m.get("contextWindow").and_then(Value::as_u64);
+                    let supports_reasoning = m.get("reasoning").and_then(Value::as_bool);
                     out.push(ModelInfo {
                         id: full_id,
                         name,
                         provider,
+                        context_window,
+                        supports_reasoning,
                     });
                 }
             }
@@ -599,9 +638,122 @@ impl DriverSession for PiRpcSession {
         Ok(out)
     }
 
+    fn current_thinking_level(&self) -> Option<ThinkingLevel> {
+        self.thinking_level.try_read().ok().and_then(|g| *g)
+    }
+
+    async fn set_thinking_level(&self, level: ThinkingLevel) -> Result<()> {
+        let _ = self
+            .rpc_command(json!({
+                "type": "set_thinking_level",
+                "level": level.as_str()
+            }))
+            .await?;
+        *self.thinking_level.write().await = Some(level);
+        Ok(())
+    }
+
+    async fn available_thinking_levels(&self) -> Result<Vec<ThinkingLevel>> {
+        let Ok(data) = self
+            .rpc_command(json!({ "type": "get_available_thinking_levels" }))
+            .await
+        else {
+            return Ok(ThinkingLevel::standard().to_vec());
+        };
+        let levels: Vec<ThinkingLevel> = data
+            .get("levels")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .filter_map(|s| s.parse::<ThinkingLevel>().ok())
+                    .collect()
+            })
+            .unwrap_or_default();
+        if levels.is_empty() {
+            Ok(ThinkingLevel::standard().to_vec())
+        } else {
+            Ok(levels)
+        }
+    }
+
+    async fn steer(&self, prompt: &str) -> Result<()> {
+        let _ = self
+            .rpc_command(json!({
+                "type": "steer",
+                "message": prompt
+            }))
+            .await?;
+        Ok(())
+    }
+
+    async fn follow_up(&self, prompt: &str) -> Result<()> {
+        let _ = self
+            .rpc_command(json!({
+                "type": "follow_up",
+                "message": prompt
+            }))
+            .await?;
+        Ok(())
+    }
+
+    async fn compact(&self, instructions: Option<&str>) -> Result<Option<String>> {
+        let mut cmd = json!({ "type": "compact" });
+        if let Some(inst) = instructions.filter(|s| !s.trim().is_empty())
+            && let Some(obj) = cmd.as_object_mut()
+        {
+            obj.insert(
+                "customInstructions".to_owned(),
+                Value::String(inst.to_owned()),
+            );
+        }
+        let data = self.rpc_command(cmd).await?;
+        let before = data.get("tokensBefore").and_then(Value::as_u64);
+        let after = data.get("estimatedTokensAfter").and_then(Value::as_u64);
+        let summary = match (before, after) {
+            (Some(b), Some(a)) => Some(format!("Compacted context ({b} -> ~{a} tokens)")),
+            (Some(b), None) => Some(format!("Compacted context (was {b} tokens)")),
+            _ => Some("Context compacted.".to_owned()),
+        };
+        Ok(summary)
+    }
+
+    async fn set_session_name(&self, name: &str) -> Result<()> {
+        let _ = self
+            .rpc_command(json!({
+                "type": "set_session_name",
+                "name": name
+            }))
+            .await;
+        Ok(())
+    }
+
     async fn close(&self) -> Result<()> {
         shutdown_child(&self.child).await;
         Ok(())
+    }
+}
+
+fn extract_pi_tool_output(val: &Value) -> Option<String> {
+    if let Some(s) = val.as_str() {
+        return Some(s.to_owned());
+    }
+    if let Some(arr) = val.get("content").and_then(Value::as_array) {
+        let parts: Vec<&str> = arr
+            .iter()
+            .filter_map(|item| item.get("text").and_then(Value::as_str))
+            .collect();
+        if !parts.is_empty() {
+            return Some(parts.join("\n"));
+        }
+    }
+    if let Some(text) = val.get("text").and_then(Value::as_str) {
+        return Some(text.to_owned());
+    }
+    if val.is_null() {
+        None
+    } else {
+        Some(val.to_string())
     }
 }
 

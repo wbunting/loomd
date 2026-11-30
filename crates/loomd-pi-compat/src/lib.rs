@@ -24,8 +24,8 @@ use tokio::sync::mpsc;
 pub use bridge::{BeforePromptResult, BridgeAction, PiExtensionBridge};
 pub use classify::{DiscoveredExtension, ExtensionCompatibility, classify_extension};
 pub use discovery::{
-    DiscoveredPackage, PiCompatRegistry, discover_pi_resources, extension_tier_counts,
-    resolve_pi_agent_dir,
+    DiscoveredPackage, PiCompatRegistry, PiUiSettings, discover_pi_resources,
+    extension_tier_counts, resolve_pi_agent_dir,
 };
 pub use mcp_proxy::run_mcp_bridge_stdio;
 pub use prompts::{PiPromptTemplate, split_shell_args};

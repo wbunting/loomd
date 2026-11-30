@@ -106,3 +106,7 @@ loomd herdr config-snippet
 loomd extensions
 loomd extensions --json
 ```
+
+## License
+
+`loomd` is licensed under the [GNU General Public License v3.0](LICENSE) (`GPL-3.0-or-later`).

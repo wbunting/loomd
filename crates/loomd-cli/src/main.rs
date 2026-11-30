@@ -551,7 +551,7 @@ async fn run_headless(
             RuntimeEvent::Notice { message, .. }
                 if target_provider == "auto" && matches!(args.format, OutputFormat::Text) =>
             {
-                eprintln!("[loomd] {message}")
+                eprintln!("[loomd] {message}");
             }
             RuntimeEvent::Notice { .. }
             | RuntimeEvent::UiStatus { .. }

@@ -54,6 +54,111 @@ impl std::str::FromStr for ApprovalMode {
     }
 }
 
+/// Reasoning / thinking depth matching Pi's thinking levels, mapped per driver.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ThinkingLevel {
+    Off,
+    Minimal,
+    Low,
+    #[default]
+    Medium,
+    High,
+    Xhigh,
+    Max,
+}
+
+impl ThinkingLevel {
+    /// Standard levels offered by default when a driver does not advertise a custom list.
+    #[must_use]
+    pub const fn standard() -> &'static [Self] {
+        &[
+            Self::Off,
+            Self::Minimal,
+            Self::Low,
+            Self::Medium,
+            Self::High,
+        ]
+    }
+
+    /// All supported Pi thinking levels in ascending order.
+    #[must_use]
+    pub const fn all() -> &'static [Self] {
+        &[
+            Self::Off,
+            Self::Minimal,
+            Self::Low,
+            Self::Medium,
+            Self::High,
+            Self::Xhigh,
+            Self::Max,
+        ]
+    }
+
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Minimal => "minimal",
+            Self::Low => "low",
+            Self::Medium => "medium",
+            Self::High => "high",
+            Self::Xhigh => "xhigh",
+            Self::Max => "max",
+        }
+    }
+
+    #[must_use]
+    pub const fn description(self) -> &'static str {
+        match self {
+            Self::Off => "No reasoning",
+            Self::Minimal => "Very brief reasoning (~1k tokens)",
+            Self::Low => "Light reasoning (~2k tokens)",
+            Self::Medium => "Moderate reasoning (~8k tokens)",
+            Self::High => "Deep reasoning (~16k tokens)",
+            Self::Xhigh => "Extra-deep reasoning (~32k tokens)",
+            Self::Max => "Maximum reasoning budget",
+        }
+    }
+
+    /// Return the next thinking level in `levels`, wrapping around.
+    #[must_use]
+    pub fn next_in(self, levels: &[Self]) -> Self {
+        if levels.is_empty() {
+            return self;
+        }
+        match levels.iter().position(|&l| l == self) {
+            Some(idx) => levels[(idx + 1) % levels.len()],
+            None => levels[0],
+        }
+    }
+}
+
+impl std::fmt::Display for ThinkingLevel {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl std::str::FromStr for ThinkingLevel {
+    type Err = CoreError;
+
+    fn from_str(s: &str) -> Result<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "off" | "none" => Ok(Self::Off),
+            "minimal" | "min" => Ok(Self::Minimal),
+            "low" => Ok(Self::Low),
+            "medium" | "med" => Ok(Self::Medium),
+            "high" => Ok(Self::High),
+            "xhigh" | "extra-high" | "extra_high" => Ok(Self::Xhigh),
+            "max" => Ok(Self::Max),
+            other => Err(CoreError::Config(format!(
+                "invalid thinking level '{other}' (expected off, minimal, low, medium, high, xhigh, or max)"
+            ))),
+        }
+    }
+}
+
 /// Wire protocol family used to communicate with a wrapped CLI harness.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]

@@ -12,7 +12,7 @@ members = [
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
-license = "MIT"
+license = "GPL-3.0-or-later"
 authors = ["Will Bunting"]
 description = "Unified Rust TUI, headless CLI, and ACP proxy wrapping native AI coding agent CLIs"
 

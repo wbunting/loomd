@@ -6,7 +6,7 @@ use async_trait::async_trait;
 use loomd_core::{
     ApprovalDecision, ApprovalMode, ApprovalOption, ApprovalOptionKind, ApprovalRequest, CoreError,
     DriverCapabilities, DriverSession, McpServerSpec, ModelInfo, ProviderConfig, ProviderDriver,
-    Result, RuntimeEvent, SessionStartOptions, StopReason, ToolCallStatus,
+    Result, RuntimeEvent, SessionStartOptions, StopReason, ThinkingLevel, ToolCallStatus,
 };
 use serde_json::{Value, json};
 use tokio::io::AsyncBufReadExt;
@@ -37,6 +37,9 @@ pub struct AcpSession {
     available_models: Arc<RwLock<Vec<ModelInfo>>>,
     model_config_id: Arc<RwLock<Option<String>>>,
     config_options: Arc<RwLock<Vec<Value>>>,
+    thinking_level: RwLock<Option<ThinkingLevel>>,
+    thinking_config_id: RwLock<Option<String>>,
+    available_thinking: RwLock<Vec<ThinkingLevel>>,
     pending_system_context: Mutex<Option<String>>,
     next_id: AtomicU64,
     stdin_tx: mpsc::UnboundedSender<String>,
@@ -240,6 +243,14 @@ impl ProviderDriver for AcpDriver {
             available_models,
             model_config_id,
             config_options,
+            thinking_level: RwLock::new(
+                opts.effort
+                    .as_deref()
+                    .and_then(|s| s.parse::<ThinkingLevel>().ok())
+                    .or(opts.thinking_level),
+            ),
+            thinking_config_id: RwLock::new(None),
+            available_thinking: RwLock::new(ThinkingLevel::standard().to_vec()),
             pending_system_context: Mutex::new(opts.system_context.clone()),
             next_id: AtomicU64::new(1),
             stdin_tx: spawned.stdin_tx,
@@ -329,13 +340,25 @@ impl ProviderDriver for AcpDriver {
             .to_owned();
         *session.session_id.write().await = Some(sid.clone());
 
-        // Extract standard ACP configOptions (model selector) & models metadata
+        // Extract standard ACP configOptions (model selector + thinking level) & models metadata
         let (detected_model, model_cfg_id, models) = extract_acp_models(&session_result);
         if model_cfg_id.is_some() {
             *session.model_config_id.write().await = model_cfg_id;
         }
         if !models.is_empty() {
             *session.available_models.write().await = models;
+        }
+
+        let (detected_thinking, thinking_cfg_id, avail_thinking) =
+            extract_acp_thinking(&session_result);
+        *session.thinking_config_id.write().await = thinking_cfg_id;
+        if !avail_thinking.is_empty() {
+            *session.available_thinking.write().await = avail_thinking;
+        }
+        if let Some(requested_thinking) = opts.thinking_level {
+            let _ = session.set_thinking_level(requested_thinking).await;
+        } else if let Some(lvl) = detected_thinking {
+            *session.thinking_level.write().await = Some(lvl);
         }
 
         if let Some(requested_model) = opts.model.as_deref() {
@@ -615,6 +638,34 @@ impl DriverSession for AcpSession {
 
     async fn list_models(&self) -> Result<Vec<ModelInfo>> {
         Ok(self.available_models.read().await.clone())
+    }
+
+    fn current_thinking_level(&self) -> Option<ThinkingLevel> {
+        self.thinking_level.try_read().ok().and_then(|g| *g)
+    }
+
+    async fn set_thinking_level(&self, level: ThinkingLevel) -> Result<()> {
+        if let (Some(sid), Some(cfg_id)) = (
+            self.session_id.read().await.clone(),
+            self.thinking_config_id.read().await.clone(),
+        ) {
+            let _ = self
+                .rpc_call(
+                    "session/set_config_option",
+                    json!({
+                        "sessionId": sid,
+                        "configId": cfg_id,
+                        "value": level.as_str()
+                    }),
+                )
+                .await;
+        }
+        *self.thinking_level.write().await = Some(level);
+        Ok(())
+    }
+
+    async fn available_thinking_levels(&self) -> Result<Vec<ThinkingLevel>> {
+        Ok(self.available_thinking.read().await.clone())
     }
 
     async fn close(&self) -> Result<()> {
@@ -1000,6 +1051,8 @@ fn extract_acp_models(session_result: &Value) -> (Option<String>, Option<String>
                         id: id.to_owned(),
                         name,
                         provider: None,
+                        context_window: None,
+                        supports_reasoning: None,
                     });
                 }
             }
@@ -1007,6 +1060,51 @@ fn extract_acp_models(session_result: &Value) -> (Option<String>, Option<String>
     }
 
     (current, config_id, models)
+}
+
+fn extract_acp_thinking(
+    session_result: &Value,
+) -> (Option<ThinkingLevel>, Option<String>, Vec<ThinkingLevel>) {
+    let mut current = None;
+    let mut config_id = None;
+    let mut levels = Vec::new();
+
+    if let Some(opts) = session_result
+        .get("configOptions")
+        .and_then(Value::as_array)
+    {
+        for opt in opts {
+            let id = opt.get("id").and_then(Value::as_str).unwrap_or_default();
+            let category = opt.get("category").and_then(Value::as_str).unwrap_or_default();
+            let is_thinking = matches!(
+                category,
+                "thought_level" | "thinking" | "reasoning_effort" | "effort"
+            ) || matches!(
+                id,
+                "thought_level" | "thinking" | "thinking_level" | "reasoning_effort" | "effort"
+            );
+            if is_thinking {
+                config_id = Some(id.to_owned());
+                current = opt
+                    .get("currentValue")
+                    .and_then(Value::as_str)
+                    .and_then(|s| s.parse::<ThinkingLevel>().ok());
+                if let Some(entries) = opt.get("options").and_then(Value::as_array) {
+                    for entry in entries {
+                        if let Some(val) = entry.get("value").and_then(Value::as_str)
+                            && let Ok(lvl) = val.parse::<ThinkingLevel>()
+                            && !levels.contains(&lvl)
+                        {
+                            levels.push(lvl);
+                        }
+                    }
+                }
+                break;
+            }
+        }
+    }
+
+    (current, config_id, levels)
 }
 
 fn collect_acp_select_options(
@@ -1048,6 +1146,8 @@ fn collect_acp_select_options(
                 id: val.to_owned(),
                 name,
                 provider: group_provider.map(str::to_owned),
+                context_window: None,
+                supports_reasoning: None,
             });
         }
     }

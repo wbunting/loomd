@@ -6,8 +6,8 @@ pub mod herdr;
 pub mod store;
 
 pub use config::{
-    ApprovalMode, Config, DefaultsConfig, DriverKind, PiCompatConfig, ProviderConfig, TsBridgeMode,
-    TuiConfig,
+    ApprovalMode, Config, DefaultsConfig, DriverKind, PiCompatConfig, ProviderConfig,
+    ThinkingLevel, TsBridgeMode, TuiConfig,
 };
 pub use driver::{
     DriverFactory, DriverSession, McpServerSpec, ModelInfo, ProviderDriver, SessionStartOptions,

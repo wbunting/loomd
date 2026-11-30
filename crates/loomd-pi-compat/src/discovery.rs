@@ -19,11 +19,28 @@ pub struct DiscoveredPackage {
     pub root: PathBuf,
 }
 
+/// UI preferences loaded from `~/.pi/agent/settings.json` so `loomd` mirrors Pi out of the box.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct PiUiSettings {
+    #[serde(default)]
+    pub quiet_startup: Option<bool>,
+    #[serde(default)]
+    pub hide_thinking_block: Option<bool>,
+    #[serde(default)]
+    pub editor_padding_x: Option<usize>,
+    #[serde(default)]
+    pub default_thinking_level: Option<String>,
+    #[serde(default)]
+    pub autocomplete_max_items: Option<usize>,
+}
+
 /// Complete registry of discovered Pi packages, skills, prompt templates, themes, and extensions.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct PiCompatRegistry {
     pub pi_agent_dir: Option<PathBuf>,
     pub settings_theme: Option<String>,
+    #[serde(default)]
+    pub ui_settings: PiUiSettings,
     pub packages: Vec<DiscoveredPackage>,
     pub skills: Vec<PiSkill>,
     pub prompts: Vec<PiPromptTemplate>,
@@ -145,6 +162,23 @@ pub fn discover_pi_resources(config: &PiCompatConfig, cwd: &Path) -> PiCompatReg
                 && !theme.trim().is_empty()
             {
                 reg.settings_theme = Some(theme.trim().to_owned());
+            }
+            if let Some(quiet) = doc.get("quietStartup").and_then(Value::as_bool) {
+                reg.ui_settings.quiet_startup = Some(quiet);
+            }
+            if let Some(hide) = doc.get("hideThinkingBlock").and_then(Value::as_bool) {
+                reg.ui_settings.hide_thinking_block = Some(hide);
+            }
+            if let Some(pad) = doc.get("editorPaddingX").and_then(Value::as_u64) {
+                reg.ui_settings.editor_padding_x = Some((pad as usize).min(6));
+            }
+            if let Some(level) = doc.get("defaultThinkingLevel").and_then(Value::as_str)
+                && !level.trim().is_empty()
+            {
+                reg.ui_settings.default_thinking_level = Some(level.trim().to_owned());
+            }
+            if let Some(max_items) = doc.get("autocompleteMaxItems").and_then(Value::as_u64) {
+                reg.ui_settings.autocomplete_max_items = Some((max_items as usize).clamp(3, 15));
             }
 
             // Explicit resource entries in settings.json (`skills`, `prompts`, `themes`, `extensions`)
