@@ -188,7 +188,7 @@ impl DriverSession for MockSession {
     }
 
     async fn config_options(&self) -> Result<Vec<Value>> {
-        if self.provider == "agy"
+        if matches!(self.provider.as_str(), "agy" | "pi")
             && let Some(sync) = &self.discovery
         {
             *sync.trigger.lock().unwrap() = Some(self.config_changes.clone());
@@ -1489,6 +1489,105 @@ async fn close_drains_single_pending_candidate_and_setters_do_not_block_policy()
     }
     ids.sort();
     assert_eq!(ids, [4, 6]);
+    drop(w);
+    server.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn eof_reaps_unpublished_new_and_cold_load_during_discovery() {
+    for cold in [false, true] {
+        let sync = Arc::new(SlowDiscovery::default());
+        let factory = Arc::new(MockFactory {
+            discovery: Some(sync.clone()),
+            ..Default::default()
+        });
+        let (mut w, sr) = tokio::io::duplex(65536);
+        let (sw, _r) = tokio::io::duplex(65536);
+        let mut cfg = Config::default();
+        cfg.pi_compat.enabled = false;
+        let db = std::env::temp_dir().join(format!("loomd-eof-{}.db", uuid::Uuid::new_v4()));
+        cfg.defaults.store = Some(db.clone());
+        let sid = loomd_core::SessionStore::open(&db)
+            .unwrap()
+            .create_session("cold", "claude", None, "/tmp", None)
+            .unwrap()
+            .id;
+        let server = tokio::spawn(serve_io(
+            sr,
+            sw,
+            cfg,
+            factory,
+            AcpServerOptions {
+                pinned_provider: Some("claude".into()),
+                default_model: None,
+                approval: ApprovalMode::Ask,
+                cwd: std::env::temp_dir(),
+                ephemeral: false,
+            },
+        ));
+        send_json(&mut w,&json!({"id":1,"method":if cold {"session/load"}else{"session/new"},"params":{"sessionId":sid}})).await;
+        tokio::time::timeout(std::time::Duration::from_secs(5), sync.entered.notified())
+            .await
+            .unwrap();
+        drop(w);
+        tokio::time::timeout(std::time::Duration::from_secs(5), server)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(sync.claude_closed.load(Ordering::SeqCst));
+        std::fs::remove_file(db).unwrap();
+    }
+}
+
+#[tokio::test]
+async fn ranked_pi_validation_does_not_delay_policy_downgrade() {
+    let sync = Arc::new(SlowDiscovery::default());
+    let factory = Arc::new(MockFactory {
+        discovery: Some(sync.clone()),
+        ..Default::default()
+    });
+    let (mut w, sr) = tokio::io::duplex(65536);
+    let (sw, r) = tokio::io::duplex(65536);
+    let mut lines = BufReader::new(r).lines();
+    let mut cfg = Config::default();
+    cfg.pi_compat.enabled = false;
+    cfg.defaults.ranking = vec![loomd_core::config::RankedProvider {
+        provider: "pi".into(),
+        model: None,
+        effort: None,
+    }];
+    let server = tokio::spawn(serve_io(
+        sr,
+        sw,
+        cfg,
+        factory.clone(),
+        AcpServerOptions {
+            pinned_provider: Some("auto".into()),
+            default_model: None,
+            approval: ApprovalMode::Yolo,
+            cwd: std::env::temp_dir(),
+            ephemeral: true,
+        },
+    ));
+    send_json(&mut w, &json!({"id":1,"method":"session/new","params":{}})).await;
+    let sid = read_json(&mut lines).await["result"]["sessionId"].clone();
+    factory.approved.store(true, Ordering::SeqCst);
+    sync.pause_next.store(true, Ordering::SeqCst);
+    send_json(&mut w,&json!({"id":2,"method":"session/set_config_option","params":{"sessionId":sid,"configId":"effort","value":"high"}})).await;
+    tokio::time::timeout(std::time::Duration::from_secs(5), sync.entered.notified())
+        .await
+        .unwrap();
+    send_json(&mut w,&json!({"id":3,"method":"session/set_config_option","params":{"sessionId":sid,"configId":"approval","value":"ask"}})).await;
+    let policy = read_json(&mut lines).await;
+    assert_eq!(policy["id"], 3);
+    assert!(policy["result"].is_object());
+    assert!(!factory.approved.load(Ordering::SeqCst));
+    sync.release.notify_one();
+    let stale = read_json(&mut lines).await;
+    assert_eq!(stale["id"], 2);
+    assert!(stale["error"].is_object());
+    sync.allow_close.notify_one();
     drop(w);
     server.await.unwrap().unwrap();
 }

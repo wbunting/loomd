@@ -149,6 +149,20 @@ pub trait DriverSession: Send + Sync {
         Ok(Vec::new())
     }
 
+    /// Routers can validate an option outside the caller's write lock. Pin the
+    /// child that advertised it so a failover cannot redirect the mutation.
+    async fn prepare_option_target(&self, _id: &str) -> Result<Option<Arc<dyn DriverSession>>> {
+        Ok(None)
+    }
+    async fn set_prepared_option(
+        &self,
+        _target: Option<Arc<dyn DriverSession>>,
+        id: &str,
+        value: &serde_json::Value,
+    ) -> Result<()> {
+        self.set_config_option(id, value).await
+    }
+
     async fn set_config_option(&self, id: &str, _value: &serde_json::Value) -> Result<()> {
         Err(crate::error::CoreError::Protocol {
             provider: self.provider_name().to_owned(),

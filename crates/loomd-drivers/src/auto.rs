@@ -278,7 +278,7 @@ impl DriverSession for AutoSession {
             .filter(writable_option)
             .collect())
     }
-    async fn set_config_option(&self, id: &str, value: &serde_json::Value) -> Result<()> {
+    async fn prepare_option_target(&self, id: &str) -> Result<Option<Child>> {
         let child = self.child()?;
         if !child
             .config_options()
@@ -288,7 +288,23 @@ impl DriverSession for AutoSession {
         {
             return Err(error(format!("not a writable ranked option: {id}")));
         }
-        child.set_config_option(id, value).await
+        Ok(Some(child))
+    }
+    async fn set_prepared_option(
+        &self,
+        target: Option<Child>,
+        id: &str,
+        value: &serde_json::Value,
+    ) -> Result<()> {
+        let current = self.child()?;
+        if !target.is_some_and(|child| Arc::ptr_eq(&child, &current)) {
+            return Err(error("ranked option target changed"));
+        }
+        current.set_config_option(id, value).await
+    }
+    async fn set_config_option(&self, id: &str, value: &serde_json::Value) -> Result<()> {
+        self.set_prepared_option(self.prepare_option_target(id).await?, id, value)
+            .await
     }
     fn current_thinking_level(&self) -> Option<ThinkingLevel> {
         self.child().ok().and_then(|c| c.current_thinking_level())

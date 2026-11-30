@@ -161,6 +161,7 @@ where
         opts,
         pi_compat,
         sessions: Mutex::new(HashMap::new()),
+        disconnected: tokio::sync::watch::channel(false).0,
         outbound_rpcs: Mutex::new(HashMap::new()),
         next_client_req_id: AtomicU64::new(1),
         out_tx,
@@ -201,6 +202,7 @@ where
         }
     }
 
+    state.disconnected.send_replace(true);
     // Close all active provider sessions cleanly on EOF.
     {
         let sessions = std::mem::take(&mut *state.sessions.lock().await);
@@ -216,6 +218,7 @@ where
 }
 
 struct ServerState {
+    disconnected: tokio::sync::watch::Sender<bool>,
     config: Config,
     factory: Arc<dyn DriverFactory>,
     store: Arc<Mutex<SessionStore>>,
@@ -475,6 +478,42 @@ impl ServerState {
         }
     }
 
+    // Before publication the registry cannot close this driver. Race both startup
+    // and catalog discovery against EOF; once started, explicitly reap on failure.
+    async fn prepare_initial(
+        &self,
+        opts: SessionStartOptions,
+    ) -> Result<(
+        StartedSession,
+        Option<tokio::sync::watch::Receiver<u64>>,
+        Vec<Value>,
+        Vec<loomd_core::ModelInfo>,
+    )> {
+        let mut signal = self.disconnected.subscribe();
+        let eof = signal.wait_for(|closed| *closed);
+        tokio::pin!(eof);
+        let disconnected = || loomd_core::CoreError::Config("client disconnected".into());
+        let started = tokio::select! { biased;
+            _=&mut eof=>return Err(disconnected()),
+            started=start_selected(&self.config,&self.factory,&self.pi_compat,opts)=>started?,
+        };
+        let changes = started.driver.config_option_changes();
+        let catalog = tokio::select! {biased;
+            _=&mut eof=>Err(disconnected()),
+            res=async { let options=started.driver.config_options().await?; Ok((options,started.driver.list_models().await.unwrap_or_default())) }=>res,
+        };
+        match catalog {
+            Ok((options, models)) => Ok((started, changes, options, models)),
+            Err(err) => {
+                if let Some(b) = &started.bridge {
+                    b.shutdown().await;
+                }
+                started.driver.close().await?;
+                Err(err)
+            }
+        }
+    }
+
     async fn handle_session_new(&self, id: &Value, params: &Value) {
         let cwd = params
             .get("cwd")
@@ -501,33 +540,24 @@ impl ServerState {
             requested_model.clone(),
             None,
         );
-        let StartedSession {
-            driver,
-            events: events_rx,
-            bridge,
-            ..
-        } = match start_selected(&self.config, &self.factory, &self.pi_compat, opts).await {
-            Ok(session) => session,
+        let (
+            StartedSession {
+                driver,
+                events: events_rx,
+                bridge,
+                ..
+            },
+            changes,
+            options,
+            models,
+        ) = match self.prepare_initial(opts).await {
+            Ok(prepared) => prepared,
             Err(err) => {
                 self.send_error(id, -32000, err.to_string());
                 return;
             }
         };
-
-        let changes = driver.config_option_changes();
         let native_id = driver.native_session_id();
-        let options = match driver.config_options().await {
-            Ok(opts) => opts,
-            Err(err) => {
-                if let Some(b) = &bridge {
-                    b.shutdown().await;
-                }
-                let _ = driver.close().await;
-                self.send_error(id, -32000, err.to_string());
-                return;
-            }
-        };
-        let models = driver.list_models().await.unwrap_or_default();
         let active_model = driver.current_model().or(requested_model);
         let record = match self.store.lock().await.create_session(
             "ACP session",
@@ -654,32 +684,23 @@ impl ServerState {
             record.model.clone(),
             record.native_session_id.clone(),
         );
-        let StartedSession {
-            driver,
-            events: events_rx,
-            bridge,
-            ..
-        } = match start_selected(&self.config, &self.factory, &self.pi_compat, opts).await {
-            Ok(session) => session,
+        let (
+            StartedSession {
+                driver,
+                events: events_rx,
+                bridge,
+                ..
+            },
+            changes,
+            options,
+            models,
+        ) = match self.prepare_initial(opts).await {
+            Ok(prepared) => prepared,
             Err(err) => {
                 self.send_error(id, -32000, err.to_string());
                 return;
             }
         };
-
-        let changes = driver.config_option_changes();
-        let options = match driver.config_options().await {
-            Ok(opts) => opts,
-            Err(err) => {
-                if let Some(b) = &bridge {
-                    b.shutdown().await;
-                }
-                let _ = driver.close().await;
-                self.send_error(id, -32000, err.to_string());
-                return;
-            }
-        };
-        let models = driver.list_models().await.unwrap_or_default();
         let resumed_model = driver.current_model();
         // A resumed provider may no longer support the stored selection. Save what
         // it actually selected before acknowledging load, even for an idle session.
@@ -751,6 +772,13 @@ impl ServerState {
     ) {
         let mut sessions = self.sessions.lock().await;
         let mut guard = live.lock().await;
+        if *self.disconnected.borrow() {
+            drop(sessions);
+            if let Err(err) = guard.shutdown().await {
+                tracing::warn!(%sid,%err,"unpublished session shutdown failed");
+            }
+            return;
+        }
         sessions.insert(sid.clone(), live.clone());
         self.send_result(id, response);
         guard.config_watcher = self.watch_config(&sid, &live, &guard.driver, changes);
@@ -807,16 +835,40 @@ impl ServerState {
             }
             return;
         }
-        let writes = sess_arc.lock().await.config_writes.clone();
-        let _write = writes.lock().await;
-        let driver = {
+        let (driver, writes, revision) = {
             let guard = sess_arc.lock().await;
             if guard.closed {
                 self.send_error(id, -32002, "session closed");
                 return;
             }
-            guard.driver.clone()
+            (
+                guard.driver.clone(),
+                guard.config_writes.clone(),
+                guard.config_revision,
+            )
         };
+        let target = if matches!(config_id, "approval" | "model") {
+            None
+        } else {
+            match driver.prepare_option_target(config_id).await {
+                Ok(target) => target,
+                Err(err) => {
+                    self.send_error(id, -32602, err.to_string());
+                    return;
+                }
+            }
+        };
+        let _write = writes.lock().await;
+        {
+            let guard = sess_arc.lock().await;
+            if guard.closed
+                || !Arc::ptr_eq(&guard.driver, &driver)
+                || (target.is_some() && guard.config_revision != revision)
+            {
+                self.send_error(id, -32000, "session changed during option validation");
+                return;
+            }
+        }
         let mut approval = None;
         let result = match config_id {
             "model" => driver.set_model(string_value).await,
@@ -830,7 +882,7 @@ impl ServerState {
                     return;
                 }
             },
-            other => driver.set_config_option(other, value).await,
+            other => driver.set_prepared_option(target, other, value).await,
         };
         if let Err(err) = result {
             self.send_error(
