@@ -243,7 +243,11 @@ impl AcpSession {
             )
             .await?;
         }
-        self.reconcile_approval().await
+        // The model RPC succeeded even if restoring the owned approval policy
+        // fails. In that case no setter result will carry the applied catalog.
+        self.reconcile_approval()
+            .await
+            .inspect_err(|_| self.notify_config_change())
     }
     async fn rpc_call(&self, method: &str, params: Value) -> Result<Value> {
         self.rpc(method, params, None, None).await

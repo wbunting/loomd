@@ -2571,17 +2571,22 @@ async fn wrapped_fixture(
 
 #[tokio::test]
 async fn ranked_preset_can_recover_refused_native_approval() {
-    check_refused_approval("auto").await;
+    check_refused_approval("auto", "preset", "refuse").await;
 }
 
 #[tokio::test]
 async fn duplicate_repair_notifications_do_not_loop_on_a_direct_session() {
-    check_refused_approval("agy").await;
+    check_refused_approval("agy", "preset", "refuse").await;
 }
 
-async fn check_refused_approval(provider: &str) {
+#[tokio::test]
+async fn direct_model_switch_publishes_catalog_when_approval_repair_fails() {
+    check_refused_approval("agy", "model", "B").await;
+}
+
+async fn check_refused_approval(provider: &str, config_id: &str, value: &str) {
     let script = r#"import sys,json
-preset='default';policy='ask';reset=False;repairs=0
+model='A';preset='default';policy='ask';reset=False;repairs=0
 for line in sys.stdin:
     m=json.loads(line); method=m.get('method'); p=m.get('params',{}); result={}
     if method=='session/set_config_option':
@@ -2589,11 +2594,14 @@ for line in sys.stdin:
             assert preset=='default'
             preset=p['value']
             if preset=='refuse':policy='yolo'
+        elif p['configId']=='model':
+            model=p['value']
+            if model=='B':preset='refuse';policy='yolo'
         elif p['configId']=='reset':
             assert preset=='refuse' and p['value']=='restore';preset='default';reset=True
         elif p['configId']=='approval' and preset!='refuse':policy=p['value']
     if method in ('session/new','session/set_config_option'):
-        result={'sessionId':'child','configOptions':[{'id':'approval','currentValue':policy,'options':[{'value':v} for v in ['ask','auto-edit','plan','yolo']]},({'id':'reset','currentValue':'idle','options':[{'value':'restore'}]} if preset=='refuse' else {'id':'preset','currentValue':preset,'options':[{'value':v} for v in ['default','refuse']]}),{'id':'model','category':'model','currentValue':'A','options':[{'name':'A','value':'A'}]}]}
+        result={'sessionId':'child','configOptions':[{'id':'approval','currentValue':policy,'options':[{'value':v} for v in ['ask','auto-edit','plan','yolo']]},({'id':'reset','currentValue':'idle','options':[{'value':'restore'}]} if preset=='refuse' else {'id':'preset','currentValue':preset,'options':[{'value':v} for v in ['default','refuse']]}),{'id':'model','category':'model','currentValue':model,'options':[{'name':v,'value':v} for v in ['A','B']]}]}
     if p.get('configId')=='approval' and preset=='refuse':
         repairs+=1
         assert repairs<=6, 'unbounded approval repair RPCs'
@@ -2605,7 +2613,7 @@ for line in sys.stdin:
     if 'id' in m:print(json.dumps({'id':m['id'],'result':result}),flush=True)
 "#;
     let (mut w, mut lines, sid, server) = wrapped_fixture(script, provider).await;
-    send_json(&mut w,&json!({"id":2,"method":"session/set_config_option","params":{"sessionId":sid,"configId":"preset","value":"refuse"}})).await;
+    send_json(&mut w,&json!({"id":2,"method":"session/set_config_option","params":{"sessionId":sid,"configId":config_id,"value":value}})).await;
     let (mut refused, mut recovery) = (false, None);
     while !refused || recovery.is_none() {
         let msg = read_json(&mut lines).await;
@@ -2619,6 +2627,12 @@ for line in sys.stdin:
             && let Some(reset) = opts.iter().find(|o| o["id"] == "reset")
         {
             assert!(!opts.iter().any(|o| o["id"] == "preset"));
+            if config_id == "model" {
+                assert!(
+                    opts.iter()
+                        .any(|o| o["id"] == "model" && o["currentValue"] == value)
+                );
+            }
             assert!(
                 opts.iter()
                     .any(|o| o["id"] == "approval" && o["currentValue"] == "ask")
