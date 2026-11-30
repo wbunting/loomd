@@ -54,6 +54,12 @@ impl DriverSession for MockSession {
         let provider = self.provider.clone();
         let prompt_owned = prompt.to_owned();
 
+        if prompt == "wait for cancel" {
+            let _ = tx.send(RuntimeEvent::TextDelta {
+                text: "waiting".into(),
+            });
+            return Ok(());
+        }
         if self.provider == "codex" && prompt == "failover" {
             return Err(loomd_core::CoreError::Config("quota exhausted".into()));
         }
@@ -153,6 +159,9 @@ impl DriverSession for MockSession {
     }
 
     async fn config_options(&self) -> Result<Vec<Value>> {
+        if self.provider == "gemini" {
+            return Err(loomd_core::CoreError::Config("catalog unavailable".into()));
+        }
         if self.provider == "codex" {
             return Ok(Vec::new());
         }
@@ -312,6 +321,40 @@ async fn acp_server_full_protocol_permissions_and_handoff() {
     let created = read_json(&mut lines).await;
     let sid = created["result"]["sessionId"].as_str().unwrap().to_owned();
     assert_eq!(created["result"]["modes"]["currentModeId"], "pi");
+    for (method, params) in [
+        (
+            "session/set_mode",
+            json!({"sessionId":sid,"modeId":"gemini"}),
+        ),
+        (
+            "session/set_config_option",
+            json!({"sessionId":sid,"configId":"provider","value":"gemini"}),
+        ),
+    ] {
+        send_json(
+            &mut client_w,
+            &json!({"jsonrpc":"2.0","id":70,"method":method,"params":params}),
+        )
+        .await;
+        let failed = read_json(&mut lines).await;
+        assert_eq!(failed["id"], 70); // No mode change notification before the error.
+        assert!(
+            failed["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("catalog unavailable")
+        );
+        send_json(&mut client_w,&json!({"jsonrpc":"2.0","id":71,"method":"session/prompt","params":{"sessionId":sid,"prompt":"still here"}})).await;
+        let mut from_pi = false;
+        loop {
+            let msg = read_json(&mut lines).await;
+            if msg["id"] == 71 {
+                break;
+            }
+            from_pi |= msg["params"]["update"]["content"]["text"] == "[pi] echo: still here";
+        }
+        assert!(from_pi);
+    }
     let effort = created["result"]["configOptions"]
         .as_array()
         .unwrap()
@@ -610,6 +653,46 @@ async fn acp_server_full_protocol_permissions_and_handoff() {
     let second = read_json(&mut lines).await;
     assert_eq!(second["id"], 43);
     let sid2 = second["result"]["sessionId"].as_str().unwrap();
+    // Keep this session for the EOF teardown check. Cancel a separate ranked
+    // session after failover so its retired child has an observable effort option.
+    send_json(
+        &mut client_w,
+        &json!({"jsonrpc":"2.0","id":50,"method":"session/new","params":{"cwd":"/tmp"}}),
+    )
+    .await;
+    let sid3 = read_json(&mut lines).await["result"]["sessionId"].clone();
+    send_json(&mut client_w,&json!({"jsonrpc":"2.0","id":51,"method":"session/prompt","params":{"sessionId":sid3,"prompt":"failover"}})).await;
+    let (mut done, mut effort) = (false, false);
+    while !done || !effort {
+        let msg = read_json(&mut lines).await;
+        done |= msg["id"] == 51;
+        if msg["params"]["update"]["configOptions"].is_array() {
+            effort |= has_effort(&msg["params"]["update"]["configOptions"]);
+        }
+    }
+    send_json(&mut client_w,&json!({"jsonrpc":"2.0","id":52,"method":"session/prompt","params":{"sessionId":sid3,"prompt":"wait for cancel"}})).await;
+    while read_json(&mut lines).await["params"]["update"]["content"]["text"] != "waiting" {}
+    send_json(
+        &mut client_w,
+        &json!({"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":sid3}}),
+    )
+    .await;
+    let (mut done, mut removed) = (false, false);
+    while !done || !removed {
+        let msg = read_json(&mut lines).await;
+        done |= msg["id"] == 52 && msg["result"]["stopReason"] == "cancelled";
+        if msg["params"]["update"]["configOptions"].is_array() {
+            removed |= !has_effort(&msg["params"]["update"]["configOptions"]);
+        }
+    }
+    send_json(
+        &mut client_w,
+        &json!({"jsonrpc":"2.0","id":53,"method":"session/load","params":{"sessionId":sid3}}),
+    )
+    .await;
+    let loaded = read_json(&mut lines).await;
+    assert_eq!(loaded["result"]["modes"]["currentModeId"], "auto");
+    assert!(!has_effort(&loaded["result"]["configOptions"]));
     drop(client_w);
     server.await.unwrap().unwrap();
     assert!(lines.next_line().await.unwrap().is_none());

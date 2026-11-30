@@ -262,8 +262,11 @@ impl DriverSession for AutoSession {
         Some(self.active.changes.subscribe())
     }
     async fn config_options(&self) -> Result<Vec<serde_json::Value>> {
-        Ok(self
-            .child()?
+        let child = self.active.child.read().unwrap().clone();
+        let Some(child) = child else {
+            return Ok(Vec::new());
+        };
+        Ok(child
             .config_options()
             .await?
             .into_iter()
