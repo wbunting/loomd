@@ -25,7 +25,7 @@ pub struct PiRpcDriver;
 
 pub struct PiRpcSession {
     provider_name: String,
-    approval_mode: Arc<RwLock<ApprovalMode>>,
+    approval_mode: Arc<std::sync::RwLock<ApprovalMode>>,
     session_id: RwLock<Option<String>>,
     current_model: RwLock<Option<String>>,
     thinking_level: RwLock<Option<ThinkingLevel>>,
@@ -136,7 +136,7 @@ impl ProviderDriver for PiRpcDriver {
         let reader_events = events_tx.clone();
         let reader_stdin = spawned.stdin_tx.clone();
         let reader_provider = opts.provider_name.clone();
-        let approval_mode = Arc::new(RwLock::new(opts.approval));
+        let approval_mode = Arc::new(std::sync::RwLock::new(opts.approval));
         let reader_approval = Arc::clone(&approval_mode);
 
         tokio::spawn(async move {
@@ -179,7 +179,7 @@ impl ProviderDriver for PiRpcDriver {
                     }
                     "extension_ui_request" => {
                         handle_pi_extension_ui(
-                            *reader_approval.read().await,
+                            *reader_approval.read().unwrap(),
                             &msg,
                             &reader_stdin,
                             &reader_events,
@@ -525,9 +525,12 @@ impl DriverSession for PiRpcSession {
         Ok(out)
     }
 
+    fn set_local_approval(&self, mode: ApprovalMode) -> bool {
+        *self.approval_mode.write().unwrap() = mode;
+        true
+    }
     async fn set_approval_mode(&self, mode: ApprovalMode) -> Result<()> {
-        // Pi has no native permission-mode RPC; confirmations come from extensions.
-        *self.approval_mode.write().await = mode;
+        self.set_local_approval(mode);
         Ok(())
     }
 

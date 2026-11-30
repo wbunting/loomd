@@ -1495,14 +1495,15 @@ async fn close_drains_single_pending_candidate_and_setters_do_not_block_policy()
 
 #[tokio::test]
 async fn eof_reaps_unpublished_new_and_cold_load_during_discovery() {
-    for cold in [false, true] {
+    for (cold, explicit) in [(false, false), (true, false), (true, true)] {
         let sync = Arc::new(SlowDiscovery::default());
         let factory = Arc::new(MockFactory {
             discovery: Some(sync.clone()),
             ..Default::default()
         });
         let (mut w, sr) = tokio::io::duplex(65536);
-        let (sw, _r) = tokio::io::duplex(65536);
+        let (sw, r) = tokio::io::duplex(65536);
+        let mut lines = BufReader::new(r).lines();
         let mut cfg = Config::default();
         cfg.pi_compat.enabled = false;
         let db = std::env::temp_dir().join(format!("loomd-eof-{}.db", uuid::Uuid::new_v4()));
@@ -1529,6 +1530,28 @@ async fn eof_reaps_unpublished_new_and_cold_load_during_discovery() {
         tokio::time::timeout(std::time::Duration::from_secs(5), sync.entered.notified())
             .await
             .unwrap();
+        if explicit {
+            send_json(
+                &mut w,
+                &json!({"id":2,"method":"session/close","params":{"sessionId":sid}}),
+            )
+            .await;
+            let mut ids = vec![];
+            for _ in 0..2 {
+                let msg = read_json(&mut lines).await;
+                ids.push(msg["id"].as_i64().unwrap());
+                if msg["id"] == 2 {
+                    assert!(msg["result"].is_object());
+                    assert!(sync.claude_closed.load(Ordering::SeqCst));
+                } else {
+                    assert!(msg["error"].is_object());
+                }
+            }
+            ids.sort();
+            assert_eq!(ids, [1, 2]);
+            send_json(&mut w,&json!({"id":3,"method":"session/prompt","params":{"sessionId":sid,"prompt":"already closed"}})).await;
+            assert!(read_json(&mut lines).await["error"].is_object());
+        }
         drop(w);
         tokio::time::timeout(std::time::Duration::from_secs(5), server)
             .await
@@ -1775,6 +1798,90 @@ for line in sys.stdin:
     )
     .await;
     check(&read_json(&mut lines).await["result"]["configOptions"], "Y");
+    drop(w);
+    server.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn pi_permission_requests_observe_downgrade_during_effort_confirmation() {
+    let script = r#"
+import json,sys
+model={'id':'basic','provider':'fixture'};level='low';hold=False;pending=None
+
+def emit(x): print(json.dumps(x),flush=True)
+def marker(): emit({'type':'message_update','assistantMessageEvent':{'type':'text_delta','delta':'confirmation paused'}})
+for line in sys.stdin:
+    m=json.loads(line);cmd=m['type'];res={'type':'response','id':m['id'],'command':cmd,'success':True}
+    if cmd=='get_state':
+        res['data']={'model':model,'sessionId':'fixture','thinkingLevel':level}
+        if hold: hold=False;pending=res;marker();continue
+    elif cmd=='get_available_models': res['data']={'models':[model]}
+    elif cmd=='get_available_thinking_levels':
+        res['data']={'levels':['low','high']}
+        if pending: emit({'type':'extension_ui_request','method':'confirm','id':'policy-test','title':'Confirm action'})
+    elif cmd=='set_thinking_level':level=m['level'];hold=True
+    elif cmd=='extension_ui_response':
+        assert pending and m['id']=='policy-test' and m.get('cancelled') is True;emit(pending);pending=None;emit({'type':'agent_end','messages':[]});continue
+    elif cmd!='prompt': raise ValueError(cmd)
+    emit(res)
+"#;
+    let mut cfg = Config::default();
+    cfg.pi_compat.enabled = false;
+    cfg.providers.get_mut("pi").unwrap().command =
+        vec!["python3".into(), "-u".into(), "-c".into(), script.into()];
+    let (mut w, sr) = tokio::io::duplex(65536);
+    let (sw, r) = tokio::io::duplex(65536);
+    let mut lines = BufReader::new(r).lines();
+    let server = tokio::spawn(serve_io(
+        sr,
+        sw,
+        cfg,
+        Arc::new(loomd_drivers::DefaultDriverFactory::default()),
+        AcpServerOptions {
+            pinned_provider: Some("pi".into()),
+            default_model: None,
+            approval: ApprovalMode::Yolo,
+            cwd: std::env::temp_dir(),
+            ephemeral: true,
+        },
+    ));
+    send_json(&mut w, &json!({"id":1,"method":"session/new","params":{}})).await;
+    let sid = read_json(&mut lines).await["result"]["sessionId"].clone();
+    send_json(
+        &mut w,
+        &json!({"id":2,"method":"session/prompt","params":{"sessionId":sid,"prompt":"hold turn"}}),
+    )
+    .await;
+    send_json(&mut w,&json!({"id":3,"method":"session/set_config_option","params":{"sessionId":sid,"configId":"effort","value":"high"}})).await;
+    while read_json(&mut lines).await["params"]["update"]["content"]["text"]
+        != "confirmation paused"
+    {}
+    send_json(&mut w,&json!({"id":4,"method":"session/set_config_option","params":{"sessionId":sid,"configId":"approval","value":"ask"}})).await;
+    let mut done = std::collections::HashSet::new();
+    let mut permission = None;
+    let mut answered = false;
+    while done.len() != 3 {
+        let msg = read_json(&mut lines).await;
+        if msg["method"] == "session/request_permission" {
+            permission = Some(msg["id"].clone());
+        } else if let Some(id) = msg["id"].as_u64() {
+            assert!(msg["result"].is_object(), "{msg}");
+            done.insert(id);
+        }
+        // The fixture releases the effort confirmation when we answer. Keep it
+        // paused until the policy setter has also returned its catalog.
+        if done.contains(&4)
+            && let Some(id) = permission.take()
+        {
+            send_json(
+                &mut w,
+                &json!({"id":id,"result":{"outcome":{"outcome":"cancelled"}}}),
+            )
+            .await;
+            answered = true;
+        }
+    }
+    assert!(answered);
     drop(w);
     server.await.unwrap().unwrap();
 }

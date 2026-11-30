@@ -113,6 +113,11 @@ pub trait DriverSession: Send + Sync {
 
     /// Change the live tool policy. Implementations must update both native protocol
     /// settings (where available) and their handling of future permission requests.
+    /// Apply an independent, process-local approval policy without provider I/O.
+    /// False leaves policy unchanged and requires the serialized async setter.
+    fn set_local_approval(&self, _mode: ApprovalMode) -> bool {
+        false
+    }
     async fn set_approval_mode(&self, _mode: ApprovalMode) -> Result<()> {
         Err(CoreError::Unsupported {
             provider: self.provider_name().to_owned(),

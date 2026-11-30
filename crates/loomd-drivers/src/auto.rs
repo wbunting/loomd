@@ -252,6 +252,15 @@ impl DriverSession for AutoSession {
     async fn list_commands(&self) -> Result<Vec<SlashCommandInfo>> {
         self.child()?.list_commands().await
     }
+    fn set_local_approval(&self, mode: ApprovalMode) -> bool {
+        let child = self.active.child.read().unwrap();
+        if child.as_ref().is_some_and(|c| c.set_local_approval(mode)) {
+            *self.approval_mode.write().unwrap() = mode;
+            true
+        } else {
+            false
+        }
+    }
     async fn set_approval_mode(&self, mode: ApprovalMode) -> Result<()> {
         self.child()?.set_approval_mode(mode).await?;
         *self.approval_mode.write().unwrap() = mode;

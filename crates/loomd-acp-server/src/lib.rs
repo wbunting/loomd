@@ -48,6 +48,10 @@ impl Candidate {
         Ok(())
     }
 }
+struct ColdLoad {
+    stop: tokio::sync::watch::Sender<bool>,
+    driver: Arc<Mutex<Candidate>>,
+}
 struct LiveAcpSession {
     closed: bool,
     // Invalidate reads staged before an outer setter, even when its response
@@ -162,6 +166,7 @@ where
         pi_compat,
         sessions: Mutex::new(HashMap::new()),
         disconnected: tokio::sync::watch::channel(false).0,
+        cold_loads: Mutex::new(HashMap::new()),
         outbound_rpcs: Mutex::new(HashMap::new()),
         next_client_req_id: AtomicU64::new(1),
         out_tx,
@@ -218,6 +223,7 @@ where
 }
 
 struct ServerState {
+    cold_loads: Mutex<HashMap<String, Arc<ColdLoad>>>,
     disconnected: tokio::sync::watch::Sender<bool>,
     config: Config,
     factory: Arc<dyn DriverFactory>,
@@ -426,6 +432,16 @@ impl ServerState {
             }
             "session/close" => {
                 if let Some(sid) = params.get("sessionId").and_then(Value::as_str) {
+                    let pending = { self.cold_loads.lock().await.get(sid).cloned() };
+                    if let Some(load) = &pending {
+                        load.stop.send_replace(true);
+                        if let Err(err) = load.driver.lock().await.stop().await {
+                            if let Some(id) = id {
+                                self.send_error(&id, -32000, err.to_string());
+                            }
+                            return;
+                        }
+                    }
                     let live = { self.sessions.lock().await.get(sid).cloned() };
                     if let Some(live) = live {
                         if let Err(err) = live.lock().await.shutdown().await {
@@ -441,6 +457,9 @@ impl ServerState {
                         {
                             sessions.remove(sid);
                         }
+                    }
+                    if let Some(load) = pending {
+                        self.release_load(sid, &load).await;
                     }
                 }
                 if let Some(id) = id {
@@ -483,6 +502,8 @@ impl ServerState {
     async fn prepare_initial(
         &self,
         opts: SessionStartOptions,
+        stop: Option<&tokio::sync::watch::Sender<bool>>,
+        candidate: &mut Candidate,
     ) -> Result<(
         StartedSession,
         Option<tokio::sync::watch::Receiver<u64>>,
@@ -490,13 +511,17 @@ impl ServerState {
         Vec<loomd_core::ModelInfo>,
     )> {
         let mut signal = self.disconnected.subscribe();
-        let eof = signal.wait_for(|closed| *closed);
+        let eof = async {
+            tokio::select! { _=signal.wait_for(|closed|*closed)=>{}, _=async { if let Some(stop)=stop {let _=stop.subscribe().wait_for(|b|*b).await;} else {std::future::pending::<()>().await;} }=>{} }
+        };
         tokio::pin!(eof);
         let disconnected = || loomd_core::CoreError::Config("client disconnected".into());
         let started = tokio::select! { biased;
             _=&mut eof=>return Err(disconnected()),
             started=start_selected(&self.config,&self.factory,&self.pi_compat,opts)=>started?,
         };
+        candidate.driver = Some(started.driver.clone());
+        candidate.bridge = started.bridge.clone();
         let changes = started.driver.config_option_changes();
         let catalog = tokio::select! {biased;
             _=&mut eof=>Err(disconnected()),
@@ -505,10 +530,7 @@ impl ServerState {
         match catalog {
             Ok((options, models)) => Ok((started, changes, options, models)),
             Err(err) => {
-                if let Some(b) = &started.bridge {
-                    b.shutdown().await;
-                }
-                started.driver.close().await?;
+                candidate.stop().await?;
                 Err(err)
             }
         }
@@ -550,7 +572,10 @@ impl ServerState {
             changes,
             options,
             models,
-        ) = match self.prepare_initial(opts).await {
+        ) = match self
+            .prepare_initial(opts, None, &mut Candidate::default())
+            .await
+        {
             Ok(prepared) => prepared,
             Err(err) => {
                 self.send_error(id, -32000, err.to_string());
@@ -613,8 +638,10 @@ impl ServerState {
             return;
         };
 
+        let mut loads = self.cold_loads.lock().await;
         let existing = { self.sessions.lock().await.get(sid).cloned() };
         if let Some(existing) = existing {
+            drop(loads);
             loop {
                 let (driver, revision) = {
                     let guard = existing.lock().await;
@@ -660,6 +687,38 @@ impl ServerState {
             }
         }
 
+        if loads.contains_key(sid) {
+            self.send_error(id, -32000, "session load already pending");
+            return;
+        }
+        let load = Arc::new(ColdLoad {
+            stop: tokio::sync::watch::channel(false).0,
+            driver: Default::default(),
+        });
+        let mut lease = load.driver.clone().lock_owned().await;
+        loads.insert(sid.to_owned(), load.clone());
+        drop(loads);
+        self.cold_load(id, params, sid, &load, &mut lease).await;
+        if lease.driver.is_none() && !*load.stop.borrow() {
+            self.release_load(sid, &load).await;
+        }
+    }
+
+    async fn release_load(&self, sid: &str, load: &Arc<ColdLoad>) {
+        let mut loads = self.cold_loads.lock().await;
+        if loads.get(sid).is_some_and(|p| Arc::ptr_eq(p, load)) {
+            loads.remove(sid);
+        }
+    }
+
+    async fn cold_load(
+        &self,
+        id: &Value,
+        params: &Value,
+        sid: &str,
+        load: &ColdLoad,
+        lease: &mut Candidate,
+    ) {
         let record = match self.store.lock().await.get_session(sid) {
             Ok(Some(rec)) => rec,
             Ok(None) => {
@@ -694,7 +753,7 @@ impl ServerState {
             changes,
             options,
             models,
-        ) = match self.prepare_initial(opts).await {
+        ) = match self.prepare_initial(opts, Some(&load.stop), lease).await {
             Ok(prepared) => prepared,
             Err(err) => {
                 self.send_error(id, -32000, err.to_string());
@@ -712,10 +771,7 @@ impl ServerState {
                 .await
                 .set_session_model(sid, resumed_model.as_deref())
         {
-            if let Some(b) = &bridge {
-                b.shutdown().await;
-            }
-            let _ = driver.close().await;
+            let _ = lease.stop().await;
             self.send_error(id, -32000, err.to_string());
             return;
         }
@@ -734,7 +790,7 @@ impl ServerState {
             match self.store.lock().await.build_handoff_context(sid, 16_000) {
                 Ok(context) => Some(context),
                 Err(err) => {
-                    let _ = driver.close().await;
+                    let _ = lease.stop().await;
                     self.send_error(id, -32000, err.to_string());
                     return;
                 }
@@ -758,8 +814,14 @@ impl ServerState {
             bridge,
             config_watcher: None,
         }));
+        if *load.stop.borrow() {
+            let _ = lease.stop().await;
+            self.send_error(id, -32002, "session closed during load");
+            return;
+        }
         self.publish_session(id, record.id, live, &meta, changes)
             .await;
+        *lease = Candidate::default();
     }
 
     async fn publish_session(
@@ -834,6 +896,27 @@ impl ServerState {
                 self.send_error(id, -32000, msg);
             }
             return;
+        }
+        if config_id == "approval"
+            && let Ok(mode) = string_value.parse::<ApprovalMode>()
+        {
+            let mut guard = sess_arc.lock().await;
+            if !guard.closed && guard.driver.set_local_approval(mode) {
+                guard.approval = mode;
+                guard.config_revision = guard.config_revision.wrapping_add(1);
+                let revision = guard.config_revision;
+                let driver = guard.driver.clone();
+                drop(guard);
+                if let Err(msg) = self
+                    .publish_live_catalog(sid, &sess_arc, &driver, revision, |meta| {
+                        self.send_result(id, &json!({"configOptions":meta["configOptions"]}))
+                    })
+                    .await
+                {
+                    self.send_error(id, -32000, msg);
+                }
+                return;
+            }
         }
         let (driver, writes, revision) = {
             let guard = sess_arc.lock().await;
