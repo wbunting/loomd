@@ -15,6 +15,8 @@ use tokio::sync::{Mutex, mpsc};
 
 #[derive(Default)]
 struct SlowDiscovery {
+    turn_received: tokio::sync::Notify,
+    turn_ack: tokio::sync::Notify,
     approval_staged: tokio::sync::Notify,
     pause_native: AtomicBool,
     unsent: AtomicBool,
@@ -87,6 +89,19 @@ impl DriverSession for MockSession {
         let provider = self.provider.clone();
         let prompt_owned = prompt.to_owned();
 
+        if self.provider == "codex"
+            && prompt == "delayed instruction"
+            && let Some(sync) = &self.discovery
+        {
+            sync.turn_received.notify_one();
+            sync.turn_ack.notified().await;
+            tx.send(RuntimeEvent::TurnCompleted {
+                stop_reason: StopReason::EndTurn,
+                usage: None,
+            })
+            .unwrap();
+            return Ok(());
+        }
         if prompt == "wait for cancel" {
             let _ = tx.send(RuntimeEvent::TextDelta {
                 text: "waiting".into(),
@@ -1219,7 +1234,90 @@ async fn switch_handoff_is_consumed_by_first_delivered_prompt_not_cancelled_prep
 }
 
 #[tokio::test]
+async fn switch_captures_delivery_acknowledged_during_candidate_discovery() {
+    let sync = Arc::new(SlowDiscovery::default());
+    let factory = Arc::new(MockFactory {
+        discovery: Some(sync.clone()),
+        ..Default::default()
+    });
+    let (mut w, sr) = tokio::io::duplex(65536);
+    let (sw, r) = tokio::io::duplex(65536);
+    let mut lines = BufReader::new(r).lines();
+    let mut cfg = Config::default();
+    cfg.pi_compat.enabled = false;
+    let server = tokio::spawn(serve_io(
+        sr,
+        sw,
+        cfg,
+        factory,
+        AcpServerOptions {
+            pinned_provider: Some("codex".into()),
+            default_model: None,
+            approval: ApprovalMode::Ask,
+            cwd: std::env::temp_dir(),
+            ephemeral: true,
+        },
+    ));
+    send_json(&mut w, &json!({"id":1,"method":"session/new","params":{}})).await;
+    let sid = read_json(&mut lines).await["result"]["sessionId"].clone();
+    send_json(&mut w,&json!({"id":2,"method":"session/prompt","params":{"sessionId":sid,"prompt":"delayed instruction"}})).await;
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        sync.turn_received.notified(),
+    )
+    .await
+    .unwrap();
+    sync.pause_next.store(true, Ordering::SeqCst);
+    send_json(
+        &mut w,
+        &json!({"id":3,"method":"session/set_mode","params":{"sessionId":sid,"modeId":"agy"}}),
+    )
+    .await;
+    tokio::time::timeout(std::time::Duration::from_secs(5), sync.entered.notified())
+        .await
+        .unwrap();
+    sync.turn_ack.notify_one();
+    let completed = read_json(&mut lines).await;
+    assert_eq!(completed["id"], 2);
+    assert_eq!(completed["result"]["stopReason"], "end_turn");
+    sync.release.notify_one();
+    loop {
+        let msg = read_json(&mut lines).await;
+        if msg["id"] == 3 {
+            assert!(msg["result"].is_object(), "{msg}");
+            break;
+        }
+    }
+    send_json(
+        &mut w,
+        &json!({"id":4,"method":"session/prompt","params":{"sessionId":sid,"prompt":"continue"}}),
+    )
+    .await;
+    let mut body = String::new();
+    loop {
+        let msg = read_json(&mut lines).await;
+        if msg["id"] == 4 {
+            assert_eq!(msg["result"]["stopReason"], "end_turn");
+            break;
+        }
+        if let Some(text) = msg
+            .pointer("/params/update/content/text")
+            .and_then(Value::as_str)
+        {
+            body.push_str(text);
+        }
+    }
+    assert!(body.contains("[agy] echo:"));
+    assert_eq!(body.matches("delayed instruction").count(), 1);
+    drop(w);
+    server.await.unwrap().unwrap();
+}
+
+#[tokio::test]
 async fn stopping_during_extension_hook_never_submits_the_cancelled_prompt() {
+    if loomd_pi_compat::bridge::detect_js_runtime().is_none() {
+        return;
+    }
     let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
         .await
         .unwrap();

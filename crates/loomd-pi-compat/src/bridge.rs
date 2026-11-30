@@ -80,7 +80,10 @@ impl PiExtensionBridge {
             .stderr(Stdio::piped())
             .kill_on_drop(true)
             .env("LOOMD_CWD", cwd)
-            .env("LOOMD_MCP_BRIDGE", if enable_mcp_bridge { "1" } else { "0" });
+            .env(
+                "LOOMD_MCP_BRIDGE",
+                if enable_mcp_bridge { "1" } else { "0" },
+            );
 
         if let Some(dir) = pi_agent_dir {
             cmd.env("PI_CODING_AGENT_DIR", dir);
@@ -150,7 +153,8 @@ impl PiExtensionBridge {
                             && let Some(tx) = reader_pending.lock().await.remove(id)
                         {
                             if msg.get("ok").and_then(Value::as_bool).unwrap_or(false) {
-                                let _ = tx.send(Ok(msg.get("data").cloned().unwrap_or(Value::Null)));
+                                let _ =
+                                    tx.send(Ok(msg.get("data").cloned().unwrap_or(Value::Null)));
                             } else {
                                 let err = msg
                                     .get("error")
@@ -172,8 +176,10 @@ impl PiExtensionBridge {
                             .and_then(Value::as_str)
                             .unwrap_or_default()
                             .to_owned();
-                        let _ = reader_actions
-                            .send(BridgeAction::Runtime(RuntimeEvent::Notice { level, message }));
+                        let _ = reader_actions.send(BridgeAction::Runtime(RuntimeEvent::Notice {
+                            level,
+                            message,
+                        }));
                     }
                     "ui_set_status" => {
                         if let Some(key) = msg.get("key").and_then(Value::as_str) {
@@ -194,11 +200,10 @@ impl PiExtensionBridge {
                                     .map(str::to_owned)
                                     .collect()
                             });
-                            let placement =
-                                match msg.get("placement").and_then(Value::as_str) {
-                                    Some("below_editor") => UiWidgetPlacement::BelowEditor,
-                                    _ => UiWidgetPlacement::AboveEditor,
-                                };
+                            let placement = match msg.get("placement").and_then(Value::as_str) {
+                                Some("below_editor") => UiWidgetPlacement::BelowEditor,
+                                _ => UiWidgetPlacement::AboveEditor,
+                            };
                             let _ = reader_actions.send(BridgeAction::Runtime(
                                 RuntimeEvent::UiWidget {
                                     key: key.to_owned(),
@@ -210,11 +215,10 @@ impl PiExtensionBridge {
                     }
                     "ui_set_title" => {
                         if let Some(title) = msg.get("title").and_then(Value::as_str) {
-                            let _ = reader_actions.send(BridgeAction::Runtime(
-                                RuntimeEvent::UiTitle {
+                            let _ =
+                                reader_actions.send(BridgeAction::Runtime(RuntimeEvent::UiTitle {
                                     title: title.to_owned(),
-                                },
-                            ));
+                                }));
                         }
                     }
                     "ui_set_editor_text" => {
@@ -228,9 +232,8 @@ impl PiExtensionBridge {
                     }
                     "ui_dialog" => {
                         if let Some(req) = parse_bridge_dialog(&msg) {
-                            let _ = reader_actions.send(BridgeAction::Runtime(
-                                RuntimeEvent::UiDialogRequested(req),
-                            ));
+                            let _ = reader_actions
+                                .send(BridgeAction::Runtime(RuntimeEvent::UiDialogRequested(req)));
                         }
                     }
                     "send_user_message" => {
@@ -524,7 +527,9 @@ impl Drop for PiExtensionBridge {
     }
 }
 
-fn detect_js_runtime() -> Option<String> {
+/// Locate a runtime for the optional extension bridge.
+#[must_use]
+pub fn detect_js_runtime() -> Option<String> {
     if let Ok(p) = which::which("node") {
         return Some(p.to_string_lossy().into_owned());
     }
@@ -548,7 +553,10 @@ fn parse_bridge_dialog(msg: &Value) -> Option<UiDialogRequest> {
         .and_then(Value::as_str)
         .unwrap_or("Extension dialog")
         .to_owned();
-    let message = msg.get("message").and_then(Value::as_str).map(str::to_owned);
+    let message = msg
+        .get("message")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
     let options = msg
         .get("options")
         .and_then(Value::as_array)
@@ -563,7 +571,10 @@ fn parse_bridge_dialog(msg: &Value) -> Option<UiDialogRequest> {
         .get("placeholder")
         .and_then(Value::as_str)
         .map(str::to_owned);
-    let prefill = msg.get("prefill").and_then(Value::as_str).map(str::to_owned);
+    let prefill = msg
+        .get("prefill")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
 
     Some(UiDialogRequest {
         request_id,
@@ -633,7 +644,10 @@ export default function sampleExt(pi: ExtensionAPI) {
         assert_eq!(bridge.mcp_servers[0].name, "loomd-pi-tools");
 
         // 1. before_agent_start hook
-        let before = bridge.before_prompt("fix bug").await.expect("before_prompt");
+        let before = bridge
+            .before_prompt("fix bug")
+            .await
+            .expect("before_prompt");
         assert_eq!(before.prompt, "fix bug");
         assert_eq!(
             before.injected_context.as_deref(),
@@ -697,7 +711,9 @@ export default function sampleExt(pi: ExtensionAPI) {
         .expect("mcp call");
         let parsed: Value = serde_json::from_str(&resp).expect("valid mcp json");
         assert_eq!(
-            parsed.pointer("/result/content/0/text").and_then(Value::as_str),
+            parsed
+                .pointer("/result/content/0/text")
+                .and_then(Value::as_str),
             Some("ECHO:ping")
         );
 

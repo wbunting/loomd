@@ -1132,14 +1132,9 @@ impl ServerState {
         let mut stop = guard.stop_preparing.subscribe();
         let cancelled = || "session closed during provider switch".to_owned();
         let cwd = guard.cwd.clone();
+        let dispatch_gate = guard.dispatch_gate.clone();
         drop(guard); // Starting/discovering an external provider must not block cancel.
         lease.stop().await.map_err(|e| e.to_string())?;
-        let handoff = self
-            .store
-            .lock()
-            .await
-            .build_handoff_context(sid, 16_000)
-            .ok();
 
         let mut opts = SessionStartOptions::new(
             resolved.provider.clone(),
@@ -1171,6 +1166,9 @@ impl ServerState {
                 _=stop.changed()=>return Err(cancelled()),
                 ready=async {
                     let (model,meta)=snapshot(new_driver.clone(),resolved.model.clone()).await?;
+                    // Dispatch owns this gate until delivery has been recorded (or
+                    // cancelled). Acquire it before the live mutex, never across startup.
+                    let _delivery=dispatch_gate.lock().await;
                     let _write=writes.lock().await;
                     let sessions=self.sessions.lock().await;
                     if !sessions.get(sid).is_some_and(|current|Arc::ptr_eq(current,&sess_arc)){return Err(cancelled());}
@@ -1184,6 +1182,9 @@ impl ServerState {
             {
                 return Err("session changed during provider switch".to_owned());
             }
+            // We now hold the live mutex, so later dispatches cannot start on
+            // the old provider. Snapshot before updating its durable identity.
+            let handoff=self.store.lock().await.build_handoff_context(sid,16_000).map_err(|e|e.to_string())?;
             // Keep the validated candidate private until the original stops.
             original.close().await.map_err(|e| e.to_string())?;
             if let Some(task) = guard.config_watcher.take() {
@@ -1205,10 +1206,10 @@ impl ServerState {
                 remove_stopped=true;
                 return Err(err.to_string());
             }
-            Ok((guard, model, meta))
+            Ok((guard, model, meta,handoff))
         }
         .await;
-        let (mut guard, model, meta) = match prepared {
+        let (mut guard, model, meta, handoff) = match prepared {
             Ok(tuple) => tuple,
             Err(err) => {
                 lease
@@ -1232,7 +1233,7 @@ impl ServerState {
         guard.model = model;
         guard.driver = new_driver;
         guard.events_rx = Arc::new(Mutex::new(new_rx));
-        guard.pending_handoff = handoff;
+        guard.pending_handoff = Some(handoff);
         guard
             .cancel_preparation
             .send_modify(|n| *n = n.wrapping_add(1));
