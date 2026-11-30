@@ -956,12 +956,17 @@ pub fn settings_items(s: SettingsSnapshot<'_>) -> Vec<MenuItem> {
         },
         MenuItem {
             value: "approval".to_owned(),
-            label: "Harness tool policy".to_owned(),
+            label: "Tool approval".to_owned(),
             badge: None,
-            description: Some(s.approval.as_str().to_owned()),
-            detail: Some("Tool permission mode forwarded to wrapped CLIs (ask | auto-edit | yolo | plan)".to_owned()),
+            description: Some(match s.approval {
+                ApprovalMode::Ask => "Ask",
+                ApprovalMode::AutoEdit => "Auto-approve edits",
+                ApprovalMode::Yolo => "Auto-approve all (yolo)",
+                ApprovalMode::Plan => "Plan / read-only",
+            }.to_owned()),
+            detail: Some("Space/Enter changes the running driver policy. Yolo allows all tools and disables the Codex sandbox. Set [defaults].approval in config.toml to persist.".to_owned()),
             is_active: false,
-            extra_search: "approval permission policy".to_owned(),
+            extra_search: "approval auto approve permission policy yolo".to_owned(),
             accepts_arg: false,
         },
     ]

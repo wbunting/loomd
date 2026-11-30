@@ -25,6 +25,7 @@ pub struct PiRpcDriver;
 
 pub struct PiRpcSession {
     provider_name: String,
+    approval_mode: Arc<RwLock<ApprovalMode>>,
     session_id: RwLock<Option<String>>,
     current_model: RwLock<Option<String>>,
     thinking_level: RwLock<Option<ThinkingLevel>>,
@@ -135,7 +136,8 @@ impl ProviderDriver for PiRpcDriver {
         let reader_events = events_tx.clone();
         let reader_stdin = spawned.stdin_tx.clone();
         let reader_provider = opts.provider_name.clone();
-        let approval_mode = opts.approval;
+        let approval_mode = Arc::new(RwLock::new(opts.approval));
+        let reader_approval = Arc::clone(&approval_mode);
 
         tokio::spawn(async move {
             let mut lines = spawned.stdout.lines();
@@ -176,7 +178,12 @@ impl ProviderDriver for PiRpcDriver {
                         }
                     }
                     "extension_ui_request" => {
-                        handle_pi_extension_ui(approval_mode, &msg, &reader_stdin, &reader_events);
+                        handle_pi_extension_ui(
+                            *reader_approval.read().await,
+                            &msg,
+                            &reader_stdin,
+                            &reader_events,
+                        );
                     }
                     "message_update" => {
                         if let Some(evt) = msg.get("assistantMessageEvent") {
@@ -324,6 +331,7 @@ impl ProviderDriver for PiRpcDriver {
 
         let session = Arc::new(PiRpcSession {
             provider_name: opts.provider_name.clone(),
+            approval_mode,
             session_id: RwLock::new(opts.resume_native_id.clone()),
             current_model: RwLock::new(opts.model.clone()),
             thinking_level: RwLock::new(opts.thinking_level),
@@ -514,6 +522,12 @@ impl DriverSession for PiRpcSession {
             }
         }
         Ok(out)
+    }
+
+    async fn set_approval_mode(&self, mode: ApprovalMode) -> Result<()> {
+        // Pi has no native permission-mode RPC; confirmations come from extensions.
+        *self.approval_mode.write().await = mode;
+        Ok(())
     }
 
     async fn set_model(&self, model: &str) -> Result<()> {

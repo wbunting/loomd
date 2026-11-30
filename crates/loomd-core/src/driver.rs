@@ -111,6 +111,15 @@ pub trait DriverSession: Send + Sync {
     /// Request interruption/cancellation of the currently running turn.
     async fn interrupt(&self) -> Result<()>;
 
+    /// Change the live tool policy. Implementations must update both native protocol
+    /// settings (where available) and their handling of future permission requests.
+    async fn set_approval_mode(&self, _mode: ApprovalMode) -> Result<()> {
+        Err(CoreError::Unsupported {
+            provider: self.provider_name().to_owned(),
+            operation: "set approval mode".to_owned(),
+        })
+    }
+
     /// Answer an interactive approval/permission request emitted via `RuntimeEvent::ApprovalRequested`.
     async fn respond_approval(&self, request_id: &str, decision: ApprovalDecision) -> Result<()>;
 

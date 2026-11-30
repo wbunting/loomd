@@ -203,7 +203,11 @@ fn sync_pi_resources(
     };
 }
 
-fn apply_theme_by_name(state: &mut AppState, pi_compat: &PiCompatRegistry, requested: &str) -> bool {
+fn apply_theme_by_name(
+    state: &mut AppState,
+    pi_compat: &PiCompatRegistry,
+    requested: &str,
+) -> bool {
     if requested.eq_ignore_ascii_case("dark") || requested.eq_ignore_ascii_case("default") {
         "dark".clone_into(&mut state.theme_name);
         state.theme = UiTheme::dark();
@@ -1122,10 +1126,8 @@ async fn handle_key_event(
 
     // 3. Inline Pi-style interactive selector (`/model`, `/thinking`, `/provider`, `/handoff`, `/resume`, `/settings`, `/theme`, `/mcp`).
     if state.picker.is_some() {
-        return handle_picker_key(
-            key, config, factory, store, cwd, session_id, state, runtime,
-        )
-        .await;
+        return handle_picker_key(key, config, factory, store, cwd, session_id, state, runtime)
+            .await;
     }
 
     // 4. Pi Global Application Shortcuts
@@ -1680,7 +1682,7 @@ async fn handle_picker_key(
                 .and_then(|p| p.selected_item())
                 .map(|f| f.item.value.clone());
             if let Some(key_name) = selected_key {
-                toggle_setting(&key_name, state, runtime);
+                toggle_setting(&key_name, state, runtime).await;
                 let updated = settings_items(SettingsSnapshot {
                     theme_name: &state.theme_name,
                     hide_thinking: state.hide_thinking,
@@ -1740,7 +1742,7 @@ async fn handle_picker_key(
     Ok(false)
 }
 
-fn toggle_setting(key: &str, state: &mut AppState, runtime: &ActiveRuntime) {
+async fn toggle_setting(key: &str, state: &mut AppState, runtime: &ActiveRuntime) {
     match key {
         "auto_compact" => state.auto_compact = !state.auto_compact,
         "hide_thinking" => state.hide_thinking = !state.hide_thinking,
@@ -1748,12 +1750,13 @@ fn toggle_setting(key: &str, state: &mut AppState, runtime: &ActiveRuntime) {
         "quiet_startup" => state.quiet_startup = !state.quiet_startup,
         "editor_padding" => state.editor_padding_x = (state.editor_padding_x + 1) % 5,
         "approval" => {
-            state.approval = match state.approval {
+            let next = match state.approval {
                 ApprovalMode::Ask => ApprovalMode::AutoEdit,
                 ApprovalMode::AutoEdit => ApprovalMode::Yolo,
                 ApprovalMode::Yolo => ApprovalMode::Plan,
                 ApprovalMode::Plan => ApprovalMode::Ask,
             };
+            apply_approval_mode(next, state, runtime).await;
         }
         "theme" => {
             let mut names = vec!["dark".to_owned(), "light".to_owned()];
@@ -1770,6 +1773,26 @@ fn toggle_setting(key: &str, state: &mut AppState, runtime: &ActiveRuntime) {
             let _ = apply_theme_by_name(state, &runtime.pi_compat, &next_name);
         }
         _ => {}
+    }
+}
+
+async fn apply_approval_mode(mode: ApprovalMode, state: &mut AppState, runtime: &ActiveRuntime) {
+    match runtime.driver.set_approval_mode(mode).await {
+        Ok(()) => {
+            state.approval = mode;
+            let timing = if runtime.driver_kind == Some(DriverKind::CodexAppServer)
+                || runtime.driver_kind.is_none()
+            {
+                " (Codex sandbox changes apply next turn)"
+            } else {
+                ""
+            };
+            state.set_notice(format!("Tool approval: {mode}{timing}"));
+        }
+        Err(err) => state.push_notice(
+            format!("Tool approval unchanged: {err}"),
+            NoticeLevel::Error,
+        ),
     }
 }
 
@@ -2128,7 +2151,10 @@ async fn handle_slash_command(
                     format!("{marker} {:10} {:18} [{status}]", h.name, h.driver)
                 })
                 .collect();
-            state.push_notice(format!("Providers\n{}", lines.join("\n")), NoticeLevel::Info);
+            state.push_notice(
+                format!("Providers\n{}", lines.join("\n")),
+                NoticeLevel::Info,
+            );
         }
         SlashCommand::SwitchProvider(None) => {
             let health = check_providers_health(config);
@@ -2251,10 +2277,7 @@ async fn handle_slash_command(
             );
         }
         SlashCommand::Approval(Some(raw)) => match raw.parse::<ApprovalMode>() {
-            Ok(mode) => {
-                state.approval = mode;
-                state.set_notice(format!("Harness tool policy: {mode}"));
-            }
+            Ok(mode) => apply_approval_mode(mode, state, runtime).await,
             Err(err) => state.push_notice(err.to_string(), NoticeLevel::Error),
         },
         SlashCommand::Name(None) => {
@@ -2424,9 +2447,15 @@ async fn handle_slash_command(
                 runtime
                     .herdr
                     .report_state(HerdrAgentState::Idle, Some(session_id), None);
-                state.set_notice(format!("Resumed session {}", &rec.id[..8.min(rec.id.len())]));
+                state.set_notice(format!(
+                    "Resumed session {}",
+                    &rec.id[..8.min(rec.id.len())]
+                ));
             }
-            None => state.push_notice(format!("Session not found: {id_prefix}"), NoticeLevel::Error),
+            None => state.push_notice(
+                format!("Session not found: {id_prefix}"),
+                NoticeLevel::Error,
+            ),
         },
         SlashCommand::Theme(None) => {
             let items = theme_items(&state.resources.theme_entries, &state.theme_name);
@@ -2500,8 +2529,12 @@ async fn handle_slash_command(
                         value: "no-bridge".to_owned(),
                         label: "Pi TS Extension MCP Bridge".to_owned(),
                         badge: Some("[inactive]".to_owned()),
-                        description: Some("No portable TS extension tools active for this harness".to_owned()),
-                        detail: Some("Configure [pi_compat] in ~/.config/loomd/config.toml".to_owned()),
+                        description: Some(
+                            "No portable TS extension tools active for this harness".to_owned(),
+                        ),
+                        detail: Some(
+                            "Configure [pi_compat] in ~/.config/loomd/config.toml".to_owned(),
+                        ),
                         is_active: false,
                         extra_search: "bridge inactive".to_owned(),
                         accepts_arg: false,
@@ -2644,7 +2677,10 @@ async fn handle_slash_command(
                 && bridge.has_command(&name)
             {
                 if let Err(err) = bridge.run_command(&name, &args).await {
-                    state.push_notice(format!("Command '/{name}' failed: {err}"), NoticeLevel::Error);
+                    state.push_notice(
+                        format!("Command '/{name}' failed: {err}"),
+                        NoticeLevel::Error,
+                    );
                 }
             } else if runtime.driver_kind == Some(DriverKind::PiRpc) {
                 submit_prompt_text(raw_input, raw_input, cwd, store, session_id, state, runtime)
@@ -3282,6 +3318,7 @@ mod pi_fidelity_tests {
         provider: String,
         model: Mutex<Option<String>>,
         thinking: Mutex<ThinkingLevel>,
+        approval: Mutex<ApprovalMode>,
         models: Vec<ModelInfo>,
     }
 
@@ -3305,6 +3342,14 @@ mod pi_fidelity_tests {
 
         async fn set_thinking_level(&self, level: ThinkingLevel) -> Result<()> {
             *self.thinking.lock().await = level;
+            Ok(())
+        }
+
+        async fn set_approval_mode(&self, mode: ApprovalMode) -> Result<()> {
+            if mode == ApprovalMode::Plan {
+                return Err(loomd_core::CoreError::Config("mock rejected policy".into()));
+            }
+            *self.approval.lock().await = mode;
             Ok(())
         }
 
@@ -3361,6 +3406,7 @@ mod pi_fidelity_tests {
                     provider: provider_name.to_owned(),
                     model: Mutex::new(opts.model),
                     thinking: Mutex::new(opts.thinking_level.unwrap_or(ThinkingLevel::Medium)),
+                    approval: Mutex::new(opts.approval),
                     models: Vec::new(),
                 }),
                 rx,
@@ -3400,6 +3446,7 @@ mod pi_fidelity_tests {
             provider: "pi".to_owned(),
             model: Mutex::new(Some("ai-router/gpt-6.1-sol".to_owned())),
             thinking: Mutex::new(ThinkingLevel::Medium),
+            approval: Mutex::new(ApprovalMode::Ask),
             models: models.clone(),
         });
 
@@ -3430,6 +3477,30 @@ mod pi_fidelity_tests {
             provider_commands: Vec::new(),
             driver_kind: Some(DriverKind::PiRpc),
         };
+
+        // Both settings and the slash command must reach the existing session.
+        toggle_setting("approval", &mut state, &runtime).await;
+        assert_eq!(state.approval, ApprovalMode::AutoEdit);
+        assert_eq!(*driver.approval.lock().await, ApprovalMode::AutoEdit);
+        handle_slash_command(
+            SlashCommand::Approval(Some("yolo".into())),
+            "/approval yolo",
+            &config,
+            &factory,
+            &store,
+            Path::new("/tmp"),
+            &mut sid,
+            &mut state,
+            &mut runtime,
+        )
+        .await
+        .unwrap();
+        assert_eq!(state.approval, ApprovalMode::Yolo);
+        assert_eq!(*driver.approval.lock().await, ApprovalMode::Yolo);
+        // Rejected updates must not leave a misleading local setting behind.
+        apply_approval_mode(ApprovalMode::Plan, &mut state, &runtime).await;
+        assert_eq!(state.approval, ApprovalMode::Yolo);
+        assert_eq!(*driver.approval.lock().await, ApprovalMode::Yolo);
 
         // Shift+Tab cycles thinking medium -> high and propagates to driver
         handle_key_event(
@@ -3654,6 +3725,7 @@ mod pi_fidelity_tests {
             provider: "pi".to_owned(),
             model: Mutex::new(Some("ai-router/gpt-6.1-sol".to_owned())),
             thinking: Mutex::new(ThinkingLevel::High),
+            approval: Mutex::new(ApprovalMode::Ask),
             models: Vec::new(),
         });
 
@@ -3815,9 +3887,10 @@ mod pi_fidelity_tests {
         assert!(state.expand_tools);
 
         // ANSI-styled Pi extension status badges render cleanly without leaking raw escapes
-        state
-            .status_badges
-            .insert("mode".to_owned(), "\x1b[38;2;127;216;143mbuild\x1b[39m".to_owned());
+        state.status_badges.insert(
+            "mode".to_owned(),
+            "\x1b[38;2;127;216;143mbuild\x1b[39m".to_owned(),
+        );
         let ansi = render_state_to_ansi(&mut state, 100, 24);
         assert!(ansi.contains("build"));
         assert!(!ansi.contains("build72k"));
