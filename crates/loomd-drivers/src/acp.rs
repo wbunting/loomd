@@ -142,6 +142,10 @@ pub struct AcpSession {
 impl AcpSession {
     // Caller owns config_gate. A preset (or policy reconciliation) can replace
     // the entire catalog; a successful RPC alone does not confirm the model.
+    async fn reconcile_option_write(&self) -> Result<()> {
+        self.reconcile_approval().await?;
+        self.restore_model_pin().await
+    }
     async fn restore_model_pin(&self) -> Result<()> {
         if let Some(pin) = &self.pinned_model
             && self.current_model().as_ref() != Some(pin)
@@ -565,7 +569,9 @@ impl ProviderDriver for AcpDriver {
 
         session.set_approval_mode(opts.approval).await?;
 
-        if let Some(level) = opts.thinking_level {
+        if opts.effort.is_none()
+            && let Some(level) = opts.thinking_level
+        {
             let _ = session.set_thinking_level(level).await;
         }
         if let Some(model) = opts.model.as_deref()
@@ -601,7 +607,26 @@ impl ProviderDriver for AcpDriver {
             }
         }
 
-        session.restore_model_pin().await?;
+        session.reconcile_option_write().await?;
+        if let Some(level) = opts.effort.as_deref() {
+            let catalog = session.catalog.read().unwrap();
+            if !catalog
+                .options
+                .iter()
+                .any(|o| o["id"] == "thought_level" && o["currentValue"] == level)
+                || session
+                    .pinned_model
+                    .as_ref()
+                    .is_some_and(|pin| catalog.current_model.as_ref() != Some(pin))
+            {
+                return Err(CoreError::Protocol {
+                    provider: opts.provider_name,
+                    message: format!(
+                        "ACP final model/effort snapshot does not confirm requested thought_level {level}"
+                    ),
+                });
+            }
+        }
         let _ = events_tx.send(RuntimeEvent::SessionStarted {
             provider: opts.provider_name,
             native_session_id: Some(sid),
@@ -886,8 +911,7 @@ impl DriverSession for AcpSession {
             }),
         )
         .await?;
-        self.reconcile_approval().await?;
-        self.restore_model_pin().await
+        self.reconcile_option_write().await
     }
 
     async fn list_models(&self) -> Result<Vec<ModelInfo>> {
@@ -917,7 +941,17 @@ impl DriverSession for AcpSession {
         if result.get("configOptions").is_none() {
             self.catalog.write().unwrap().thinking = Some(level);
         }
-        self.reconcile_approval().await
+        self.reconcile_option_write().await?;
+        if self.current_thinking_level() != Some(level) {
+            return Err(CoreError::Protocol {
+                provider: self.provider_name.clone(),
+                message: format!(
+                    "ACP did not confirm requested thinking level {}",
+                    level.as_str()
+                ),
+            });
+        }
+        Ok(())
     }
 
     async fn available_thinking_levels(&self) -> Result<Vec<ThinkingLevel>> {

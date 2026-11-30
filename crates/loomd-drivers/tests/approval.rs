@@ -193,11 +193,9 @@ for line in sys.stdin:
     }).await.unwrap();
 }
 
-#[tokio::test]
-async fn wrapped_preset_changes_direct_model_but_cannot_override_ranked_pin() {
-    let script = r#"import json,sys
-model='A';preset='default'
-def options():return [{'id':'engine','category':'model','currentValue':model,'options':[{'value':v,'name':v} for v in ['A','B']]},{'id':'preset','currentValue':preset,'options':[{'value':v} for v in ['default','dependent','refuse']]}]
+const DEPENDENT_OPTIONS: &str = r#"import json,sys
+model='A';preset='default';effort='low';mode=sys.argv[1] if len(sys.argv)>1 else 'compatible'
+def options():return [{'id':'engine','category':'model','currentValue':model,'options':[{'value':v,'name':v} for v in ['A','B']]},{'id':'preset','currentValue':preset,'options':[{'value':v} for v in ['default','dependent','refuse']]},{'id':'thought_level','currentValue':effort,'options':[{'value':v} for v in ['low','high']]}]
 def emit(m):print(json.dumps(m),flush=True)
 for line in sys.stdin:
     m=json.loads(line);method=m.get('method');p=m.get('params',{});res={}
@@ -205,17 +203,47 @@ for line in sys.stdin:
     elif method=='session/new':res={'sessionId':'wrapped','configOptions':options()}
     elif method=='session/set_config_option':
         if p['configId']=='preset':preset=p['value'];model='B'
-        elif p['configId']=='engine' and preset!='refuse':model=p['value']
+        elif p['configId']=='thought_level':effort=p['value'];model='B'
+        elif p['configId']=='engine' and preset!='refuse':
+            model=p['value']
+            if mode=='incompatible':effort='low'
         res={'configOptions':options()}
     elif method=='session/prompt':
-        emit({'method':'session/update','params':{'sessionId':'wrapped','update':{'sessionUpdate':'agent_message_chunk','content':{'type':'text','text':model}}}});res={'stopReason':'end_turn'}
+        emit({'method':'session/update','params':{'sessionId':'wrapped','update':{'sessionUpdate':'agent_message_chunk','content':{'type':'text','text':mode+':'+model+'/'+effort}}}});res={'stopReason':'end_turn'}
     if 'id' in m:emit({'id':m['id'],'result':res})
 "#;
+
+async fn prompt_report(
+    session: &dyn DriverSession,
+    events: &mut mpsc::UnboundedReceiver<RuntimeEvent>,
+) -> String {
+    session.send_prompt("report model").await.unwrap();
+    let mut report = String::new();
+    loop {
+        match events.recv().await.unwrap() {
+            RuntimeEvent::TextDelta { text } => report.push_str(&text),
+            RuntimeEvent::TurnCompleted { stop_reason, .. } => {
+                assert_eq!(stop_reason, loomd_core::StopReason::EndTurn);
+                break;
+            }
+            _ => {}
+        }
+    }
+
+    report
+}
+
+#[tokio::test]
+async fn wrapped_preset_changes_direct_model_but_cannot_override_ranked_pin() {
     for ranked in [true, false] {
         let mut cfg = loomd_core::Config::default();
         cfg.pi_compat.enabled = false;
-        cfg.providers.get_mut("agy").unwrap().command =
-            vec!["python3".into(), "-u".into(), "-c".into(), script.into()];
+        cfg.providers.get_mut("agy").unwrap().command = vec![
+            "python3".into(),
+            "-u".into(),
+            "-c".into(),
+            DEPENDENT_OPTIONS.into(),
+        ];
         cfg.defaults.ranking = vec![loomd_core::config::RankedProvider {
             provider: "agy".into(),
             model: Some("A".into()),
@@ -242,19 +270,26 @@ for line in sys.stdin:
                 .set_config_option("preset", &serde_json::json!("dependent"))
                 .await
                 .unwrap();
-            session.send_prompt("report model").await.unwrap();
-            let mut report = String::new();
-            loop {
-                match events.recv().await.unwrap() {
-                    RuntimeEvent::TextDelta { text } => report.push_str(&text),
-                    RuntimeEvent::TurnCompleted { stop_reason, .. } => {
-                        assert_eq!(stop_reason, loomd_core::StopReason::EndTurn);
-                        break;
-                    }
-                    _ => {}
+            assert_eq!(
+                prompt_report(&*session, &mut events).await,
+                if ranked {
+                    "compatible:A/low"
+                } else {
+                    "compatible:B/low"
                 }
-            }
-            assert_eq!(report, if ranked { "A" } else { "B" });
+            );
+            session
+                .set_thinking_level(loomd_core::ThinkingLevel::High)
+                .await
+                .unwrap();
+            assert_eq!(
+                prompt_report(&*session, &mut events).await,
+                if ranked {
+                    "compatible:A/high"
+                } else {
+                    "compatible:B/high"
+                }
+            );
             if ranked {
                 assert!(
                     session
@@ -279,6 +314,52 @@ for line in sys.stdin:
         .await
         .unwrap();
     }
+}
+
+#[tokio::test]
+async fn ranked_startup_skips_incompatible_model_effort_pair() {
+    let mut cfg = loomd_core::Config::default();
+    cfg.pi_compat.enabled = false;
+    cfg.defaults.ranking.clear();
+    for mode in ["incompatible", "compatible"] {
+        let mut provider = cfg.providers["agy"].clone();
+        provider.command = vec![
+            "python3".into(),
+            "-u".into(),
+            "-c".into(),
+            DEPENDENT_OPTIONS.into(),
+            mode.into(),
+        ];
+        cfg.providers.insert(mode.into(), provider);
+        cfg.defaults
+            .ranking
+            .push(loomd_core::config::RankedProvider {
+                provider: mode.into(),
+                model: Some("A".into()),
+                effort: Some("high".into()),
+            });
+    }
+    let cwd = std::env::temp_dir();
+    let registry = loomd_pi_compat::PiCompatRegistry::load(&cfg.pi_compat, &cwd);
+    let factory: Arc<dyn loomd_core::DriverFactory> =
+        Arc::new(loomd_drivers::DefaultDriverFactory::default());
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let mut started = loomd_drivers::start_selected(
+            &cfg,
+            &factory,
+            &registry,
+            SessionStartOptions::new("auto".into(), cwd, ApprovalMode::Ask, None, None),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            prompt_report(&*started.driver, &mut started.events).await,
+            "compatible:A/high"
+        );
+        started.driver.close().await.unwrap();
+    })
+    .await
+    .unwrap();
 }
 
 async fn exercise(kind: &str, initial: ApprovalMode, resume: bool) {
