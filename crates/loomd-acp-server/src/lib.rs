@@ -1169,7 +1169,7 @@ impl ServerState {
                     // Dispatch owns this gate until delivery has been recorded (or
                     // cancelled). Acquire it before the live mutex, never across startup.
                     let _delivery=dispatch_gate.try_lock().map_err(|_| "session busy: prompt delivery unresolved; retry provider switch".to_owned())?;
-                    let _write=writes.lock().await;
+                    let _write=writes.try_lock().map_err(|_| "session busy: config write unresolved; retry provider switch".to_owned())?;
                     let sessions=self.sessions.lock().await;
                     if !sessions.get(sid).is_some_and(|current|Arc::ptr_eq(current,&sess_arc)){return Err(cancelled());}
                     Ok::<_,String>((model,meta,sess_arc.lock().await))

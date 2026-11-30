@@ -19,6 +19,7 @@ struct SlowDiscovery {
     turn_ack: tokio::sync::Notify,
     approval_staged: tokio::sync::Notify,
     pause_native: AtomicBool,
+    pause_effort_confirmation: AtomicBool,
     unsent: AtomicBool,
     stop_unsent: tokio::sync::Notify,
     claude_starts: std::sync::atomic::AtomicUsize,
@@ -306,6 +307,12 @@ impl DriverSession for MockSession {
         }
         assert_eq!(id, "effort");
         *self.effort.lock().await = value.as_str().unwrap().to_owned();
+        if let Some(sync) = &self.discovery
+            && sync.pause_effort_confirmation.swap(false, Ordering::SeqCst)
+        {
+            sync.entered.notify_one();
+            sync.release.notified().await;
+        }
         self.config_changes
             .send_modify(|generation| *generation += 1);
         Ok(())
@@ -1241,6 +1248,91 @@ async fn switch_captures_delivery_acknowledged_during_candidate_discovery() {
 #[tokio::test]
 async fn switch_rejects_unacknowledged_delivery_then_retries_on_same_session() {
     check_switch_during_delivery(true).await;
+}
+
+#[tokio::test]
+async fn switch_during_effort_confirmation_leaves_original_available_for_prompts() {
+    let sync = Arc::new(SlowDiscovery::default());
+    let factory = Arc::new(MockFactory {
+        discovery: Some(sync.clone()),
+        ..Default::default()
+    });
+    let (mut w, sr) = tokio::io::duplex(65536);
+    let (sw, r) = tokio::io::duplex(65536);
+    let mut lines = BufReader::new(r).lines();
+    let mut cfg = Config::default();
+    cfg.pi_compat.enabled = false;
+    let server = tokio::spawn(serve_io(
+        sr,
+        sw,
+        cfg,
+        factory,
+        AcpServerOptions {
+            pinned_provider: Some("pi".into()),
+            default_model: None,
+            approval: ApprovalMode::Ask,
+            cwd: std::env::temp_dir(),
+            ephemeral: true,
+        },
+    ));
+    send_json(&mut w, &json!({"id":1,"method":"session/new","params":{}})).await;
+    let sid = read_json(&mut lines).await["result"]["sessionId"].clone();
+    sync.pause_effort_confirmation.store(true, Ordering::SeqCst);
+    send_json(&mut w,&json!({"id":2,"method":"session/set_config_option","params":{"sessionId":sid,"configId":"effort","value":"high"}})).await;
+    tokio::time::timeout(std::time::Duration::from_secs(5), sync.entered.notified())
+        .await
+        .unwrap();
+    let switch = json!({"sessionId":sid,"modeId":"agy"});
+    send_json(
+        &mut w,
+        &json!({"id":3,"method":"session/set_mode","params":switch}),
+    )
+    .await;
+    let busy = read_json(&mut lines).await;
+    assert_eq!(busy["id"], 3);
+    assert!(
+        busy["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("config write unresolved; retry provider switch")
+    );
+    send_json(&mut w,&json!({"id":4,"method":"session/prompt","params":{"sessionId":sid,"prompt":"still available"}})).await;
+    let mut echoed = false;
+    loop {
+        let msg = read_json(&mut lines).await;
+        if msg["id"] == 4 {
+            assert_eq!(msg["result"]["stopReason"], "end_turn");
+            break;
+        }
+        echoed |= msg
+            .pointer("/params/update/content/text")
+            .and_then(Value::as_str)
+            .is_some_and(|s| s.contains("[pi] echo: still available"));
+    }
+    assert!(echoed);
+    sync.release.notify_one();
+    loop {
+        let msg = read_json(&mut lines).await;
+        if msg["id"] == 2 {
+            assert!(msg["result"].is_object(), "{msg}");
+            break;
+        }
+    }
+    sync.allow_close.notify_one();
+    send_json(
+        &mut w,
+        &json!({"id":5,"method":"session/set_mode","params":switch}),
+    )
+    .await;
+    loop {
+        let msg = read_json(&mut lines).await;
+        if msg["id"] == 5 {
+            assert!(msg["result"].is_object(), "{msg}");
+            break;
+        }
+    }
+    drop(w);
+    server.await.unwrap().unwrap();
 }
 
 async fn check_switch_during_delivery(retry: bool) {
