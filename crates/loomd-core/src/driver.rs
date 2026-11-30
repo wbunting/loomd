@@ -91,7 +91,7 @@ impl SessionStartOptions {
 
 /// Live, stateful session bound to an underlying agent CLI process.
 #[async_trait]
-pub trait DriverSession: Send + Sync {
+pub trait DriverSession: Send + Sync + 'static {
     /// Logical provider name from `config.toml`.
     fn provider_name(&self) -> &str;
 
@@ -117,6 +117,14 @@ pub trait DriverSession: Send + Sync {
     /// False leaves policy unchanged and requires the serialized async setter.
     fn set_local_approval(&self, _mode: ApprovalMode) -> bool {
         false
+    }
+    /// Capture the ordering of a native write before releasing the session lock.
+    /// Drivers with a local fast path must not commit over a later local policy.
+    fn prepare_approval_write(
+        self: Arc<Self>,
+        mode: ApprovalMode,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send + 'static>> {
+        Box::pin(async move { self.set_approval_mode(mode).await })
     }
     async fn set_approval_mode(&self, _mode: ApprovalMode) -> Result<()> {
         Err(CoreError::Unsupported {

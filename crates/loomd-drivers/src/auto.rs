@@ -2,7 +2,7 @@
 //! child events; failed attempts never complete the caller's turn.
 use std::sync::{
     Arc, RwLock,
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicU64, Ordering},
 };
 use std::time::Duration;
 
@@ -175,6 +175,7 @@ impl Chain {
 }
 
 struct AutoSession {
+    local_approval_revision: AtomicU64,
     active: Arc<Active>,
     approval_mode: Arc<RwLock<ApprovalMode>>,
     busy: Arc<AtomicBool>,
@@ -184,7 +185,29 @@ struct AutoSession {
     stopped: Arc<AtomicBool>,
 }
 
+type ApprovalWrite = std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send>>;
 impl AutoSession {
+    fn stage_approval(&self, mode: ApprovalMode) -> (u64, Result<ApprovalWrite>) {
+        let policy = self.approval_mode.read().unwrap();
+        let revision = self.local_approval_revision.load(Ordering::Relaxed);
+        let child = self.child().map(|c| c.prepare_approval_write(mode));
+        drop(policy);
+        (revision, child)
+    }
+    async fn finish_approval(
+        &self,
+        mode: ApprovalMode,
+        revision: u64,
+        write: ApprovalWrite,
+    ) -> Result<()> {
+        write.await?;
+        let mut policy = self.approval_mode.write().unwrap();
+        if self.local_approval_revision.load(Ordering::Relaxed) != revision {
+            return Err(error("approval write superseded"));
+        }
+        *policy = mode;
+        Ok(())
+    }
     fn child(&self) -> Result<Child> {
         self.active
             .child
@@ -255,16 +278,24 @@ impl DriverSession for AutoSession {
     fn set_local_approval(&self, mode: ApprovalMode) -> bool {
         let child = self.active.child.read().unwrap();
         if child.as_ref().is_some_and(|c| c.set_local_approval(mode)) {
-            *self.approval_mode.write().unwrap() = mode;
+            let mut policy = self.approval_mode.write().unwrap();
+            self.local_approval_revision.fetch_add(1, Ordering::Relaxed);
+            *policy = mode;
             true
         } else {
             false
         }
     }
+    fn prepare_approval_write(
+        self: Arc<Self>,
+        mode: ApprovalMode,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send + 'static>> {
+        let (revision, write) = self.stage_approval(mode);
+        Box::pin(async move { self.finish_approval(mode, revision, write?).await })
+    }
     async fn set_approval_mode(&self, mode: ApprovalMode) -> Result<()> {
-        self.child()?.set_approval_mode(mode).await?;
-        *self.approval_mode.write().unwrap() = mode;
-        Ok(())
+        let (revision, write) = self.stage_approval(mode);
+        self.finish_approval(mode, revision, write?).await
     }
     async fn set_model(&self, _: &str) -> Result<()> {
         Err(error("auto models are selected by defaults.ranking"))
@@ -389,6 +420,7 @@ pub(crate) async fn start(
     let (close, mut closing) = mpsc::unbounded_channel::<CloseReply>();
     let stopped = Arc::new(AtomicBool::new(false));
     let session = AutoSession {
+        local_approval_revision: AtomicU64::new(0),
         active: active.clone(),
         approval_mode,
         busy: busy.clone(),

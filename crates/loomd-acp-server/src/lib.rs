@@ -897,37 +897,46 @@ impl ServerState {
             }
             return;
         }
-        if config_id == "approval"
-            && let Ok(mode) = string_value.parse::<ApprovalMode>()
-        {
-            let mut guard = sess_arc.lock().await;
-            if !guard.closed && guard.driver.set_local_approval(mode) {
-                guard.approval = mode;
-                guard.config_revision = guard.config_revision.wrapping_add(1);
-                let revision = guard.config_revision;
-                let driver = guard.driver.clone();
-                drop(guard);
-                if let Err(msg) = self
-                    .publish_live_catalog(sid, &sess_arc, &driver, revision, |meta| {
-                        self.send_result(id, &json!({"configOptions":meta["configOptions"]}))
-                    })
-                    .await
-                {
-                    self.send_error(id, -32000, msg);
+        let approval = if config_id == "approval" {
+            match string_value.parse::<ApprovalMode>() {
+                Ok(mode) => Some(mode),
+                Err(err) => {
+                    self.send_error(id, -32602, err.to_string());
+                    return;
                 }
-                return;
             }
-        }
-        let (driver, writes, revision) = {
-            let guard = sess_arc.lock().await;
+        } else {
+            None
+        };
+        let (driver, writes, revision, mut native_write) = {
+            let mut guard = sess_arc.lock().await;
             if guard.closed {
                 self.send_error(id, -32002, "session closed");
                 return;
+            }
+            if let Some(mode) = approval {
+                if !guard.closed && guard.driver.set_local_approval(mode) {
+                    guard.approval = mode;
+                    guard.config_revision = guard.config_revision.wrapping_add(1);
+                    let revision = guard.config_revision;
+                    let driver = guard.driver.clone();
+                    drop(guard);
+                    if let Err(msg) = self
+                        .publish_live_catalog(sid, &sess_arc, &driver, revision, |meta| {
+                            self.send_result(id, &json!({"configOptions":meta["configOptions"]}))
+                        })
+                        .await
+                    {
+                        self.send_error(id, -32000, msg);
+                    }
+                    return;
+                }
             }
             (
                 guard.driver.clone(),
                 guard.config_writes.clone(),
                 guard.config_revision,
+                approval.map(|m| guard.driver.clone().prepare_approval_write(m)),
             )
         };
         let target = if matches!(config_id, "approval" | "model") {
@@ -946,25 +955,15 @@ impl ServerState {
             let guard = sess_arc.lock().await;
             if guard.closed
                 || !Arc::ptr_eq(&guard.driver, &driver)
-                || (target.is_some() && guard.config_revision != revision)
+                || ((target.is_some() || approval.is_some()) && guard.config_revision != revision)
             {
                 self.send_error(id, -32000, "session changed during option validation");
                 return;
             }
         }
-        let mut approval = None;
         let result = match config_id {
             "model" => driver.set_model(string_value).await,
-            "approval" => match string_value.parse::<ApprovalMode>() {
-                Ok(mode) => {
-                    approval = Some(mode);
-                    driver.set_approval_mode(mode).await
-                }
-                Err(err) => {
-                    self.send_error(id, -32602, err.to_string());
-                    return;
-                }
-            },
+            "approval" => native_write.take().expect("staged approval").await,
             other => driver.set_prepared_option(target, other, value).await,
         };
         if let Err(err) = result {
@@ -986,6 +985,10 @@ impl ServerState {
                 return;
             }
             if let Some(mode) = approval {
+                if guard.config_revision != revision {
+                    self.send_error(id, -32000, "approval write superseded");
+                    return;
+                }
                 guard.approval = mode;
             }
             guard.config_revision = guard.config_revision.wrapping_add(1);

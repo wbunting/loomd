@@ -119,6 +119,7 @@ impl Catalog {
 pub struct AcpSession {
     provider_name: String,
     approval_mode: Arc<std::sync::RwLock<ApprovalMode>>,
+    local_approval_revision: AtomicU64,
     config_gate: Mutex<()>,
     session_id: RwLock<Option<String>>,
     catalog: Arc<std::sync::RwLock<Catalog>>,
@@ -204,6 +205,29 @@ impl AcpSession {
             });
         }
         Ok(())
+    }
+    async fn apply_approval_write(&self, mode: ApprovalMode, revision: u64) -> Result<()> {
+        let _gate = self.config_gate.lock().await;
+        let superseded = || CoreError::Protocol {
+            provider: self.provider_name.clone(),
+            message: "approval write superseded".into(),
+        };
+        if self.local_approval_revision.load(Ordering::Relaxed) != revision {
+            return Err(superseded());
+        }
+        let result = self.enforce_approval(mode, true).await;
+        {
+            let mut policy = self.approval_mode.write().unwrap();
+            if self.local_approval_revision.load(Ordering::Relaxed) == revision {
+                result?;
+                *policy = mode;
+                return Ok(());
+            }
+        }
+        // A late reply may also restore a native selector. Repair drift
+        // against the current policy, never the obsolete requested one.
+        self.reconcile_approval().await?;
+        Err(superseded())
     }
     async fn reconcile_approval(&self) -> Result<()> {
         let mode = *self.approval_mode.read().unwrap();
@@ -373,6 +397,7 @@ impl ProviderDriver for AcpDriver {
         let session = Arc::new(AcpSession {
             provider_name: opts.provider_name.clone(),
             approval_mode,
+            local_approval_revision: AtomicU64::new(0),
             config_gate: Mutex::new(()),
             session_id: RwLock::new(None),
             catalog,
@@ -695,15 +720,21 @@ impl DriverSession for AcpSession {
         if !catalog.approval_is_local() {
             return false;
         }
-        *self.approval_mode.write().unwrap() = mode;
+        let mut policy = self.approval_mode.write().unwrap();
+        self.local_approval_revision.fetch_add(1, Ordering::Relaxed);
+        *policy = mode;
         true
     }
+    fn prepare_approval_write(
+        self: Arc<Self>,
+        mode: ApprovalMode,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send + 'static>> {
+        let revision = self.local_approval_revision.load(Ordering::Relaxed);
+        Box::pin(async move { self.apply_approval_write(mode, revision).await })
+    }
     async fn set_approval_mode(&self, mode: ApprovalMode) -> Result<()> {
-        let _gate = self.config_gate.lock().await;
-        self.enforce_approval(mode, true).await?;
-        // ACP has no universal permission mode: resolve permission requests locally otherwise.
-        *self.approval_mode.write().unwrap() = mode;
-        Ok(())
+        self.apply_approval_write(mode, self.local_approval_revision.load(Ordering::Relaxed))
+            .await
     }
 
     async fn set_model(&self, model: &str) -> Result<()> {

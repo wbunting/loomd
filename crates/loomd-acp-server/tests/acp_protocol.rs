@@ -1804,16 +1804,16 @@ for line in sys.stdin:
 
 #[tokio::test]
 async fn wrapped_local_policy_applies_before_a_pending_option_write_returns() {
-    for initially_native in [false, true] {
-        check_local_policy_during_write(initially_native).await;
+    for (initially_native, stale_policy) in [(false, false), (true, false), (true, true)] {
+        check_local_policy_during_write(initially_native, stale_policy).await;
     }
 }
-async fn check_local_policy_during_write(initially_native: bool) {
+async fn check_local_policy_during_write(initially_native: bool, stale_policy: bool) {
     use std::io::Write;
     let barrier = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
     let script=r#"
 import json,sys,socket
-native=INIT_NATIVE; wrote_policy=False
+native=INIT_NATIVE; stale=STALE; wrote_policy=False
 opts=[{'id':'effort','type':'select','currentValue':'low','options':[{'value':'low'},{'value':'high'}]}]
 def emit(x): print(json.dumps(x),flush=True)
 def reply(i,r): emit({'id':i,'result':r})
@@ -1826,17 +1826,26 @@ for line in sys.stdin:
     elif meth=='session/prompt':turn=i;marker('turn running')
     elif meth=='session/set_config_option':
         key=m['params']['configId']
-        if key=='approval':
-            assert native and m['params']['value']=='yolo';wrote_policy=True;opts[-1]['currentValue']='yolo';reply(i,{'configOptions':opts});continue
+        if key=='approval' and not (stale and wrote_policy):
+            assert native;wrote_policy=True;opts[-1]['currentValue']=m['params']['value'];reply(i,{'configOptions':opts});continue
         if key=='preset':
             assert native and wrote_policy;native=False;opts=opts[:1];reply(i,{'configOptions':opts});continue
-        assert key=='effort'; effort=i
+        if stale:
+            assert key=='approval' and m['params']['value']=='yolo';native=False;opts=opts[:1]
+            emit({'method':'session/update','params':{'sessionId':'wrapped','update':{'sessionUpdate':'config_option_update','configOptions':opts}}})
+        else: assert key=='effort'
+        effort=i
         with socket.create_connection(('127.0.0.1',PORT), timeout=5) as gate:
             marker('write paused');assert gate.recv(1)==b'!'
+        if stale:
+            reply(i,{})
+            with socket.create_connection(('127.0.0.1',PORT), timeout=5) as gate: assert gate.recv(1)==b'!'
         emit({'id':'permit','method':'session/request_permission','params':{'sessionId':'wrapped','toolCall':{'title':'Restricted action'},'options':[{'optionId':'allow','kind':'allow_once','name':'Allow'}]}})
     elif i=='permit':
-        assert m['result']['outcome']['outcome']=='cancelled';opts[0]['currentValue']='high';reply(effort,{'configOptions':opts});reply(turn,{'stopReason':'end_turn'})
-"#.replace("PORT",&barrier.local_addr().unwrap().port().to_string()).replace("INIT_NATIVE",if initially_native {"True"} else {"False"});
+        assert m['result']['outcome']['outcome']=='cancelled'
+        if not stale: opts[0]['currentValue']='high';reply(effort,{'configOptions':opts})
+        reply(turn,{'stopReason':'end_turn'})
+"#.replace("PORT",&barrier.local_addr().unwrap().port().to_string()).replace("INIT_NATIVE",if initially_native {"True"} else {"False"}).replace("STALE",if stale_policy {"True"}else{"False"});
     let mut cfg = Config::default();
     cfg.pi_compat.enabled = false;
     cfg.providers.get_mut("agy").unwrap().command =
@@ -1852,7 +1861,11 @@ for line in sys.stdin:
         AcpServerOptions {
             pinned_provider: Some("agy".into()),
             default_model: None,
-            approval: ApprovalMode::Yolo,
+            approval: if stale_policy {
+                ApprovalMode::Ask
+            } else {
+                ApprovalMode::Yolo
+            },
             cwd: std::env::temp_dir(),
             ephemeral: true,
         },
@@ -1865,17 +1878,26 @@ for line in sys.stdin:
     )
     .await;
     while read_json(&mut lines).await["params"]["update"]["content"]["text"] != "turn running" {}
-    if initially_native {
+    if initially_native && !stale_policy {
         send_json(&mut w,&json!({"id":5,"method":"session/set_config_option","params":{"sessionId":sid,"configId":"preset","value":"local"}})).await;
         let reply = read_json(&mut lines).await;
         assert_eq!(reply["id"], 5);
         assert!(reply["result"].is_object(), "{reply}");
     }
-    send_json(&mut w,&json!({"id":3,"method":"session/set_config_option","params":{"sessionId":sid,"configId":"effort","value":"high"}})).await;
+    let (key, value) = if stale_policy {
+        ("approval", "yolo")
+    } else {
+        ("effort", "high")
+    };
+    send_json(&mut w,&json!({"id":3,"method":"session/set_config_option","params":{"sessionId":sid,"configId":key,"value":value}})).await;
     while read_json(&mut lines).await["params"]["update"]["content"]["text"] != "write paused" {}
     send_json(&mut w,&json!({"id":4,"method":"session/set_config_option","params":{"sessionId":sid,"configId":"approval","value":"ask"}})).await;
-    let policy = read_json(&mut lines).await;
-    assert_eq!(policy["id"], 4);
+    let policy = loop {
+        let msg = read_json(&mut lines).await;
+        if msg["id"] == 4 {
+            break msg;
+        }
+    };
     assert!(
         policy["result"]["configOptions"]
             .as_array()
@@ -1884,6 +1906,25 @@ for line in sys.stdin:
             .any(|o| o["id"] == "approval" && o["currentValue"] == "ask")
     );
     barrier.accept().unwrap().0.write_all(b"!").unwrap();
+    if stale_policy {
+        let stale = read_json(&mut lines).await;
+        assert_eq!(stale["id"], 3);
+        assert!(stale["error"].is_object());
+        send_json(
+            &mut w,
+            &json!({"id":6,"method":"session/load","params":{"sessionId":sid}}),
+        )
+        .await;
+        let loaded = read_json(&mut lines).await;
+        assert!(
+            loaded["result"]["configOptions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|o| o["id"] == "approval" && o["currentValue"] == "ask")
+        );
+        barrier.accept().unwrap().0.write_all(b"!").unwrap();
+    }
     let permission = read_json(&mut lines).await;
     assert_eq!(permission["method"], "session/request_permission");
     send_json(
@@ -1891,8 +1932,8 @@ for line in sys.stdin:
         &json!({"id":permission["id"],"result":{"outcome":{"outcome":"cancelled"}}}),
     )
     .await;
-    let mut ids = vec![];
-    for _ in 0..2 {
+    let mut ids = if stale_policy { vec![3] } else { vec![] };
+    while ids.len() < 2 {
         let response = read_json(&mut lines).await;
         assert!(response["result"].is_object(), "{response}");
         ids.push(response["id"].as_i64().unwrap());
