@@ -43,6 +43,17 @@ struct LiveAcpSession {
 }
 
 impl LiveAcpSession {
+    async fn shutdown(&mut self) {
+        // Ranked drivers publish child retirement while closing. Teardown is not
+        // a catalog change: stop observing it before the driver drops its child.
+        if let Some(task) = self.config_watcher.take() {
+            task.abort();
+        }
+        if let Some(bridge) = &self.bridge {
+            bridge.shutdown().await;
+        }
+        let _ = self.driver.close().await;
+    }
     async fn sync_model(&mut self, sid: &str, store: &Mutex<SessionStore>) -> Result<()> {
         let current = self.driver.current_model();
         if self.model != current {
@@ -165,11 +176,7 @@ where
     {
         let mut sessions = state.sessions.lock().await;
         for (_, sess) in sessions.drain() {
-            let guard = sess.lock().await;
-            if let Some(ref b) = guard.bridge {
-                b.shutdown().await;
-            }
-            let _ = guard.driver.close().await;
+            sess.lock().await.shutdown().await;
         }
     }
     drop(state);
@@ -354,11 +361,7 @@ impl ServerState {
                 if let Some(sid) = params.get("sessionId").and_then(Value::as_str)
                     && let Some(sess) = self.sessions.lock().await.remove(sid)
                 {
-                    let guard = sess.lock().await;
-                    if let Some(ref b) = guard.bridge {
-                        b.shutdown().await;
-                    }
-                    let _ = guard.driver.close().await;
+                    sess.lock().await.shutdown().await;
                 }
                 if let Some(id) = id {
                     self.send_result(&id, &json!({}));

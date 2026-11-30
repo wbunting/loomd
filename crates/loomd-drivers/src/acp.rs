@@ -39,6 +39,8 @@ struct PendingApproval {
 struct Catalog {
     options: Vec<Value>,
     legacy_models: Value,
+    // A catalog-less agent can still acknowledge a model switch.
+    confirmed_model: Option<String>,
     current_model: Option<String>,
     models: Vec<ModelInfo>,
     model_id: Option<String>,
@@ -56,11 +58,19 @@ impl Catalog {
         if let Some(models) = payload.get("models") {
             self.legacy_models = models.clone();
         }
+        let had_selector = self.model_id.is_some();
         (self.current_model, self.model_id, self.models) = extract_acp_models(
             &json!({"configOptions": self.options, "models": self.legacy_models}),
         );
+        if had_selector || self.model_id.is_some() || payload.get("models").is_some() {
+            self.confirmed_model = None;
+        }
+        if self.current_model.is_none() {
+            self.current_model.clone_from(&self.confirmed_model);
+        }
     }
     fn confirm_model(&mut self, model: &str) {
+        self.confirmed_model = Some(model.into());
         if self.legacy_models.is_object() {
             self.legacy_models["currentModelId"] = json!(model);
         }
@@ -1307,8 +1317,16 @@ for line in sys.stdin:
                 }
             }
         }), flush=True)
+    elif method == "session/set_model":
+        print(json.dumps({"jsonrpc":"2.0","id":mid,"result":{}}),flush=True)
     elif method == "session/set_config_option":
         val = params.get("value")
+        if val in ("clear-catalog", "effort-only"):
+            print(json.dumps({"jsonrpc":"2.0","id":mid,"result":{"configOptions":[{"id":"effort","currentValue":"low"}]}}),flush=True)
+            continue
+        if val == "unlisted":
+            print(json.dumps({"jsonrpc":"2.0","id":mid,"error":{"code":-32601,"message":"use legacy set_model"}}),flush=True)
+            continue
         if val == "legacy":
             print(json.dumps({"jsonrpc":"2.0","id":mid,"result":{"models":{"currentModelId":"a","availableModels":[{"modelId":"a"},{"modelId":"b"}]},"configOptions":[]}}),flush=True)
             continue
@@ -1383,6 +1401,18 @@ for line in sys.stdin:
             session.config_options().await.unwrap()[0]["currentValue"],
             "model-a"
         );
+        session
+            .set_config_option("preset", &json!("clear-catalog"))
+            .await
+            .unwrap();
+        assert_eq!(session.current_model(), None);
+        session.set_model("unlisted").await.unwrap();
+        session
+            .set_config_option("effort", &json!("effort-only"))
+            .await
+            .unwrap();
+        assert_eq!(session.current_model().as_deref(), Some("unlisted"));
+        assert!(session.list_models().await.unwrap().is_empty());
         session
             .set_config_option("preset", &json!("legacy"))
             .await

@@ -193,6 +193,8 @@ impl DriverSession for MockSession {
     }
 
     async fn close(&self) -> Result<()> {
+        // Let any queued ranked retirement watcher run during child shutdown.
+        tokio::task::yield_now().await;
         Ok(())
     }
 }
@@ -519,6 +521,8 @@ async fn acp_server_full_protocol_permissions_and_handoff() {
     let (server_w, client_r) = tokio::io::duplex(64 * 1024);
     let mut config = Config::default();
     config.pi_compat.enabled = false;
+    let db = std::env::temp_dir().join(format!("loomd-ranked-{}.db", uuid::Uuid::new_v4()));
+    config.defaults.store = Some(db.clone());
     config.defaults.ranking = vec![
         loomd_core::config::RankedProvider {
             provider: "codex".into(),
@@ -546,7 +550,7 @@ async fn acp_server_full_protocol_permissions_and_handoff() {
             default_model: None,
             approval: ApprovalMode::Ask,
             cwd: PathBuf::from("/tmp"),
-            ephemeral: true,
+            ephemeral: false,
         },
     ));
     let mut lines = BufReader::new(client_r).lines();
@@ -591,8 +595,33 @@ async fn acp_server_full_protocol_permissions_and_handoff() {
                 .any(|o| o["id"] == "effort" && o["currentValue"] == "high");
         }
     }
+    send_json(
+        &mut client_w,
+        &json!({"jsonrpc":"2.0","id":42,"method":"session/close","params":{"sessionId":sid}}),
+    )
+    .await;
+    assert_eq!(read_json(&mut lines).await["id"], 42);
+    // The next response (and EOF below) must not be preceded by a teardown update.
+    send_json(
+        &mut client_w,
+        &json!({"jsonrpc":"2.0","id":43,"method":"session/new","params":{"cwd":"/tmp"}}),
+    )
+    .await;
+    let second = read_json(&mut lines).await;
+    assert_eq!(second["id"], 43);
+    let sid2 = second["result"]["sessionId"].as_str().unwrap();
     drop(client_w);
     server.await.unwrap().unwrap();
+    assert!(lines.next_line().await.unwrap().is_none());
+    let store = loomd_core::SessionStore::open(&db).unwrap();
+    for (id, expected) in [(sid, "pi:pi/default"), (sid2, "codex:codex/default")] {
+        assert_eq!(
+            store.get_session(id).unwrap().unwrap().model.as_deref(),
+            Some(expected)
+        );
+    }
+    drop(store);
+    std::fs::remove_file(db).unwrap();
 }
 
 #[tokio::test]
