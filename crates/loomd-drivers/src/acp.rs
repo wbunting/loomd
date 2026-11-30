@@ -30,19 +30,48 @@ struct PendingApproval {
     options: Vec<ApprovalOption>,
 }
 
+/// Config options are replacement snapshots. Legacy models are independent and
+/// survive an options-only update. Publish raw and typed views under one lock.
+#[derive(Default)]
+struct Catalog {
+    options: Vec<Value>,
+    legacy_models: Value,
+    current_model: Option<String>,
+    models: Vec<ModelInfo>,
+    model_id: Option<String>,
+    thinking: Option<ThinkingLevel>,
+    thinking_id: Option<String>,
+    levels: Vec<ThinkingLevel>,
+}
+
+impl Catalog {
+    fn apply(&mut self, payload: &Value) {
+        if let Some(options) = payload["configOptions"].as_array() {
+            self.options.clone_from(options);
+            (self.thinking, self.thinking_id, self.levels) = extract_acp_thinking(payload);
+        }
+        if let Some(models) = payload.get("models") {
+            self.legacy_models = models.clone();
+        }
+        (self.current_model, self.model_id, self.models) = extract_acp_models(
+            &json!({"configOptions": self.options, "models": self.legacy_models}),
+        );
+    }
+    fn confirm_model(&mut self, model: &str) {
+        if self.legacy_models.is_object() {
+            self.legacy_models["currentModelId"] = json!(model);
+        }
+        self.current_model = Some(model.into());
+    }
+}
+
 pub struct AcpSession {
     provider_name: String,
     approval_mode: Arc<RwLock<ApprovalMode>>,
     approval_config_id: RwLock<Option<String>>,
     session_id: RwLock<Option<String>>,
-    current_model: Arc<RwLock<Option<String>>>,
-    available_models: Arc<RwLock<Vec<ModelInfo>>>,
-    model_config_id: Arc<RwLock<Option<String>>>,
-    config_options: Arc<RwLock<Vec<Value>>>,
+    catalog: Arc<std::sync::RwLock<Catalog>>,
     config_changes: tokio::sync::watch::Sender<u64>,
-    thinking_level: RwLock<Option<ThinkingLevel>>,
-    thinking_config_id: RwLock<Option<String>>,
-    available_thinking: RwLock<Vec<ThinkingLevel>>,
     pending_system_context: Mutex<Option<String>>,
     next_id: AtomicU64,
     stdin_tx: mpsc::UnboundedSender<String>,
@@ -133,18 +162,12 @@ impl ProviderDriver for AcpDriver {
         let pending_rpc: RpcPendingMap = Arc::new(Mutex::new(Some(HashMap::new())));
         let pending_approvals: Arc<Mutex<HashMap<String, PendingApproval>>> =
             Arc::new(Mutex::new(HashMap::new()));
-        let current_model = Arc::new(RwLock::new(opts.model.clone()));
-        let available_models = Arc::new(RwLock::new(Vec::new()));
-        let model_config_id = Arc::new(RwLock::new(None));
-        let config_options = Arc::new(RwLock::new(Vec::new()));
+        let catalog = Arc::new(std::sync::RwLock::new(Catalog::default()));
         let (config_changes, _) = tokio::sync::watch::channel(0u64);
 
         let reader_rpc = Arc::clone(&pending_rpc);
         let reader_approvals = Arc::clone(&pending_approvals);
-        let reader_model = Arc::clone(&current_model);
-        let reader_models = Arc::clone(&available_models);
-        let reader_model_cfg_id = Arc::clone(&model_config_id);
-        let reader_config_options = Arc::clone(&config_options);
+        let reader_catalog = catalog.clone();
         let reader_config_changes = config_changes.clone();
         let reader_events = events_tx.clone();
         let reader_stdin = spawned.stdin_tx.clone();
@@ -164,17 +187,10 @@ impl ProviderDriver for AcpDriver {
                     continue;
                 };
 
-                if let Some(options) = msg
-                    .pointer("/result/configOptions")
-                    .or_else(|| msg.pointer("/params/update/configOptions"))
-                    .and_then(Value::as_array)
+                if let Some(snapshot) = msg.get("result").or_else(|| msg.pointer("/params/update"))
+                    && (snapshot["configOptions"].is_array() || snapshot.get("models").is_some())
                 {
-                    *reader_config_options.write().await = options.clone();
-                    let snapshot = json!({ "configOptions": options });
-                    let (current, model_id, models) = extract_acp_models(&snapshot);
-                    *reader_model.write().await = current;
-                    *reader_models.write().await = models;
-                    *reader_model_cfg_id.write().await = model_id;
+                    reader_catalog.write().unwrap().apply(snapshot);
                     if msg.get("method").and_then(Value::as_str) == Some("session/update") {
                         reader_config_changes
                             .send_modify(|generation| *generation = generation.wrapping_add(1));
@@ -227,16 +243,8 @@ impl ProviderDriver for AcpDriver {
                         )
                         .await;
                     } else {
-                        handle_acp_notification(
-                            &reader_provider,
-                            method,
-                            &params,
-                            &reader_model,
-                            &reader_models,
-                            &reader_model_cfg_id,
-                            &reader_events,
-                        )
-                        .await;
+                        handle_acp_notification(&reader_provider, method, &params, &reader_events)
+                            .await;
                     }
                 }
             }
@@ -256,19 +264,8 @@ impl ProviderDriver for AcpDriver {
             approval_mode,
             approval_config_id: RwLock::new(None),
             session_id: RwLock::new(None),
-            current_model,
-            available_models,
-            model_config_id,
-            config_options,
+            catalog,
             config_changes,
-            thinking_level: RwLock::new(
-                opts.effort
-                    .as_deref()
-                    .and_then(|s| s.parse::<ThinkingLevel>().ok())
-                    .or(opts.thinking_level),
-            ),
-            thinking_config_id: RwLock::new(None),
-            available_thinking: RwLock::new(ThinkingLevel::standard().to_vec()),
             pending_system_context: Mutex::new(opts.system_context.clone()),
             next_id: AtomicU64::new(1),
             stdin_tx: spawned.stdin_tx,
@@ -378,41 +375,17 @@ impl ProviderDriver for AcpDriver {
         }
         session.set_approval_mode(opts.approval).await?;
 
-        // Extract standard ACP configOptions (model selector + thinking level) & models metadata
-        let (detected_model, model_cfg_id, models) = extract_acp_models(&session_result);
-        if model_cfg_id.is_some() {
-            *session.model_config_id.write().await = model_cfg_id;
+        if let Some(level) = opts.thinking_level {
+            let _ = session.set_thinking_level(level).await;
         }
-        if !models.is_empty() {
-            *session.available_models.write().await = models;
-        }
-
-        let (detected_thinking, thinking_cfg_id, avail_thinking) =
-            extract_acp_thinking(&session_result);
-        *session.thinking_config_id.write().await = thinking_cfg_id;
-        if !avail_thinking.is_empty() {
-            *session.available_thinking.write().await = avail_thinking;
-        }
-        if let Some(requested_thinking) = opts.thinking_level {
-            let _ = session.set_thinking_level(requested_thinking).await;
-        } else if let Some(lvl) = detected_thinking {
-            *session.thinking_level.write().await = Some(lvl);
-        }
-
-        if let Some(requested_model) = opts.model.as_deref() {
-            if detected_model.as_deref() != Some(requested_model)
-                && let Err(err) = session.set_model(requested_model).await
-            {
-                if opts.require_model {
-                    return Err(err);
-                }
-                tracing::debug!(provider = %opts.provider_name, %err, "ACP initial model switch skipped");
-                if let Some(model) = detected_model {
-                    *session.current_model.write().await = Some(model);
-                }
+        if let Some(model) = opts.model.as_deref()
+            && session.current_model().as_deref() != Some(model)
+            && let Err(err) = session.set_model(model).await
+        {
+            if opts.require_model {
+                return Err(err);
             }
-        } else if let Some(model) = detected_model {
-            *session.current_model.write().await = Some(model);
+            tracing::debug!(provider = %opts.provider_name, %err, "ACP initial model switch skipped");
         }
 
         if let Some(level) = opts.effort.as_deref() {
@@ -441,7 +414,7 @@ impl ProviderDriver for AcpDriver {
         let _ = events_tx.send(RuntimeEvent::SessionStarted {
             provider: opts.provider_name,
             native_session_id: Some(sid),
-            model: session.current_model.read().await.clone(),
+            model: session.current_model(),
         });
 
         Ok((session, events_rx))
@@ -459,7 +432,7 @@ impl DriverSession for AcpSession {
     }
 
     fn current_model(&self) -> Option<String> {
-        self.current_model.try_read().ok().and_then(|g| g.clone())
+        self.catalog.read().unwrap().current_model.clone()
     }
 
     fn capabilities(&self) -> DriverCapabilities {
@@ -625,11 +598,12 @@ impl DriverSession for AcpSession {
             })?;
 
         let cfg_id = self
-            .model_config_id
+            .catalog
             .read()
-            .await
+            .unwrap()
+            .model_id
             .clone()
-            .unwrap_or_else(|| "model".to_owned());
+            .unwrap_or_else(|| "model".into());
 
         let res = self
             .rpc_call(
@@ -643,15 +617,9 @@ impl DriverSession for AcpSession {
             .await;
 
         if let Ok(val) = res {
-            let (detected_model, detected_cfg_id, models) = extract_acp_models(&val);
-            if let Some(id) = detected_cfg_id {
-                *self.model_config_id.write().await = Some(id);
+            if val.get("models").is_none() && val.get("configOptions").is_none() {
+                self.catalog.write().unwrap().confirm_model(model);
             }
-            if !models.is_empty() {
-                *self.available_models.write().await = models;
-            }
-            *self.current_model.write().await =
-                Some(detected_model.unwrap_or_else(|| model.to_owned()));
         } else {
             // Fallback to older ACP `session/set_model` if `set_config_option` is unsupported.
             self.rpc_call(
@@ -662,7 +630,7 @@ impl DriverSession for AcpSession {
                 }),
             )
             .await?;
-            *self.current_model.write().await = Some(model.to_owned());
+            self.catalog.write().unwrap().confirm_model(model);
         }
         Ok(())
     }
@@ -672,7 +640,7 @@ impl DriverSession for AcpSession {
     }
 
     async fn config_options(&self) -> Result<Vec<Value>> {
-        Ok(self.config_options.read().await.clone())
+        Ok(self.catalog.read().unwrap().options.clone())
     }
 
     async fn set_config_option(&self, id: &str, value: &Value) -> Result<()> {
@@ -696,35 +664,36 @@ impl DriverSession for AcpSession {
     }
 
     async fn list_models(&self) -> Result<Vec<ModelInfo>> {
-        Ok(self.available_models.read().await.clone())
+        Ok(self.catalog.read().unwrap().models.clone())
     }
 
     fn current_thinking_level(&self) -> Option<ThinkingLevel> {
-        self.thinking_level.try_read().ok().and_then(|g| *g)
+        self.catalog.read().unwrap().thinking
     }
 
     async fn set_thinking_level(&self, level: ThinkingLevel) -> Result<()> {
-        if let (Some(sid), Some(cfg_id)) = (
-            self.session_id.read().await.clone(),
-            self.thinking_config_id.read().await.clone(),
-        ) {
-            let _ = self
-                .rpc_call(
-                    "session/set_config_option",
-                    json!({
-                        "sessionId": sid,
-                        "configId": cfg_id,
-                        "value": level.as_str()
-                    }),
-                )
-                .await;
+        let cfg_id = self
+            .catalog
+            .read()
+            .unwrap()
+            .thinking_id
+            .clone()
+            .ok_or_else(|| CoreError::Config("agent does not advertise effort".into()))?;
+        let sid = self.session_id.read().await.clone();
+        let result = self
+            .rpc_call(
+                "session/set_config_option",
+                json!({"sessionId":sid,"configId":cfg_id,"value":level.as_str()}),
+            )
+            .await?;
+        if result.get("configOptions").is_none() {
+            self.catalog.write().unwrap().thinking = Some(level);
         }
-        *self.thinking_level.write().await = Some(level);
         Ok(())
     }
 
     async fn available_thinking_levels(&self) -> Result<Vec<ThinkingLevel>> {
-        Ok(self.available_thinking.read().await.clone())
+        Ok(self.catalog.read().unwrap().levels.clone())
     }
 
     async fn close(&self) -> Result<()> {
@@ -818,9 +787,6 @@ async fn handle_acp_notification(
     provider: &str,
     method: &str,
     params: &Value,
-    current_model: &Arc<RwLock<Option<String>>>,
-    available_models: &Arc<RwLock<Vec<ModelInfo>>>,
-    model_config_id: &Arc<RwLock<Option<String>>>,
     events_tx: &mpsc::UnboundedSender<RuntimeEvent>,
 ) {
     if method != "session/update" {
@@ -835,18 +801,6 @@ async fn handle_acp_notification(
         .unwrap_or_default();
 
     match kind {
-        "config_option_update" => {
-            let (detected_model, detected_cfg_id, models) = extract_acp_models(update);
-            if let Some(id) = detected_cfg_id {
-                *model_config_id.write().await = Some(id);
-            }
-            if !models.is_empty() {
-                *available_models.write().await = models;
-            }
-            if let Some(model) = detected_model {
-                *current_model.write().await = Some(model);
-            }
-        }
         "agent_message_chunk" => {
             if let Some(text) = update.pointer("/content/text").and_then(Value::as_str)
                 && !text.is_empty()
@@ -1261,6 +1215,29 @@ mod tests {
         assert_eq!(models[0].provider.as_deref(), Some("anthropic"));
         assert_eq!(models[2].id, "openai/gpt-6.2-sol");
         assert_eq!(models[2].provider.as_deref(), Some("openai"));
+    }
+
+    #[test]
+    fn legacy_models_survive_option_replacement_and_effort_uses_latest_selector() {
+        let effort = |id: &str, v: &str| json!({"id":id,"category":"thought_level","currentValue":v,"options":[{"value":"low"},{"value":"high"}]});
+        let mut c = Catalog::default();
+        c.apply(&json!({"models":{"currentModelId":"legacy","availableModels":[{"modelId":"legacy"}]}, "configOptions":[effort("effort","low")]}));
+        c.apply(&json!({"configOptions":[effort("depth","high")]}));
+        assert_eq!(c.current_model.as_deref(), Some("legacy"));
+        assert_eq!(c.models[0].id, "legacy");
+        assert_eq!(c.thinking, Some(ThinkingLevel::High));
+        assert_eq!(c.thinking_id.as_deref(), Some("depth"));
+        assert_eq!(c.levels, vec![ThinkingLevel::Low, ThinkingLevel::High]);
+        let mut config_only = Catalog::default();
+        config_only.apply(&json!({"configOptions":[{"id":"engine","category":"model","currentValue":"old","options":[{"value":"old"}]},effort("depth","low")]}));
+        assert_eq!(config_only.current_model.as_deref(), Some("old"));
+        config_only.apply(&json!({"configOptions":[]}));
+        assert!(config_only.current_model.is_none() && config_only.models.is_empty());
+        assert!(
+            config_only.thinking.is_none()
+                && config_only.thinking_id.is_none()
+                && config_only.levels.is_empty()
+        );
     }
 
     #[tokio::test]

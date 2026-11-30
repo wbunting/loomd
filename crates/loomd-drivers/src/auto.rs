@@ -17,7 +17,38 @@ use tokio::sync::{mpsc, watch};
 
 type Child = Arc<dyn DriverSession>;
 type Events = mpsc::UnboundedReceiver<RuntimeEvent>;
-type Active = Arc<RwLock<Option<Child>>>;
+/// A subscription belongs to the ranked session, not to its current child.
+struct Active {
+    child: RwLock<Option<Child>>,
+    changes: watch::Sender<u64>,
+    forwarder: std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
+}
+impl Active {
+    fn replace(&self, child: Option<Child>) {
+        let mut task = self.forwarder.lock().unwrap();
+        if let Some(old) = task.take() {
+            old.abort();
+        }
+        let changes = child.as_ref().and_then(|c| c.config_option_changes());
+        *self.child.write().unwrap() = child;
+        self.changes.send_modify(|n| *n = n.wrapping_add(1));
+        if let Some(mut rx) = changes {
+            let tx = self.changes.clone();
+            *task = Some(tokio::spawn(async move {
+                while rx.changed().await.is_ok() {
+                    tx.send_modify(|n| *n = n.wrapping_add(1));
+                }
+            }));
+        }
+    }
+}
+
+fn writable_option(option: &serde_json::Value) -> bool {
+    option["id"]
+        .as_str()
+        .is_some_and(|id| !matches!(id, "model" | "approval" | "provider"))
+        && option["category"] != "model"
+}
 
 fn error(message: impl Into<String>) -> CoreError {
     CoreError::Protocol {
@@ -140,7 +171,7 @@ impl Chain {
 }
 
 struct AutoSession {
-    active: Active,
+    active: Arc<Active>,
     approval_mode: Arc<RwLock<ApprovalMode>>,
     busy: Arc<AtomicBool>,
     prompts: mpsc::UnboundedSender<String>,
@@ -152,6 +183,7 @@ struct AutoSession {
 impl AutoSession {
     fn child(&self) -> Result<Child> {
         self.active
+            .child
             .read()
             .unwrap()
             .clone()
@@ -227,16 +259,28 @@ impl DriverSession for AutoSession {
         self.child()?.list_models().await
     }
     fn config_option_changes(&self) -> Option<watch::Receiver<u64>> {
-        self.child().ok()?.config_option_changes()
+        Some(self.active.changes.subscribe())
     }
     async fn config_options(&self) -> Result<Vec<serde_json::Value>> {
-        self.child()?.config_options().await
+        Ok(self
+            .child()?
+            .config_options()
+            .await?
+            .into_iter()
+            .filter(writable_option)
+            .collect())
     }
     async fn set_config_option(&self, id: &str, value: &serde_json::Value) -> Result<()> {
-        if id == "model" {
-            return Err(error("auto models are selected by defaults.ranking"));
+        let child = self.child()?;
+        if !child
+            .config_options()
+            .await?
+            .iter()
+            .any(|opt| opt["id"] == id && writable_option(opt))
+        {
+            return Err(error(format!("not a writable ranked option: {id}")));
         }
-        self.child()?.set_config_option(id, value).await
+        child.set_config_option(id, value).await
     }
     fn current_thinking_level(&self) -> Option<ThinkingLevel> {
         self.child().ok().and_then(|c| c.current_thinking_level())
@@ -289,7 +333,12 @@ pub(crate) async fn start(
         tx,
     };
     let initial = chain.open().await?;
-    let active = Arc::new(RwLock::new(Some(initial.0.clone())));
+    let active = Arc::new(Active {
+        child: RwLock::new(None),
+        changes: watch::channel(0).0,
+        forwarder: Default::default(),
+    });
+    active.replace(Some(initial.0.clone()));
     let busy = Arc::new(AtomicBool::new(false));
     let (prompts, mut requests) = mpsc::unbounded_channel::<String>();
     let (cancel, mut cancelled) = watch::channel(0);
@@ -348,7 +397,7 @@ pub(crate) async fn start(
 }
 
 async fn retire(active: &Active, child: &mut Option<(Child, Events)>) {
-    *active.write().unwrap() = None;
+    active.replace(None);
     if let Some((driver, _)) = child.take() {
         let _ = driver.close().await;
     }
@@ -366,7 +415,7 @@ async fn run_turn(
     loop {
         let body = if child.is_none() {
             let pair = chain.open().await?;
-            *active.write().unwrap() = Some(pair.0.clone());
+            active.replace(Some(pair.0.clone()));
             *child = Some(pair);
             format!(
                 "<loomd_handoff>\nPrior conversation:\n{history}\nPartial work on the current request:\n{work}\n</loomd_handoff>\nContinue the request below. Verify the workspace and tool effects before acting; do not repeat completed actions.\n\n{prompt}"

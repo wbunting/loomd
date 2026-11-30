@@ -228,8 +228,9 @@ impl ServerState {
         sid: &str,
         session: &Arc<Mutex<LiveAcpSession>>,
         driver: &Arc<dyn DriverSession>,
+        changes: Option<tokio::sync::watch::Receiver<u64>>,
     ) -> Option<tokio::task::JoinHandle<()>> {
-        let mut changes = driver.config_option_changes()?;
+        let mut changes = changes?;
         let session = Arc::downgrade(session);
         let config = self.config.clone();
         let sender = self.out_tx.clone();
@@ -240,16 +241,17 @@ impl ServerState {
                 let Some(session) = session.upgrade() else {
                     break;
                 };
-                let guard = session.lock().await;
+                let mut guard = session.lock().await;
                 if !Arc::ptr_eq(&guard.driver, &driver) {
                     break;
                 }
                 let models = driver.list_models().await.unwrap_or_default();
+                guard.model = driver.current_model();
                 let metadata = Self::build_session_metadata(
                     &config,
                     &sid,
                     &guard.provider_name,
-                    driver.current_model().as_deref(),
+                    guard.model.as_deref(),
                     guard.approval,
                     &models,
                     driver.config_options().await.unwrap_or_default(),
@@ -414,6 +416,7 @@ impl ServerState {
             }
         };
 
+        let changes = driver.config_option_changes();
         let native_id = driver.native_session_id();
         let active_model = driver.current_model().or(requested_model);
 
@@ -457,12 +460,8 @@ impl ServerState {
             bridge,
             config_watcher: None,
         }));
-        let mut guard = live.lock().await;
-        guard.config_watcher = self.watch_config(&record.id, &live, &guard.driver);
-        drop(guard);
-        self.sessions.lock().await.insert(record.id, live);
-
-        self.send_result(id, &response);
+        self.publish_session(id, record.id, live, &response, changes)
+            .await;
     }
 
     async fn handle_session_load(&self, id: &Value, params: &Value) {
@@ -524,6 +523,7 @@ impl ServerState {
             }
         };
 
+        let changes = driver.config_option_changes();
         let active_model = driver.current_model().or(record.model);
         let models = driver.list_models().await.unwrap_or_default();
         let meta = Self::build_session_metadata(
@@ -559,12 +559,23 @@ impl ServerState {
             bridge,
             config_watcher: None,
         }));
-        let mut guard = live.lock().await;
-        guard.config_watcher = self.watch_config(&record.id, &live, &guard.driver);
-        drop(guard);
-        self.sessions.lock().await.insert(record.id, live);
+        self.publish_session(id, record.id, live, &meta, changes)
+            .await;
+    }
 
-        self.send_result(id, &meta);
+    async fn publish_session(
+        &self,
+        id: &Value,
+        sid: String,
+        live: Arc<Mutex<LiveAcpSession>>,
+        response: &Value,
+        changes: Option<tokio::sync::watch::Receiver<u64>>,
+    ) {
+        let mut sessions = self.sessions.lock().await;
+        let mut guard = live.lock().await;
+        sessions.insert(sid.clone(), live.clone());
+        self.send_result(id, response);
+        guard.config_watcher = self.watch_config(&sid, &live, &guard.driver, changes);
     }
 
     async fn handle_set_provider_or_mode(&self, id: &Value, params: &Value) {
@@ -760,7 +771,9 @@ impl ServerState {
         let _ = old_driver.close().await;
 
         let new_native_id = new_driver.native_session_id();
-        let new_model = new_driver.current_model().or_else(|| resolved.model.clone());
+        let new_model = new_driver
+            .current_model()
+            .or_else(|| resolved.model.clone());
         let _ = self.store.lock().await.update_session_runtime(
             sid,
             &resolved.provider,
@@ -778,7 +791,12 @@ impl ServerState {
         if let Some(task) = guard.config_watcher.take() {
             task.abort();
         }
-        guard.config_watcher = self.watch_config(sid, &sess_arc, &guard.driver);
+        guard.config_watcher = self.watch_config(
+            sid,
+            &sess_arc,
+            &guard.driver,
+            guard.driver.config_option_changes(),
+        );
         Ok(resolved.provider)
     }
 

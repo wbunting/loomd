@@ -17,6 +17,7 @@ struct MockSession {
     provider: String,
     model: Mutex<Option<String>>,
     effort: Mutex<String>,
+    change_on_read: AtomicBool,
     events_tx: mpsc::UnboundedSender<RuntimeEvent>,
     approved: Arc<AtomicBool>,
     interrupted: Arc<AtomicBool>,
@@ -53,6 +54,9 @@ impl DriverSession for MockSession {
         let provider = self.provider.clone();
         let prompt_owned = prompt.to_owned();
 
+        if self.provider == "codex" && prompt == "failover" {
+            return Err(loomd_core::CoreError::Config("quota exhausted".into()));
+        }
         if prompt_owned.trim() == "NEED_APPROVAL" {
             let _ = tx.send(RuntimeEvent::ToolCall {
                 id: "tc-1".to_owned(),
@@ -145,18 +149,25 @@ impl DriverSession for MockSession {
     }
 
     fn config_option_changes(&self) -> Option<tokio::sync::watch::Receiver<u64>> {
-        Some(self.config_changes.subscribe())
+        (self.provider != "codex").then(|| self.config_changes.subscribe())
     }
 
     async fn config_options(&self) -> Result<Vec<Value>> {
         if self.provider == "codex" {
             return Ok(Vec::new());
         }
-        Ok(vec![json!({
-            "id": "effort", "name": "Effort", "category": "thought_level", "type": "select",
-            "currentValue": self.effort.lock().await.clone(),
-            "options": [{"value": "low", "name": "Low"}, {"value": "high", "name": "High"}]
-        })])
+        if self.change_on_read.swap(false, Ordering::SeqCst) {
+            *self.model.lock().await = Some("pi/default".into());
+            self.config_changes.send_modify(|n| *n += 1);
+        }
+        Ok(vec![
+            json!({"id":"engine", "category":"model"}),
+            json!({
+                "id": "effort", "name": "Effort", "category": "thought_level", "type": "select",
+                "currentValue": self.effort.lock().await.clone(),
+                "options": [{"value": "low", "name": "Low"}, {"value": "high", "name": "High"}]
+            }),
+        ])
     }
 
     async fn set_config_option(&self, id: &str, value: &Value) -> Result<()> {
@@ -200,6 +211,7 @@ impl DriverFactory for MockFactory {
     )> {
         let (tx, rx) = mpsc::unbounded_channel();
         let session = Arc::new(MockSession {
+            change_on_read: AtomicBool::new(opts.model.as_deref() == Some("change-on-read")),
             provider: provider_name.to_owned(),
             model: Mutex::new(
                 opts.model
@@ -223,7 +235,11 @@ async fn send_json(w: &mut tokio::io::DuplexStream, val: &Value) {
 }
 
 async fn read_json(r: &mut tokio::io::Lines<BufReader<tokio::io::DuplexStream>>) -> Value {
-    let line = r.next_line().await.unwrap().expect("unexpected EOF");
+    let line = tokio::time::timeout(std::time::Duration::from_secs(5), r.next_line())
+        .await
+        .expect("ACP message timed out")
+        .unwrap()
+        .expect("unexpected EOF");
     serde_json::from_str(&line).unwrap()
 }
 
@@ -451,12 +467,16 @@ async fn acp_server_full_protocol_permissions_and_handoff() {
     let config_opts = combo_resp["result"]["configOptions"]
         .as_array()
         .expect("configOptions array");
-    assert!(config_opts
-        .iter()
-        .any(|o| o["id"] == "provider" && o["currentValue"] == "claude"));
-    assert!(config_opts
-        .iter()
-        .any(|o| o["id"] == "model" && o["currentValue"] == "claude-opus-4-6"));
+    assert!(
+        config_opts
+            .iter()
+            .any(|o| o["id"] == "provider" && o["currentValue"] == "claude")
+    );
+    assert!(
+        config_opts
+            .iter()
+            .any(|o| o["id"] == "model" && o["currentValue"] == "claude-opus-4-6")
+    );
 
     // 6. session/cancel + session/close
     send_json(
@@ -479,11 +499,18 @@ async fn acp_server_full_protocol_permissions_and_handoff() {
     let (server_w, client_r) = tokio::io::duplex(64 * 1024);
     let mut config = Config::default();
     config.pi_compat.enabled = false;
-    config.defaults.ranking = vec![loomd_core::config::RankedProvider {
-        provider: "pi".into(),
-        model: None,
-        effort: None,
-    }];
+    config.defaults.ranking = vec![
+        loomd_core::config::RankedProvider {
+            provider: "codex".into(),
+            model: None,
+            effort: None,
+        },
+        loomd_core::config::RankedProvider {
+            provider: "pi".into(),
+            model: None,
+            effort: None,
+        },
+    ];
     let factory = Arc::new(MockFactory {
         approved,
         interrupted,
@@ -505,15 +532,28 @@ async fn acp_server_full_protocol_permissions_and_handoff() {
     send_json(&mut client_w, &json!({"jsonrpc":"2.0","id":30,"method":"session/new","params":{"cwd":"/tmp","mcpServers":[]}})).await;
     let created = read_json(&mut lines).await;
     let sid = created["result"]["sessionId"].as_str().unwrap();
-    assert!(
-        created["result"]["configOptions"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|option| option["id"] == "effort")
-    );
-    send_json(&mut client_w, &json!({"jsonrpc":"2.0","id":31,"method":"session/set_config_option","params":{"sessionId":sid,"configId":"effort","value":"high"}})).await;
+    let has_effort = |v: &Value| v.as_array().unwrap().iter().any(|o| o["id"] == "effort");
+    assert!(!has_effort(&created["result"]["configOptions"]));
+    send_json(&mut client_w, &json!({"jsonrpc":"2.0","id":40,"method":"session/prompt","params":{"sessionId":sid,"prompt":"failover"}})).await;
+    let (mut completed, mut replaced) = (false, false);
+    while !completed || !replaced {
+        let msg = read_json(&mut lines).await;
+        completed |= msg["id"] == 40;
+        if msg["params"]["update"]["sessionUpdate"] == "config_option_update" {
+            replaced |= has_effort(&msg["params"]["update"]["configOptions"]);
+        }
+    }
+    send_json(&mut client_w, &json!({"jsonrpc":"2.0","id":41,"method":"session/set_config_option","params":{"sessionId":sid,"configId":"engine","value":"bypass"}})).await;
     loop {
+        let msg = read_json(&mut lines).await;
+        if msg["id"] == 41 {
+            assert!(msg["error"].is_object());
+            break;
+        }
+    }
+    send_json(&mut client_w, &json!({"jsonrpc":"2.0","id":31,"method":"session/set_config_option","params":{"sessionId":sid,"configId":"effort","value":"high"}})).await;
+    let (mut result, mut notified) = (false, false);
+    while !result || !notified {
         let changed = read_json(&mut lines).await;
         if changed["id"] == 31 {
             assert!(
@@ -523,9 +563,67 @@ async fn acp_server_full_protocol_permissions_and_handoff() {
                     .iter()
                     .any(|option| option["id"] == "effort" && option["currentValue"] == "high")
             );
-            break;
+            result = true;
+        } else if let Some(options) = changed["params"]["update"]["configOptions"].as_array() {
+            notified |= options
+                .iter()
+                .any(|o| o["id"] == "effort" && o["currentValue"] == "high");
         }
     }
     drop(client_w);
+    server.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn change_during_new_snapshot_is_published_after_response_and_survives_load() {
+    let (mut w, sr) = tokio::io::duplex(65536);
+    let (sw, r) = tokio::io::duplex(65536);
+    let mut lines = BufReader::new(r).lines();
+    let mut cfg = Config::default();
+    cfg.pi_compat.enabled = false;
+    let server = tokio::spawn(serve_io(
+        sr,
+        sw,
+        cfg,
+        Arc::new(MockFactory {
+            approved: Default::default(),
+            interrupted: Default::default(),
+        }),
+        AcpServerOptions {
+            pinned_provider: Some("pi".into()),
+            default_model: Some("change-on-read".into()),
+            approval: ApprovalMode::Ask,
+            cwd: "/tmp".into(),
+            ephemeral: true,
+        },
+    ));
+    send_json(
+        &mut w,
+        &json!({"jsonrpc":"2.0","id":1,"method":"session/new","params":{"cwd":"/tmp"}}),
+    )
+    .await;
+    let created = read_json(&mut lines).await;
+    assert_eq!(created["id"], 1);
+    let model = |options: &Value| {
+        options
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|o| o["id"] == "model")
+            .unwrap()["currentValue"]
+            .clone()
+    };
+    assert_eq!(model(&created["result"]["configOptions"]), "change-on-read");
+    let update = read_json(&mut lines).await;
+    assert_eq!(
+        model(&update["params"]["update"]["configOptions"]),
+        "pi/default"
+    );
+    send_json(&mut w,&json!({"jsonrpc":"2.0","id":2,"method":"session/load","params":{"sessionId":created["result"]["sessionId"]}})).await;
+    assert_eq!(
+        model(&read_json(&mut lines).await["result"]["configOptions"]),
+        "pi/default"
+    );
+    drop(w);
     server.await.unwrap().unwrap();
 }
