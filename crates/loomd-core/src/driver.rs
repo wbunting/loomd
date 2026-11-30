@@ -121,6 +121,18 @@ pub trait DriverSession: Send + Sync + 'static {
         Ok(PromptDispatch::Sent)
     }
 
+    /// Wrapped drivers can register their enqueue/cancel ordering before outer hooks run.
+    fn prompt_epoch(&self) -> Option<tokio::sync::watch::Receiver<u64>> {
+        None
+    }
+    async fn dispatch_registered(
+        &self,
+        prompt: &str,
+        _registration: Option<tokio::sync::watch::Receiver<u64>>,
+    ) -> Result<PromptDispatch> {
+        self.dispatch_prompt(prompt).await
+    }
+
     /// Request interruption/cancellation of the currently running turn.
     async fn interrupt(&self) -> Result<()>;
 

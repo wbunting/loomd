@@ -581,8 +581,21 @@ impl DriverSession for AcpSession {
         Ok(())
     }
     async fn dispatch_prompt(&self, prompt: &str) -> Result<PromptDispatch> {
-        let mut cancelled = self.prompt_epoch.subscribe();
-        let epoch = *cancelled.borrow_and_update();
+        self.dispatch_registered(prompt, self.prompt_epoch()).await
+    }
+    fn prompt_epoch(&self) -> Option<tokio::sync::watch::Receiver<u64>> {
+        Some(self.prompt_epoch.subscribe())
+    }
+    async fn dispatch_registered(
+        &self,
+        prompt: &str,
+        registration: Option<tokio::sync::watch::Receiver<u64>>,
+    ) -> Result<PromptDispatch> {
+        let mut cancelled = registration.unwrap_or_else(|| self.prompt_epoch.subscribe());
+        if cancelled.has_changed().unwrap_or(true) {
+            return Ok(PromptDispatch::CancelledBeforeSend);
+        }
+        let epoch = *cancelled.borrow();
         let gate = tokio::select! {biased; _=cancelled.changed()=>return Ok(PromptDispatch::CancelledBeforeSend),g=self.config_gate.clone().lock_owned()=>g};
         let conflict = self
             .catalog

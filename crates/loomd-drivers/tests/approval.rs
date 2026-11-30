@@ -135,8 +135,10 @@ for line in sys.stdin:
 
 #[tokio::test]
 async fn cancelling_a_prompt_during_native_reconciliation_prevents_submission() {
-    use std::io::Write;
-    let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+    use tokio::io::AsyncWriteExt;
+    let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+        .await
+        .unwrap();
     let script = r#"
 import json,sys,socket
 restore=None; drift=False; cancelled=False
@@ -186,7 +188,7 @@ for line in sys.stdin:
         let pending=tokio::spawn({let session=session.clone();async move{session.send_prompt("must not be delivered").await}});
         while !matches!(events.recv().await.unwrap(),RuntimeEvent::TextDelta{text} if text=="restoring") {}
         session.interrupt().await.unwrap();pending.await.unwrap().unwrap();assert!(matches!(events.recv().await.unwrap(),RuntimeEvent::TurnCompleted{stop_reason:loomd_core::StopReason::Cancelled,..}));
-        listener.accept().unwrap().0.write_all(b"!").unwrap();
+        listener.accept().await.unwrap().0.write_all(b"!").await.unwrap();
         session.send_prompt("next").await.unwrap();assert!(matches!(events.recv().await.unwrap(),RuntimeEvent::TurnCompleted{stop_reason:loomd_core::StopReason::EndTurn,..}));session.close().await.unwrap();
     }).await.unwrap();
 }

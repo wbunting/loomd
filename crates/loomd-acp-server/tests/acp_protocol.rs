@@ -1184,8 +1184,108 @@ async fn switch_handoff_is_consumed_by_first_delivered_prompt_not_cancelled_prep
             usize::from(id == 5)
         );
     }
+    // Switch again: the stored transcript must not resurrect an unsent input.
+    send_json(
+        &mut w,
+        &json!({"id":7,"method":"session/set_mode","params":{"sessionId":sid,"modeId":"codex"}}),
+    )
+    .await;
+    loop {
+        let msg = read_json(&mut lines).await;
+        if msg["id"] == 7 {
+            assert!(msg["result"].is_object());
+            break;
+        }
+    }
+    send_json(&mut w,&json!({"id":8,"method":"session/prompt","params":{"sessionId":sid,"prompt":"check history"}})).await;
+    let mut body = String::new();
+    loop {
+        let msg = read_json(&mut lines).await;
+        if msg["id"] == 8 {
+            assert_eq!(msg["result"]["stopReason"], "end_turn");
+            break;
+        }
+        if let Some(t) = msg
+            .pointer("/params/update/content/text")
+            .and_then(Value::as_str)
+        {
+            body.push_str(t);
+        }
+    }
+    assert!(body.contains("previous conversation"));
+    assert!(!body.contains("cancel during prep"));
     drop(w);
     server.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn stopping_during_extension_hook_never_submits_the_cancelled_prompt() {
+    let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+        .await
+        .unwrap();
+    let dir = std::env::temp_dir().join(format!("loomd-hook-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir(&dir).unwrap();
+    let ext = dir.join("barrier.ts");
+    std::fs::write(&ext,r#"import net from 'node:net';
+export default function barrier(pi) { pi.on("before_agent_start",async (event)=>{ if(event.prompt==='never deliver') await new Promise((resolve,reject)=>{const s=net.connect(PORT,'127.0.0.1');s.once('data',()=>{s.end();resolve();});s.once('error',reject);}); }); }
+"#.replace("PORT",&listener.local_addr().unwrap().port().to_string())).unwrap();
+    let mut cfg = Config::default();
+    cfg.pi_compat.discover_pi_dir = false;
+    cfg.pi_compat.extra_extensions = vec![ext];
+    cfg.pi_compat.enabled_extensions = vec!["barrier".into()];
+    cfg.pi_compat.mcp_tool_bridge = false;
+    let script = r#"import json,sys
+for line in sys.stdin:
+    m=json.loads(line);method=m.get('method');result={}
+    if method=='initialize':result={'protocolVersion':1}
+    elif method=='session/new':result={'sessionId':'wrapped'}
+    elif method=='session/prompt':
+        assert 'never deliver' not in m['params']['prompt'][0]['text'];result={'stopReason':'end_turn'}
+    if 'id' in m: print(json.dumps({'id':m['id'],'result':result}),flush=True)
+"#;
+    cfg.providers.get_mut("agy").unwrap().command =
+        vec!["python3".into(), "-u".into(), "-c".into(), script.into()];
+    let (mut w, sr) = tokio::io::duplex(65536);
+    let (sw, r) = tokio::io::duplex(65536);
+    let mut lines = BufReader::new(r).lines();
+    let server = tokio::spawn(serve_io(
+        sr,
+        sw,
+        cfg,
+        Arc::new(loomd_drivers::DefaultDriverFactory::default()),
+        AcpServerOptions {
+            pinned_provider: Some("agy".into()),
+            default_model: None,
+            approval: ApprovalMode::Ask,
+            cwd: dir.clone(),
+            ephemeral: true,
+        },
+    ));
+    send_json(&mut w, &json!({"id":1,"method":"session/new","params":{}})).await;
+    let sid = read_json(&mut lines).await["result"]["sessionId"].clone();
+    send_json(&mut w,&json!({"id":2,"method":"session/prompt","params":{"sessionId":sid,"prompt":"never deliver"}})).await;
+    let (mut gate, _) = tokio::time::timeout(std::time::Duration::from_secs(5), listener.accept())
+        .await
+        .expect("bridge entered hook")
+        .unwrap();
+    send_json(
+        &mut w,
+        &json!({"method":"session/cancel","params":{"sessionId":sid}}),
+    )
+    .await;
+    assert_eq!(
+        read_json(&mut lines).await["result"]["stopReason"],
+        "cancelled"
+    );
+    gate.write_all(b"!").await.unwrap();
+    send_json(&mut w,&json!({"id":3,"method":"session/prompt","params":{"sessionId":sid,"prompt":"deliver this"}})).await;
+    assert_eq!(
+        read_json(&mut lines).await["result"]["stopReason"],
+        "end_turn"
+    );
+    drop(w);
+    server.await.unwrap().unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[tokio::test]

@@ -69,6 +69,7 @@ struct LiveAcpSession {
     events_rx: Arc<Mutex<mpsc::UnboundedReceiver<RuntimeEvent>>>,
     pending_handoff: Option<String>,
     dispatch_gate: Arc<Mutex<()>>,
+    cancel_preparation: tokio::sync::watch::Sender<u64>,
     bridge: Option<Arc<PiExtensionBridge>>,
     config_watcher: Option<tokio::task::JoinHandle<()>>,
 }
@@ -76,6 +77,8 @@ struct LiveAcpSession {
 impl LiveAcpSession {
     async fn shutdown(&mut self) -> Result<()> {
         self.closed = true;
+        self.cancel_preparation
+            .send_modify(|n| *n = n.wrapping_add(1));
         self.stop_preparing.send_replace(true);
         // Ranked drivers publish child retirement while closing. Teardown is not
         // a catalog change: stop observing it before the driver drops its child.
@@ -487,7 +490,12 @@ impl ServerState {
                 if let Some(sid) = params.get("sessionId").and_then(Value::as_str)
                     && let Some(sess) = self.sessions.lock().await.get(sid).cloned()
                 {
-                    let driver = Arc::clone(&sess.lock().await.driver);
+                    let driver = {
+                        let live = sess.lock().await;
+                        live.cancel_preparation
+                            .send_modify(|n| *n = n.wrapping_add(1));
+                        live.driver.clone()
+                    };
                     let _ = driver.interrupt().await;
                 }
             }
@@ -628,6 +636,7 @@ impl ServerState {
             driver,
             events_rx: Arc::new(Mutex::new(events_rx)),
             pending_handoff: None,
+            cancel_preparation: tokio::sync::watch::channel(0).0,
             dispatch_gate: Default::default(),
             bridge,
             config_watcher: None,
@@ -816,6 +825,7 @@ impl ServerState {
             driver,
             events_rx: Arc::new(Mutex::new(events_rx)),
             pending_handoff,
+            cancel_preparation: tokio::sync::watch::channel(0).0,
             dispatch_gate: Default::default(),
             bridge,
             config_watcher: None,
@@ -1223,6 +1233,9 @@ impl ServerState {
         guard.driver = new_driver;
         guard.events_rx = Arc::new(Mutex::new(new_rx));
         guard.pending_handoff = handoff;
+        guard
+            .cancel_preparation
+            .send_modify(|n| *n = n.wrapping_add(1));
         guard.dispatch_gate = Default::default();
         // Publish A before allowing the watcher to forward a newer buffered B.
         publish(&meta);
@@ -1255,8 +1268,16 @@ impl ServerState {
             None => prompt_text.clone(),
         };
 
-        let dispatch_gate = sess_arc.lock().await.dispatch_gate.clone();
-        let dispatch = dispatch_gate.lock().await;
+        let (dispatch_gate, mut cancel, registration) = {
+            let live = sess_arc.lock().await;
+            (
+                live.dispatch_gate.clone(),
+                live.cancel_preparation.subscribe(),
+                live.driver.prompt_epoch(),
+            )
+        };
+        let stopped = || self.send_result(id, &json!({"stopReason":"cancelled"}));
+        let dispatch = tokio::select! {biased;_=cancel.changed()=>{stopped();return;},gate=dispatch_gate.lock()=>gate};
         let (driver, events_rx, provider_name, model, pending_handoff, bridge) = {
             let guard = sess_arc.lock().await;
             if !Arc::ptr_eq(&guard.dispatch_gate, &dispatch_gate) {
@@ -1279,11 +1300,12 @@ impl ServerState {
 
         let mut final_body = expanded_prompt;
         let mut bridge_ctx = None;
-        if let Some(ref b) = bridge
-            && let Ok(res) = b.before_prompt(&final_body).await
-        {
-            final_body = res.prompt;
-            bridge_ctx = res.injected_context;
+        if let Some(ref b) = bridge {
+            let result = tokio::select! {biased;_=cancel.changed()=>{stopped();return;},res=b.before_prompt(&final_body)=>res};
+            if let Ok(res) = result {
+                final_body = res.prompt;
+                bridge_ctx = res.injected_context;
+            }
         }
 
         let mut sections = Vec::new();
@@ -1298,20 +1320,26 @@ impl ServerState {
         sections.push(final_body);
         let effective_prompt = sections.join("\n\n");
 
-        let _ = self.store.lock().await.append_message(
-            sid,
-            "user",
-            &prompt_text,
-            &provider_name,
-            model.as_deref(),
-        );
-
-        match driver.dispatch_prompt(&effective_prompt).await {
+        if cancel.has_changed().unwrap_or(true) {
+            stopped();
+            return;
+        }
+        match driver
+            .dispatch_registered(&effective_prompt, registration)
+            .await
+        {
             Ok(loomd_core::driver::PromptDispatch::Sent) => {
                 let mut guard = sess_arc.lock().await;
                 if Arc::ptr_eq(&guard.driver, &driver) {
                     guard.pending_handoff = None;
                 }
+                let _ = self.store.lock().await.append_message(
+                    sid,
+                    "user",
+                    &prompt_text,
+                    &provider_name,
+                    model.as_deref(),
+                );
             }
             Ok(loomd_core::driver::PromptDispatch::CancelledBeforeSend) => {
                 self.send_result(id, &json!({"stopReason":"cancelled"}));
