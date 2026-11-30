@@ -48,17 +48,17 @@ struct LiveAcpSession {
 }
 
 impl LiveAcpSession {
-    async fn shutdown(&mut self) {
+    async fn shutdown(&mut self) -> Result<()> {
         self.closed = true;
         // Ranked drivers publish child retirement while closing. Teardown is not
         // a catalog change: stop observing it before the driver drops its child.
         if let Some(task) = self.config_watcher.take() {
             task.abort();
         }
-        if let Some(bridge) = &self.bridge {
+        if let Some(bridge) = self.bridge.take() {
             bridge.shutdown().await;
         }
-        let _ = self.driver.close().await;
+        self.driver.close().await
     }
     async fn sync_model(&mut self, sid: &str, store: &Mutex<SessionStore>) -> Result<()> {
         let current = self.driver.current_model();
@@ -181,8 +181,10 @@ where
     // Close all active provider sessions cleanly on EOF.
     {
         let mut sessions = state.sessions.lock().await;
-        for (_, sess) in sessions.drain() {
-            sess.lock().await.shutdown().await;
+        for (sid, sess) in sessions.drain() {
+            if let Err(err) = sess.lock().await.shutdown().await {
+                tracing::warn!(%sid,%err,"provider shutdown failed on EOF");
+            }
         }
     }
     drop(state);
@@ -397,10 +399,23 @@ impl ServerState {
                 }
             }
             "session/close" => {
-                if let Some(sid) = params.get("sessionId").and_then(Value::as_str)
-                    && let Some(sess) = self.sessions.lock().await.remove(sid)
-                {
-                    sess.lock().await.shutdown().await;
+                if let Some(sid) = params.get("sessionId").and_then(Value::as_str) {
+                    let live = { self.sessions.lock().await.get(sid).cloned() };
+                    if let Some(live) = live {
+                        if let Err(err) = live.lock().await.shutdown().await {
+                            if let Some(id) = id {
+                                self.send_error(&id, -32000, err.to_string());
+                            }
+                            return;
+                        }
+                        let mut sessions = self.sessions.lock().await;
+                        if sessions
+                            .get(sid)
+                            .is_some_and(|current| Arc::ptr_eq(current, &live))
+                        {
+                            sessions.remove(sid);
+                        }
+                    }
                 }
                 if let Some(id) = id {
                     self.send_result(&id, &json!({}));
@@ -888,9 +903,9 @@ impl ServerState {
             .cloned()
             .ok_or_else(|| format!("session not found: {sid}"))?;
 
-        let writes = sess_arc.lock().await.config_writes.clone();
-        let _write = writes.lock().await;
         let guard = sess_arc.lock().await;
+        let writes = guard.config_writes.clone();
+        let revision = guard.config_revision;
         if guard.closed {
             return Err("session closed".into());
         }
@@ -919,7 +934,6 @@ impl ServerState {
             && resolved.model.is_none()
             && resolved.effort.is_none()
         {
-            let revision = guard.config_revision;
             drop(guard);
             return self
                 .publish_live_catalog(sid, &sess_arc, &original, revision, publish)
@@ -954,6 +968,8 @@ impl ServerState {
         let changes = new_driver.config_option_changes();
         let prepared = async {
             let (model, meta) = snapshot(new_driver.clone(), resolved.model.clone()).await?;
+            // A pending candidate must not delay policy changes to the active driver.
+            let _write = writes.lock().await;
             // Order with close/load and concurrent switches. Never install into a
             // detached session, or a session whose policy changed during discovery.
             let sessions = self.sessions.lock().await;
@@ -962,7 +978,11 @@ impl ServerState {
             }
             let mut guard = sess_arc.lock().await;
             drop(sessions);
-            if !Arc::ptr_eq(&guard.driver, &original) || guard.approval != approval {
+            if guard.closed
+                || guard.config_revision != revision
+                || !Arc::ptr_eq(&guard.driver, &original)
+                || guard.approval != approval
+            {
                 return Err("session changed during provider switch".to_owned());
             }
             // Keep the validated candidate private until the original stops.
@@ -1045,6 +1065,10 @@ impl ServerState {
 
         let (driver, events_rx, provider_name, model, pending_handoff, bridge) = {
             let mut guard = sess_arc.lock().await;
+            if guard.closed {
+                self.send_error(id, -32002, "session is closing");
+                return;
+            }
             (
                 Arc::clone(&guard.driver),
                 Arc::clone(&guard.events_rx),

@@ -1337,6 +1337,114 @@ async fn failed_catalog_discovery_does_not_create_session_records() {
 }
 
 #[tokio::test]
+async fn policy_downgrade_invalidates_candidate_while_discovery_is_blocked() {
+    let sync = Arc::new(SlowDiscovery::default());
+    let factory = Arc::new(MockFactory {
+        discovery: Some(sync.clone()),
+        ..Default::default()
+    });
+    let (mut w, sr) = tokio::io::duplex(65536);
+    let (sw, r) = tokio::io::duplex(65536);
+    let mut lines = BufReader::new(r).lines();
+    let mut cfg = Config::default();
+    cfg.pi_compat.enabled = false;
+    let server = tokio::spawn(serve_io(
+        sr,
+        sw,
+        cfg,
+        factory.clone(),
+        AcpServerOptions {
+            pinned_provider: Some("codex".into()),
+            default_model: None,
+            approval: ApprovalMode::Yolo,
+            cwd: std::env::temp_dir(),
+            ephemeral: true,
+        },
+    ));
+    send_json(&mut w, &json!({"id":1,"method":"session/new","params":{}})).await;
+    let sid = read_json(&mut lines).await["result"]["sessionId"].clone();
+    factory.approved.store(true, Ordering::SeqCst);
+    send_json(
+        &mut w,
+        &json!({"id":2,"method":"session/set_mode","params":{"sessionId":sid,"modeId":"claude"}}),
+    )
+    .await;
+    tokio::time::timeout(std::time::Duration::from_secs(5), sync.entered.notified())
+        .await
+        .unwrap();
+    send_json(&mut w,&json!({"id":3,"method":"session/set_config_option","params":{"sessionId":sid,"configId":"approval","value":"ask"}})).await;
+    let opts = read_json(&mut lines).await["result"]["configOptions"].clone();
+    assert!(
+        opts.as_array()
+            .unwrap()
+            .iter()
+            .any(|o| o["id"] == "approval" && o["currentValue"] == "ask")
+    );
+    assert!(!factory.approved.load(Ordering::SeqCst));
+    sync.release.notify_one();
+    let stale = read_json(&mut lines).await;
+    assert_eq!(stale["id"], 2);
+    assert!(stale["error"].is_object());
+    send_json(
+        &mut w,
+        &json!({"id":4,"method":"session/load","params":{"sessionId":sid}}),
+    )
+    .await;
+    assert_eq!(
+        read_json(&mut lines).await["result"]["modes"]["currentModeId"],
+        "codex"
+    );
+    drop(w);
+    server.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn failed_explicit_close_rejects_work_until_cleanup_is_retried() {
+    let (mut w, sr) = tokio::io::duplex(65536);
+    let (sw, r) = tokio::io::duplex(65536);
+    let mut lines = BufReader::new(r).lines();
+    let mut cfg = Config::default();
+    cfg.pi_compat.enabled = false;
+    cfg.defaults.ranking = vec![loomd_core::config::RankedProvider {
+        provider: "pi".into(),
+        model: Some("cannot-stop".into()),
+        effort: None,
+    }];
+    let server = tokio::spawn(serve_io(
+        sr,
+        sw,
+        cfg,
+        Arc::new(MockFactory::default()),
+        AcpServerOptions {
+            pinned_provider: Some("auto".into()),
+            default_model: None,
+            approval: ApprovalMode::Ask,
+            cwd: std::env::temp_dir(),
+            ephemeral: true,
+        },
+    ));
+    send_json(&mut w, &json!({"id":1,"method":"session/new","params":{}})).await;
+    let sid = read_json(&mut lines).await["result"]["sessionId"].clone();
+    for (id, method) in [
+        (2, "session/close"),
+        (3, "session/load"),
+        (4, "session/prompt"),
+        (5, "session/close"),
+    ] {
+        send_json(&mut w,&json!({"id":id,"method":method,"params":{"sessionId":sid,"prompt":"not while closing"}})).await;
+        let response = read_json(&mut lines).await;
+        assert_eq!(response["id"], id);
+        if id == 5 {
+            assert!(response["result"].is_object());
+        } else {
+            assert!(response["error"].is_object(), "{response}");
+        }
+    }
+    drop(w);
+    server.await.unwrap().unwrap();
+}
+
+#[tokio::test]
 async fn blocked_setter_and_same_provider_discovery_allow_cancel_and_close() {
     for same_provider in [false, true] {
         let sync = Arc::new(SlowDiscovery::default());
