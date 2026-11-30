@@ -198,6 +198,7 @@ impl DriverSession for MockSession {
 }
 
 struct MockFactory {
+    fallback_on_next_setter_resume: AtomicBool,
     approved: Arc<AtomicBool>,
     interrupted: Arc<AtomicBool>,
 }
@@ -223,8 +224,17 @@ impl DriverFactory for MockFactory {
             change_on_read: AtomicBool::new(opts.model.as_deref() == Some("change-on-read")),
             provider: provider_name.to_owned(),
             model: Mutex::new(
-                opts.model
-                    .or_else(|| Some(format!("{provider_name}/default"))),
+                if opts.resume_native_id.is_some()
+                    && opts.model.as_deref() == Some("via-setter")
+                    && self
+                        .fallback_on_next_setter_resume
+                        .swap(false, Ordering::SeqCst)
+                {
+                    Some("resumed-fallback".into())
+                } else {
+                    opts.model
+                        .or_else(|| Some(format!("{provider_name}/default")))
+                },
             ),
             effort: Mutex::new("low".into()),
             events_tx: tx,
@@ -260,6 +270,7 @@ async fn acp_server_full_protocol_permissions_and_handoff() {
     let approved = Arc::new(AtomicBool::new(false));
     let interrupted = Arc::new(AtomicBool::new(false));
     let factory: Arc<dyn DriverFactory> = Arc::new(MockFactory {
+        fallback_on_next_setter_resume: Default::default(),
         approved: Arc::clone(&approved),
         interrupted: Arc::clone(&interrupted),
     });
@@ -521,6 +532,7 @@ async fn acp_server_full_protocol_permissions_and_handoff() {
         },
     ];
     let factory = Arc::new(MockFactory {
+        fallback_on_next_setter_resume: Default::default(),
         approved,
         interrupted,
     });
@@ -595,6 +607,7 @@ async fn change_during_new_snapshot_is_published_after_response_and_survives_loa
         sw,
         cfg,
         Arc::new(MockFactory {
+            fallback_on_next_setter_resume: AtomicBool::new(true),
             approved: Default::default(),
             interrupted: Default::default(),
         }),
@@ -637,7 +650,11 @@ async fn change_during_new_snapshot_is_published_after_response_and_survives_loa
     let sid = &created["result"]["sessionId"];
     send_json(&mut w,&json!({"jsonrpc":"2.0","id":3,"method":"session/prompt","params":{"sessionId":sid,"prompt":"hello"}})).await;
     while read_json(&mut lines).await["id"] != 3 {}
-    for (id, expected) in [(4, "pi/default"), (8, "via-setter")] {
+    for (id, expected) in [
+        (4, "pi/default"),
+        (8, "resumed-fallback"),
+        (10, "resumed-fallback"),
+    ] {
         send_json(
             &mut w,
             &json!({"jsonrpc":"2.0","id":id,"method":"session/close","params":{"sessionId":sid}}),

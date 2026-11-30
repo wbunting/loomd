@@ -542,7 +542,25 @@ impl ServerState {
         };
 
         let changes = driver.config_option_changes();
-        let active_model = driver.current_model().or(record.model);
+        let resumed_model = driver.current_model();
+        // A resumed provider may no longer support the stored selection. Save what
+        // it actually selected before acknowledging load, even for an idle session.
+        if resumed_model.is_some()
+            && resumed_model != record.model
+            && let Err(err) = self
+                .store
+                .lock()
+                .await
+                .set_session_model(sid, resumed_model.as_deref())
+        {
+            if let Some(b) = &bridge {
+                b.shutdown().await;
+            }
+            let _ = driver.close().await;
+            self.send_error(id, -32000, err.to_string());
+            return;
+        }
+        let active_model = resumed_model.or(record.model);
         let models = driver.list_models().await.unwrap_or_default();
         let meta = Self::build_session_metadata(
             &self.config,

@@ -828,6 +828,8 @@ async fn handle_acp_notification(
         .unwrap_or_default();
 
     match kind {
+        // Already applied to the latest snapshot and delivered via the watch channel.
+        "config_option_update" => {}
         "agent_message_chunk" => {
             if let Some(text) = update.pointer("/content/text").and_then(Value::as_str)
                 && !text.is_empty()
@@ -1283,6 +1285,8 @@ for line in sys.stdin:
         print(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"protocolVersion": 1, "agentCapabilities": {}}}), flush=True)
     elif method == "session/new":
         print(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"sessionId": "acp-1"}}), flush=True)
+        for n in range(3):
+            print(json.dumps({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"acp-1","update":{"sessionUpdate":"config_option_update","configOptions":[{"id":"effort","currentValue":str(n)}]}}}),flush=True)
         print(json.dumps({
             "jsonrpc": "2.0",
             "method": "session/update",
@@ -1348,7 +1352,7 @@ for line in sys.stdin:
             None,
             None,
         );
-        let (session, _rx) = AcpDriver.start_session(&cfg, opts).await.unwrap();
+        let (session, mut events) = AcpDriver.start_session(&cfg, opts).await.unwrap();
 
         // Wait briefly for the async config_option_update notification to be processed.
         let mut models = Vec::new();
@@ -1362,7 +1366,13 @@ for line in sys.stdin:
         assert_eq!(models.len(), 2);
         assert_eq!(session.current_model().as_deref(), Some("model-a"));
 
+        // The model RPC reply is a barrier: all preceding idle notifications
+        // have finished dispatch, not just their snapshot writes.
+        assert_eq!(session.config_options().await.unwrap()[0]["id"], "model");
         session.set_model("model-b").await.unwrap();
+        while let Ok(event) = events.try_recv() {
+            assert!(!matches!(event, RuntimeEvent::ProviderExtension { .. }));
+        }
         assert_eq!(session.current_model().as_deref(), Some("model-b"));
         session
             .set_config_option("preset", &json!("model-a"))
