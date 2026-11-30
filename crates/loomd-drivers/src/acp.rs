@@ -688,17 +688,22 @@ impl DriverSession for AcpSession {
         }
         let epoch = *cancelled.borrow();
         let gate = tokio::select! {biased; _=cancelled.changed()=>return Ok(PromptDispatch::CancelledBeforeSend),g=self.config_gate.clone().lock_owned()=>g};
-        let conflict = self
-            .catalog
-            .read()
-            .unwrap()
-            .approval_conflicts(*self.approval_mode.read().unwrap());
+        // Native approval writes and unsolicited catalog updates can also move
+        // the model. Repair against the committed policy before final enqueue.
+        let conflict = {
+            let catalog = self.catalog.read().unwrap();
+            catalog.approval_conflicts(*self.approval_mode.read().unwrap())
+                || self
+                    .pinned_model
+                    .as_ref()
+                    .is_some_and(|pin| catalog.current_model.as_ref() != Some(pin))
+        };
         let _gate = if conflict {
             // Once a restoration RPC is on the wire it must keep the config gate
             // until its reply, even if the waiting turn has already been stopped.
             let session = self.weak.upgrade().expect("live ACP session");
             let restore =
-                tokio::spawn(async move { session.reconcile_approval().await.map(|()| gate) });
+                tokio::spawn(async move { session.reconcile_option_write().await.map(|()| gate) });
             tokio::select! {biased;_=cancelled.changed()=>return Ok(PromptDispatch::CancelledBeforeSend),res=restore=>res.map_err(|e|CoreError::Config(e.to_string()))??}
         } else {
             gate

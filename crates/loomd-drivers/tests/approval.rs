@@ -194,8 +194,8 @@ for line in sys.stdin:
 }
 
 const DEPENDENT_OPTIONS: &str = r#"import json,sys
-model='A';preset='default';effort='low';mode=sys.argv[1] if len(sys.argv)>1 else 'compatible'
-def options():return [{'id':'engine','category':'model','currentValue':model,'options':[{'value':v,'name':v} for v in ['A','B']]},{'id':'preset','currentValue':preset,'options':[{'value':v} for v in ['default','dependent','refuse']]},{'id':'thought_level','currentValue':effort,'options':[{'value':v} for v in ['low','high']]}]
+model='A';preset='default';effort='low';policy='ask';mode=sys.argv[1] if len(sys.argv)>1 else 'compatible'
+def options():return [{'id':'engine','category':'model','currentValue':model,'options':[{'value':v,'name':v} for v in ['A','B']]},{'id':'preset','currentValue':preset,'options':[{'value':v} for v in ['default','dependent','refuse']]},{'id':'thought_level','currentValue':effort,'options':[{'value':v} for v in ['low','high']]},{'id':'approval','currentValue':policy,'options':[{'value':v} for v in ['ask','auto-edit','yolo','plan']]}]
 def emit(m):print(json.dumps(m),flush=True)
 for line in sys.stdin:
     m=json.loads(line);method=m.get('method');p=m.get('params',{});res={}
@@ -203,13 +203,16 @@ for line in sys.stdin:
     elif method=='session/new':res={'sessionId':'wrapped','configOptions':options()}
     elif method=='session/set_config_option':
         if p['configId']=='preset':preset=p['value'];model='B'
+        elif p['configId']=='approval':
+            policy=p['value']
+            if policy=='plan':model='B'
         elif p['configId']=='thought_level':effort=p['value'];model='B'
         elif p['configId']=='engine' and preset!='refuse':
             model=p['value']
             if mode=='incompatible':effort='low'
         res={'configOptions':options()}
     elif method=='session/prompt':
-        emit({'method':'session/update','params':{'sessionId':'wrapped','update':{'sessionUpdate':'agent_message_chunk','content':{'type':'text','text':mode+':'+model+'/'+effort}}}});res={'stopReason':'end_turn'}
+        emit({'method':'session/update','params':{'sessionId':'wrapped','update':{'sessionUpdate':'agent_message_chunk','content':{'type':'text','text':mode+':'+model+'/'+effort+'/'+policy}}}});res={'stopReason':'end_turn'}
     if 'id' in m:emit({'id':m['id'],'result':res})
 "#;
 
@@ -273,9 +276,9 @@ async fn wrapped_preset_changes_direct_model_but_cannot_override_ranked_pin() {
             assert_eq!(
                 prompt_report(&*session, &mut events).await,
                 if ranked {
-                    "compatible:A/low"
+                    "compatible:A/low/ask"
                 } else {
-                    "compatible:B/low"
+                    "compatible:B/low/ask"
                 }
             );
             session
@@ -285,9 +288,18 @@ async fn wrapped_preset_changes_direct_model_but_cannot_override_ranked_pin() {
             assert_eq!(
                 prompt_report(&*session, &mut events).await,
                 if ranked {
-                    "compatible:A/high"
+                    "compatible:A/high/ask"
                 } else {
-                    "compatible:B/high"
+                    "compatible:B/high/ask"
+                }
+            );
+            session.set_approval_mode(ApprovalMode::Plan).await.unwrap();
+            assert_eq!(
+                prompt_report(&*session, &mut events).await,
+                if ranked {
+                    "compatible:A/high/plan"
+                } else {
+                    "compatible:B/high/plan"
                 }
             );
             if ranked {
@@ -354,7 +366,7 @@ async fn ranked_startup_skips_incompatible_model_effort_pair() {
         .unwrap();
         assert_eq!(
             prompt_report(&*started.driver, &mut started.events).await,
-            "compatible:A/high"
+            "compatible:A/high/ask"
         );
         started.driver.close().await.unwrap();
     })
