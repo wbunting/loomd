@@ -257,10 +257,8 @@ impl ProviderDriver for PiRpcDriver {
                             let output_t = u.get("output").and_then(Value::as_u64);
                             let cache_read = u.get("cacheRead").and_then(Value::as_u64);
                             let cache_write = u.get("cacheWrite").and_then(Value::as_u64);
-                            let total_ctx = u
-                                .get("totalTokens")
-                                .and_then(Value::as_u64)
-                                .or_else(|| {
+                            let total_ctx =
+                                u.get("totalTokens").and_then(Value::as_u64).or_else(|| {
                                     Some(
                                         input_t.unwrap_or(0)
                                             + cache_read.unwrap_or(0)
@@ -369,7 +367,10 @@ impl ProviderDriver for PiRpcDriver {
                 }
                 *session.current_model.write().await = Some(provider_prefix);
             }
-            if let Some(cw) = state.pointer("/model/contextWindow").and_then(Value::as_u64) {
+            if let Some(cw) = state
+                .pointer("/model/contextWindow")
+                .and_then(Value::as_u64)
+            {
                 *session.context_window.write().await = Some(cw);
             }
             if let Some(level_str) = state.get("thinkingLevel").and_then(Value::as_str)
@@ -590,6 +591,9 @@ impl DriverSession for PiRpcSession {
                 message: "Pi did not confirm requested effort".into(),
             });
         }
+        *self.thinking_level.write().await = state["thinkingLevel"]
+            .as_str()
+            .and_then(|level| level.parse().ok());
         Ok(())
     }
 

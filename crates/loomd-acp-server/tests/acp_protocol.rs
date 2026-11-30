@@ -20,6 +20,7 @@ struct MockSession {
     events_tx: mpsc::UnboundedSender<RuntimeEvent>,
     approved: Arc<AtomicBool>,
     interrupted: Arc<AtomicBool>,
+    config_changes: tokio::sync::watch::Sender<u64>,
 }
 
 #[async_trait]
@@ -134,7 +135,14 @@ impl DriverSession for MockSession {
         Ok(())
     }
 
+    fn config_option_changes(&self) -> Option<tokio::sync::watch::Receiver<u64>> {
+        Some(self.config_changes.subscribe())
+    }
+
     async fn config_options(&self) -> Result<Vec<Value>> {
+        if self.provider == "codex" {
+            return Ok(Vec::new());
+        }
         Ok(vec![json!({
             "id": "effort", "name": "Effort", "category": "thought_level", "type": "select",
             "currentValue": self.effort.lock().await.clone(),
@@ -145,6 +153,8 @@ impl DriverSession for MockSession {
     async fn set_config_option(&self, id: &str, value: &Value) -> Result<()> {
         assert_eq!(id, "effort");
         *self.effort.lock().await = value.as_str().unwrap().to_owned();
+        self.config_changes
+            .send_modify(|generation| *generation += 1);
         Ok(())
     }
 
@@ -190,6 +200,7 @@ impl DriverFactory for MockFactory {
             events_tx: tx,
             approved: Arc::clone(&self.approved),
             interrupted: Arc::clone(&self.interrupted),
+            config_changes: tokio::sync::watch::channel(0u64).0,
         });
         Ok((session, rx))
     }
@@ -269,7 +280,23 @@ async fn acp_server_full_protocol_permissions_and_handoff() {
         }),
     )
     .await;
-    let changed = read_json(&mut lines).await;
+    let mut changed = Value::Null;
+    let mut pushed = false;
+    while changed.is_null() || !pushed {
+        let message = read_json(&mut lines).await;
+        if message["id"] == 20 {
+            changed = message;
+        } else if message["params"]["update"]["sessionUpdate"] == "config_option_update" {
+            pushed = true;
+            assert!(
+                message["params"]["update"]["configOptions"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|option| option["id"] == "effort" && option["currentValue"] == "high")
+            );
+        }
+    }
     assert_eq!(changed["id"], 20);
     let effort = changed["result"]["configOptions"]
         .as_array()
@@ -323,6 +350,7 @@ async fn acp_server_full_protocol_permissions_and_handoff() {
     )
     .await;
     let mut saw_mode_update = false;
+    let mut saw_config_update = false;
     loop {
         let msg = read_json(&mut lines).await;
         if msg.get("method").and_then(Value::as_str) == Some("session/update")
@@ -330,11 +358,21 @@ async fn acp_server_full_protocol_permissions_and_handoff() {
         {
             assert_eq!(msg["params"]["update"]["currentModeId"], "codex");
             saw_mode_update = true;
+        } else if msg["params"]["update"]["sessionUpdate"] == "config_option_update" {
+            saw_config_update = true;
+            assert!(
+                !msg["params"]["update"]["configOptions"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|option| option["id"] == "effort")
+            );
         } else if msg.get("id") == Some(&json!(4)) {
             break;
         }
     }
     assert!(saw_mode_update);
+    assert!(saw_config_update);
 
     // 5. Next prompt on codex receives <loomd_handoff> with prior transcript!
     send_json(
@@ -371,6 +409,60 @@ async fn acp_server_full_protocol_permissions_and_handoff() {
     let closed = read_json(&mut lines).await;
     assert_eq!(closed["id"], 6);
 
+    drop(client_w);
+    server.await.unwrap().unwrap();
+
+    let (mut client_w, server_r) = tokio::io::duplex(64 * 1024);
+    let (server_w, client_r) = tokio::io::duplex(64 * 1024);
+    let mut config = Config::default();
+    config.pi_compat.enabled = false;
+    config.defaults.ranking = vec![loomd_core::config::RankedProvider {
+        provider: "pi".into(),
+        model: None,
+        effort: None,
+    }];
+    let factory = Arc::new(MockFactory {
+        approved,
+        interrupted,
+    });
+    let server = tokio::spawn(serve_io(
+        server_r,
+        server_w,
+        config,
+        factory,
+        AcpServerOptions {
+            pinned_provider: Some("auto".into()),
+            default_model: None,
+            approval: ApprovalMode::Ask,
+            cwd: PathBuf::from("/tmp"),
+            ephemeral: true,
+        },
+    ));
+    let mut lines = BufReader::new(client_r).lines();
+    send_json(&mut client_w, &json!({"jsonrpc":"2.0","id":30,"method":"session/new","params":{"cwd":"/tmp","mcpServers":[]}})).await;
+    let created = read_json(&mut lines).await;
+    let sid = created["result"]["sessionId"].as_str().unwrap();
+    assert!(
+        created["result"]["configOptions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|option| option["id"] == "effort")
+    );
+    send_json(&mut client_w, &json!({"jsonrpc":"2.0","id":31,"method":"session/set_config_option","params":{"sessionId":sid,"configId":"effort","value":"high"}})).await;
+    loop {
+        let changed = read_json(&mut lines).await;
+        if changed["id"] == 31 {
+            assert!(
+                changed["result"]["configOptions"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|option| option["id"] == "effort" && option["currentValue"] == "high")
+            );
+            break;
+        }
+    }
     drop(client_w);
     server.await.unwrap().unwrap();
 }

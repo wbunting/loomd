@@ -131,6 +131,10 @@ pub trait DriverSession: Send + Sync {
     /// Switch the model inside the current session, if supported.
     async fn set_model(&self, model: &str) -> Result<()>;
 
+    fn config_option_changes(&self) -> Option<tokio::sync::watch::Receiver<u64>> {
+        None
+    }
+
     /// Non-model ACP options supported by the active wrapped session.
     async fn config_options(&self) -> Result<Vec<serde_json::Value>> {
         Ok(Vec::new())

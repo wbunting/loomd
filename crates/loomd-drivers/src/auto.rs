@@ -218,6 +218,18 @@ impl DriverSession for AutoSession {
     async fn list_models(&self) -> Result<Vec<ModelInfo>> {
         self.child()?.list_models().await
     }
+    fn config_option_changes(&self) -> Option<watch::Receiver<u64>> {
+        self.child().ok()?.config_option_changes()
+    }
+    async fn config_options(&self) -> Result<Vec<serde_json::Value>> {
+        self.child()?.config_options().await
+    }
+    async fn set_config_option(&self, id: &str, value: &serde_json::Value) -> Result<()> {
+        if id == "model" {
+            return Err(error("auto models are selected by defaults.ranking"));
+        }
+        self.child()?.set_config_option(id, value).await
+    }
     fn current_thinking_level(&self) -> Option<ThinkingLevel> {
         self.child().ok().and_then(|c| c.current_thinking_level())
     }

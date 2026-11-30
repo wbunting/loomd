@@ -37,6 +37,7 @@ pub struct AcpSession {
     available_models: Arc<RwLock<Vec<ModelInfo>>>,
     model_config_id: Arc<RwLock<Option<String>>>,
     config_options: Arc<RwLock<Vec<Value>>>,
+    config_changes: tokio::sync::watch::Sender<u64>,
     thinking_level: RwLock<Option<ThinkingLevel>>,
     thinking_config_id: RwLock<Option<String>>,
     available_thinking: RwLock<Vec<ThinkingLevel>>,
@@ -134,6 +135,7 @@ impl ProviderDriver for AcpDriver {
         let available_models = Arc::new(RwLock::new(Vec::new()));
         let model_config_id = Arc::new(RwLock::new(None));
         let config_options = Arc::new(RwLock::new(Vec::new()));
+        let (config_changes, _) = tokio::sync::watch::channel(0u64);
 
         let reader_rpc = Arc::clone(&pending_rpc);
         let reader_approvals = Arc::clone(&pending_approvals);
@@ -141,6 +143,7 @@ impl ProviderDriver for AcpDriver {
         let reader_models = Arc::clone(&available_models);
         let reader_model_cfg_id = Arc::clone(&model_config_id);
         let reader_config_options = Arc::clone(&config_options);
+        let reader_config_changes = config_changes.clone();
         let reader_events = events_tx.clone();
         let reader_stdin = spawned.stdin_tx.clone();
         let reader_provider = opts.provider_name.clone();
@@ -164,6 +167,15 @@ impl ProviderDriver for AcpDriver {
                     .and_then(Value::as_array)
                 {
                     *reader_config_options.write().await = options.clone();
+                    let snapshot = json!({ "configOptions": options });
+                    let (current, model_id, models) = extract_acp_models(&snapshot);
+                    *reader_model.write().await = current;
+                    *reader_models.write().await = models;
+                    *reader_model_cfg_id.write().await = model_id;
+                    if msg.get("method").and_then(Value::as_str) == Some("session/update") {
+                        reader_config_changes
+                            .send_modify(|generation| *generation = generation.wrapping_add(1));
+                    }
                 }
 
                 let has_method = msg.get("method").and_then(Value::as_str).is_some();
@@ -243,6 +255,7 @@ impl ProviderDriver for AcpDriver {
             available_models,
             model_config_id,
             config_options,
+            config_changes,
             thinking_level: RwLock::new(
                 opts.effort
                     .as_deref()
@@ -610,6 +623,10 @@ impl DriverSession for AcpSession {
             *self.current_model.write().await = Some(model.to_owned());
         }
         Ok(())
+    }
+
+    fn config_option_changes(&self) -> Option<tokio::sync::watch::Receiver<u64>> {
+        Some(self.config_changes.subscribe())
     }
 
     async fn config_options(&self) -> Result<Vec<Value>> {
@@ -1075,7 +1092,10 @@ fn extract_acp_thinking(
     {
         for opt in opts {
             let id = opt.get("id").and_then(Value::as_str).unwrap_or_default();
-            let category = opt.get("category").and_then(Value::as_str).unwrap_or_default();
+            let category = opt
+                .get("category")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
             let is_thinking = matches!(
                 category,
                 "thought_level" | "thinking" | "reasoning_effort" | "effort"
@@ -1292,6 +1312,15 @@ for line in sys.stdin:
 
         session.set_model("model-b").await.unwrap();
         assert_eq!(session.current_model().as_deref(), Some("model-b"));
+        session
+            .set_config_option("preset", &json!("model-a"))
+            .await
+            .unwrap();
+        assert_eq!(session.current_model().as_deref(), Some("model-a"));
+        assert_eq!(
+            session.config_options().await.unwrap()[0]["currentValue"],
+            "model-a"
+        );
         let _ = session.close().await;
     }
 }

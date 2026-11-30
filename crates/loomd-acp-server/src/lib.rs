@@ -39,6 +39,15 @@ struct LiveAcpSession {
     events_rx: Arc<Mutex<mpsc::UnboundedReceiver<RuntimeEvent>>>,
     pending_handoff: Option<String>,
     bridge: Option<Arc<PiExtensionBridge>>,
+    config_watcher: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl Drop for LiveAcpSession {
+    fn drop(&mut self) {
+        if let Some(task) = self.config_watcher.take() {
+            task.abort();
+        }
+    }
 }
 
 /// Run the ACP JSON-RPC 2.0 server reading from `stdin` and writing to `stdout`.
@@ -214,6 +223,46 @@ impl ServerState {
         rx.await.ok()
     }
 
+    fn watch_config(
+        &self,
+        sid: &str,
+        session: &Arc<Mutex<LiveAcpSession>>,
+        driver: &Arc<dyn DriverSession>,
+    ) -> Option<tokio::task::JoinHandle<()>> {
+        let mut changes = driver.config_option_changes()?;
+        let session = Arc::downgrade(session);
+        let config = self.config.clone();
+        let sender = self.out_tx.clone();
+        let sid = sid.to_owned();
+        let driver = driver.clone();
+        Some(tokio::spawn(async move {
+            while changes.changed().await.is_ok() {
+                let Some(session) = session.upgrade() else {
+                    break;
+                };
+                let guard = session.lock().await;
+                if !Arc::ptr_eq(&guard.driver, &driver) {
+                    break;
+                }
+                let models = driver.list_models().await.unwrap_or_default();
+                let metadata = Self::build_session_metadata(
+                    &config,
+                    &sid,
+                    &guard.provider_name,
+                    driver.current_model().as_deref(),
+                    guard.approval,
+                    &models,
+                    driver.config_options().await.unwrap_or_default(),
+                );
+                let _ = sender.send(json!({ "jsonrpc": "2.0", "method": "session/update",
+                    "params": { "sessionId": sid, "update": {
+                        "sessionUpdate": "config_option_update", "configOptions": metadata["configOptions"]
+                    }}
+                }).to_string());
+            }
+        }))
+    }
+
     async fn handle_message(&self, id: Option<Value>, method: &str, params: Value) {
         match method {
             "initialize" => {
@@ -387,7 +436,8 @@ impl ServerState {
         };
 
         let models = driver.list_models().await.unwrap_or_default();
-        let response = self.build_session_metadata(
+        let response = Self::build_session_metadata(
+            &self.config,
             &record.id,
             &requested_provider,
             active_model.as_deref(),
@@ -405,7 +455,11 @@ impl ServerState {
             events_rx: Arc::new(Mutex::new(events_rx)),
             pending_handoff: None,
             bridge,
+            config_watcher: None,
         }));
+        let mut guard = live.lock().await;
+        guard.config_watcher = self.watch_config(&record.id, &live, &guard.driver);
+        drop(guard);
         self.sessions.lock().await.insert(record.id, live);
 
         self.send_result(id, &response);
@@ -420,7 +474,8 @@ impl ServerState {
         if let Some(existing) = self.sessions.lock().await.get(sid).cloned() {
             let guard = existing.lock().await;
             let models = guard.driver.list_models().await.unwrap_or_default();
-            let meta = self.build_session_metadata(
+            let meta = Self::build_session_metadata(
+                &self.config,
                 sid,
                 &guard.provider_name,
                 guard.model.as_deref(),
@@ -471,7 +526,8 @@ impl ServerState {
 
         let active_model = driver.current_model().or(record.model);
         let models = driver.list_models().await.unwrap_or_default();
-        let meta = self.build_session_metadata(
+        let meta = Self::build_session_metadata(
+            &self.config,
             &record.id,
             &record.provider,
             active_model.as_deref(),
@@ -501,7 +557,11 @@ impl ServerState {
             events_rx: Arc::new(Mutex::new(events_rx)),
             pending_handoff,
             bridge,
+            config_watcher: None,
         }));
+        let mut guard = live.lock().await;
+        guard.config_watcher = self.watch_config(&record.id, &live, &guard.driver);
+        drop(guard);
         self.sessions.lock().await.insert(record.id, live);
 
         self.send_result(id, &meta);
@@ -527,6 +587,21 @@ impl ServerState {
                 "currentModeId": mode_id
             }),
         );
+        let session = self.sessions.lock().await.get(sid).cloned();
+        if let Some(session) = session {
+            let guard = session.lock().await;
+            let models = guard.driver.list_models().await.unwrap_or_default();
+            let meta = Self::build_session_metadata(
+                &self.config,
+                sid,
+                &guard.provider_name,
+                guard.driver.current_model().as_deref(),
+                guard.approval,
+                &models,
+                guard.driver.config_options().await.unwrap_or_default(),
+            );
+            self.send_session_update(sid, &json!({ "sessionUpdate": "config_option_update", "configOptions": meta["configOptions"] }));
+        }
         self.send_result(id, &json!({}));
     }
 
@@ -592,9 +667,11 @@ impl ServerState {
             }
         }
 
-        let guard = sess_arc.lock().await;
+        let mut guard = sess_arc.lock().await;
+        guard.model = guard.driver.current_model();
         let models = guard.driver.list_models().await.unwrap_or_default();
-        let meta = self.build_session_metadata(
+        let meta = Self::build_session_metadata(
+            &self.config,
             sid,
             &guard.provider_name,
             guard.model.as_deref(),
@@ -673,6 +750,10 @@ impl ServerState {
         guard.events_rx = Arc::new(Mutex::new(new_rx));
         guard.pending_handoff = handoff;
         guard.bridge = new_bridge;
+        if let Some(task) = guard.config_watcher.take() {
+            task.abort();
+        }
+        guard.config_watcher = self.watch_config(sid, &sess_arc, &guard.driver);
         Ok(())
     }
 
@@ -970,7 +1051,7 @@ impl ServerState {
     }
 
     fn build_session_metadata(
-        &self,
+        config: &Config,
         session_id: &str,
         current_provider: &str,
         current_model: Option<&str>,
@@ -978,8 +1059,7 @@ impl ServerState {
         models: &[loomd_core::ModelInfo],
         wrapped_options: Vec<Value>,
     ) -> Value {
-        let mut available_modes: Vec<Value> = self
-            .config
+        let mut available_modes: Vec<Value> = config
             .providers
             .iter()
             .filter(|(_, p)| p.is_enabled())
@@ -992,8 +1072,7 @@ impl ServerState {
             })
             .collect();
 
-        let mut provider_options: Vec<Value> = self
-            .config
+        let mut provider_options: Vec<Value> = config
             .providers
             .iter()
             .filter(|(_, p)| p.is_enabled())
@@ -1006,7 +1085,7 @@ impl ServerState {
             })
             .collect();
 
-        if !self.config.defaults.ranking.is_empty() {
+        if !config.defaults.ranking.is_empty() {
             available_modes.push(json!({"id":"auto","name":"Auto (ranked)"}));
             provider_options.push(json!({"value":"auto","name":"Auto (ranked)"}));
         }
