@@ -50,6 +50,16 @@ struct Catalog {
 }
 
 impl Catalog {
+    fn supports_native_approval(&self) -> bool {
+        self.options.iter().any(|option| {
+            option["id"] == "approval"
+                && option["options"].as_array().is_some_and(|values| {
+                    ["ask", "auto-edit", "yolo", "plan"]
+                        .iter()
+                        .all(|mode| values.iter().any(|v| v["value"] == *mode))
+                })
+        })
+    }
     fn apply(&mut self, payload: &Value) {
         if let Some(options) = payload["configOptions"].as_array() {
             self.options.clone_from(options);
@@ -81,7 +91,6 @@ impl Catalog {
 pub struct AcpSession {
     provider_name: String,
     approval_mode: Arc<RwLock<ApprovalMode>>,
-    approval_config_id: RwLock<Option<String>>,
     session_id: RwLock<Option<String>>,
     catalog: Arc<std::sync::RwLock<Catalog>>,
     config_changes: tokio::sync::watch::Sender<u64>,
@@ -296,7 +305,6 @@ impl ProviderDriver for AcpDriver {
         let session = Arc::new(AcpSession {
             provider_name: opts.provider_name.clone(),
             approval_mode,
-            approval_config_id: RwLock::new(None),
             session_id: RwLock::new(None),
             catalog,
             config_changes,
@@ -389,24 +397,6 @@ impl ProviderDriver for AcpDriver {
             .to_owned();
         *session.session_id.write().await = Some(sid.clone());
 
-        // Only forward native policy values when the agent advertises loomd-compatible options.
-        if let Some(options) = session_result
-            .get("configOptions")
-            .and_then(Value::as_array)
-        {
-            *session.approval_config_id.write().await = options.iter().find_map(|option| {
-                (option["id"] == "approval"
-                    && option
-                        .get("options")
-                        .and_then(Value::as_array)
-                        .is_some_and(|values| {
-                            ["ask", "auto-edit", "yolo", "plan"]
-                                .iter()
-                                .all(|mode| values.iter().any(|v| v["value"] == *mode))
-                        }))
-                .then(|| "approval".to_owned())
-            });
-        }
         session.set_approval_mode(opts.approval).await?;
 
         if let Some(level) = opts.thinking_level {
@@ -610,12 +600,12 @@ impl DriverSession for AcpSession {
     }
 
     async fn set_approval_mode(&self, mode: ApprovalMode) -> Result<()> {
-        if let Some(config_id) = self.approval_config_id.read().await.clone() {
+        if self.catalog.read().unwrap().supports_native_approval() {
             self.rpc_call(
                 "session/set_config_option",
                 json!({
                     "sessionId": self.session_id.read().await.clone(),
-                    "configId": config_id,
+                    "configId": "approval",
                     "value": mode.as_str()
                 }),
             )

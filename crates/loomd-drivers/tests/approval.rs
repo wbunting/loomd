@@ -15,6 +15,7 @@ import json, sys
 kind, initial, resume = sys.argv[1:4]
 native_mode = 'bypassPermissions' if initial == 'yolo' else 'default'
 policy = initial
+native_approval = True
 
 def emit(value):
     print(json.dumps(value), flush=True)
@@ -89,10 +90,17 @@ for line in sys.stdin:
         elif method == 'session/new':
             emit({'id': mid, 'result': {'sessionId': 'session-1', 'configOptions': [{'id': 'approval', 'options': [{'value': v} for v in ['ask', 'auto-edit', 'yolo', 'plan']]}]}})
         elif method == 'session/set_config_option':
-            assert params['configId'] == 'approval', params
+            if params['configId'] == 'preset':
+                assert policy == 'yolo'
+                native_approval = False
+                emit({'id': mid, 'result': {'configOptions': []}})
+                continue
+            assert native_approval and params['configId'] == 'approval', params
             policy = params['value']
             emit({'id': mid, 'result': {}})
         elif method == 'session/prompt':
+            if not native_approval:
+                policy = 'ask'
             assert params['prompt'][0]['text'] == policy, params
             prompt_id = mid
             emit({'id': 'permission', 'method': 'session/request_permission', 'params': {'toolCall': {'kind': 'execute'}, 'options': [{'optionId': 'yes', 'name': 'Allow', 'kind': 'allow_once'}, {'optionId': 'no', 'name': 'Deny', 'kind': 'reject_once'}]}})
@@ -143,6 +151,16 @@ async fn exercise(kind: &str, initial: ApprovalMode, resume: bool) {
         session.set_approval_mode(mode).await.unwrap();
         session.send_prompt(mode.as_str()).await.unwrap();
         finish_turn(&session, &mut events, mode).await;
+    }
+    if kind == "acp" {
+        // The preset removes native approval while the local policy is still yolo.
+        session
+            .set_config_option("preset", &serde_json::json!("local-only"))
+            .await
+            .unwrap();
+        session.set_approval_mode(ApprovalMode::Ask).await.unwrap();
+        session.send_prompt("ask").await.unwrap();
+        finish_turn(&session, &mut events, ApprovalMode::Ask).await;
     }
     session.close().await.unwrap();
 }
