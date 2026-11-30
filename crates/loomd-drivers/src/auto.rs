@@ -13,7 +13,9 @@ use loomd_core::{
     StopReason, ThinkingLevel, UiDialogResponse,
 };
 use loomd_pi_compat::PiCompatRegistry;
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{mpsc, oneshot, watch};
+
+type CloseReply = oneshot::Sender<std::result::Result<(), String>>;
 
 type Child = Arc<dyn DriverSession>;
 type Events = mpsc::UnboundedReceiver<RuntimeEvent>;
@@ -176,8 +178,8 @@ struct AutoSession {
     busy: Arc<AtomicBool>,
     prompts: mpsc::UnboundedSender<String>,
     cancel: watch::Sender<u64>,
-    close: watch::Sender<bool>,
-    done: watch::Receiver<Option<std::result::Result<(), String>>>,
+    close: mpsc::UnboundedSender<CloseReply>,
+    stopped: Arc<AtomicBool>,
 }
 
 impl AutoSession {
@@ -227,9 +229,10 @@ impl DriverSession for AutoSession {
         if self.busy.swap(true, Ordering::SeqCst) {
             return Err(error("turn already running"));
         }
-        self.prompts
-            .send(prompt.into())
-            .map_err(|_| error("auto session closed"))
+        self.prompts.send(prompt.into()).map_err(|_| {
+            self.busy.store(false, Ordering::SeqCst);
+            error("ranked session is closing")
+        })
     }
     async fn interrupt(&self) -> Result<()> {
         if self.busy.load(Ordering::SeqCst) {
@@ -307,16 +310,20 @@ impl DriverSession for AutoSession {
         self.child()?.set_session_name(name).await
     }
     async fn close(&self) -> Result<()> {
-        self.close.send_replace(true);
-        let mut done = self.done.clone();
-        let result = done
-            .wait_for(Option::is_some)
-            .await
-            .map_err(|_| error("ranked worker exited without confirming shutdown"))?
-            .as_ref()
-            .unwrap()
-            .clone();
-        result.map_err(error)
+        if self.stopped.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let (tx, rx) = oneshot::channel();
+        if self.close.send(tx).is_ok()
+            && let Ok(result) = rx.await
+        {
+            return result.map_err(error);
+        }
+        if self.stopped.load(Ordering::Acquire) {
+            Ok(())
+        } else {
+            Err(error("ranked worker exited without confirming shutdown"))
+        }
     }
 }
 
@@ -352,8 +359,8 @@ pub(crate) async fn start(
     let busy = Arc::new(AtomicBool::new(false));
     let (prompts, mut requests) = mpsc::unbounded_channel::<String>();
     let (cancel, mut cancelled) = watch::channel(0);
-    let (close, mut closing) = watch::channel(false);
-    let (finished, done) = watch::channel(None);
+    let (close, mut closing) = mpsc::unbounded_channel::<CloseReply>();
+    let stopped = Arc::new(AtomicBool::new(false));
     let session = AutoSession {
         active: active.clone(),
         approval_mode,
@@ -361,13 +368,14 @@ pub(crate) async fn start(
         prompts,
         cancel,
         close,
-        done,
+        stopped: stopped.clone(),
     };
     tokio::spawn(async move {
         let mut child = Some(initial);
         let mut history = String::new();
-        loop {
-            let prompt = tokio::select! { biased; _ = closing.changed() => break, p = requests.recv() => match p {Some(p)=>p,None=>break} };
+        let mut retiring = false;
+        let mut reply = loop {
+            let prompt = tokio::select! { biased; req = closing.recv() => break req, p = requests.recv() => match p {Some(p)=>p,None=>break None} };
             // A new user turn can retry a previously exhausted ranking, but a
             // single prompt never wraps around to an already-failed candidate.
             if chain.index >= chain.config.defaults.ranking.len() {
@@ -375,9 +383,9 @@ pub(crate) async fn start(
             }
             let mut work = String::new();
             let outcome = tokio::select! { biased;
-                _ = closing.changed() => break,
+                req = closing.recv() => break req,
                 _ = cancelled.changed() => Ok((StopReason::Cancelled,None)),
-                res = run_turn(&mut chain, &active, &mut child, &history, &prompt, &mut work) => res,
+                res = run_turn(&mut chain, &active, &mut child, &history, &prompt, &mut work, &mut retiring) => res,
             };
             let (mut reason, usage) = outcome.unwrap_or_else(|e| {
                 let _ = chain.tx.send(RuntimeEvent::Error {
@@ -393,6 +401,7 @@ pub(crate) async fn start(
                     message: err.to_string(),
                     fatal: true,
                 });
+                retiring = true;
                 reason = StopReason::Error;
             }
             append_tail(&mut history, "\nUser: ");
@@ -400,16 +409,44 @@ pub(crate) async fn start(
             append_tail(&mut history, "\nAssistant: ");
             append_tail(&mut history, &work);
             cancelled.borrow_and_update();
+            if retiring {
+                requests.close();
+            }
             busy.store(false, Ordering::SeqCst);
             let _ = chain.tx.send(RuntimeEvent::TurnCompleted {
                 stop_reason: reason,
                 usage,
             });
+            if retiring {
+                break closing.recv().await;
+            }
+        };
+        // An abandoned turn may still emit events. Keep the child owned solely
+        // for cleanup; never consume its stream on behalf of another prompt.
+        requests.close();
+        if busy.swap(false, Ordering::SeqCst) {
+            let _ = chain.tx.send(RuntimeEvent::TurnCompleted {
+                stop_reason: StopReason::Cancelled,
+                usage: None,
+            });
         }
-        let result = retire(&active, &mut child)
-            .await
-            .map_err(|err| err.to_string());
-        finished.send_replace(Some(result));
+        loop {
+            let result = retire(&active, &mut child).await.map_err(|e| e.to_string());
+            let success = result.is_ok();
+            if success {
+                stopped.store(true, Ordering::Release);
+            }
+            if let Some(tx) = reply.take() {
+                let _ = tx.send(result);
+            }
+            if success {
+                break;
+            }
+            reply = closing.recv().await;
+            if reply.is_none() {
+                break;
+            }
+        }
     });
     Ok((Arc::new(session), rx))
 }
@@ -431,6 +468,7 @@ async fn run_turn(
     history: &str,
     prompt: &str,
     work: &mut String,
+    retiring: &mut bool,
 ) -> Result<Outcome> {
     loop {
         let body = if child.is_none() {
@@ -518,7 +556,9 @@ async fn run_turn(
                 let _ = chain.tx.send(event);
             },
         };
+        *retiring = true;
         retire(active, child).await?;
+        *retiring = false;
         chain.index += 1;
         if chain.index == chain.config.defaults.ranking.len() {
             return Err(error(format!(

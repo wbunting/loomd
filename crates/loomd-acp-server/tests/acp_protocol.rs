@@ -230,10 +230,20 @@ impl DriverSession for MockSession {
     }
 
     async fn close(&self) -> Result<()> {
-        if self.model.lock().await.as_deref() == Some("cannot-stop") {
+        let mut model = self.model.lock().await;
+        if model.as_deref() == Some("cannot-stop") {
+            *model = Some("now-stoppable".into());
+            let _ = self.events_tx.send(RuntimeEvent::TextDelta {
+                text: "late abandoned text".into(),
+            });
+            let _ = self.events_tx.send(RuntimeEvent::TurnCompleted {
+                stop_reason: StopReason::EndTurn,
+                usage: None,
+            });
             return Err(loomd_core::CoreError::Config("child cannot stop".into()));
         }
         self.stopped.store(true, Ordering::SeqCst);
+        drop(model);
         if self.provider == "pi"
             && let Some(sync) = &self.discovery
         {
@@ -846,7 +856,7 @@ async fn handoff_discovery_allows_cancel_then_publishes_snapshot_before_watch() 
 
 #[tokio::test]
 async fn failed_handoffs_report_ranked_close_errors_and_recover_from_store_errors() {
-    for ranked in [true, false] {
+    for (ranked, cancel_first) in [(true, false), (true, true), (false, false)] {
         let (mut w, sr) = tokio::io::duplex(65536);
         let (sw, r) = tokio::io::duplex(65536);
         let mut lines = BufReader::new(r).lines();
@@ -875,6 +885,20 @@ async fn failed_handoffs_report_ranked_close_errors_and_recover_from_store_error
         send_json(&mut w, &json!({"id":1,"method":"session/new","params":{}})).await;
         let sid = read_json(&mut lines).await["result"]["sessionId"].clone();
         assert!(sid.is_string());
+        if cancel_first {
+            send_json(&mut w,&json!({"id":8,"method":"session/prompt","params":{"sessionId":sid,"prompt":"wait for cancel"}})).await;
+            while read_json(&mut lines).await["params"]["update"]["content"]["text"] != "waiting" {}
+            send_json(
+                &mut w,
+                &json!({"method":"session/cancel","params":{"sessionId":sid}}),
+            )
+            .await;
+            while read_json(&mut lines).await["id"] != 8 {}
+            send_json(&mut w,&json!({"id":9,"method":"session/prompt","params":{"sessionId":sid,"prompt":"second"}})).await;
+            let denied = read_json(&mut lines).await;
+            assert_eq!(denied["id"], 9);
+            assert!(denied["error"].is_object());
+        }
         if !ranked {
             rusqlite::Connection::open(&db).unwrap().execute_batch("CREATE TRIGGER reject_switch BEFORE UPDATE OF provider ON sessions BEGIN SELECT RAISE(ABORT,'injected persistence failure'); END;").unwrap();
         }
@@ -889,6 +913,31 @@ async fn failed_handoffs_report_ranked_close_errors_and_recover_from_store_error
             ),
         ] {
             send_json(&mut w, &json!({"id":2,"method":method,"params":params})).await;
+            if ranked && (cancel_first || method == "session/set_config_option") {
+                loop {
+                    let msg = read_json(&mut lines).await;
+                    if msg["id"] == 2 {
+                        assert!(msg["result"].is_object(), "{msg}");
+                        break;
+                    }
+                }
+                send_json(&mut w,&json!({"id":10,"method":"session/prompt","params":{"sessionId":sid,"prompt":"replacement"}})).await;
+                let mut echoed = false;
+                loop {
+                    let msg = read_json(&mut lines).await;
+                    if msg["id"] == 10 {
+                        assert_eq!(msg["result"]["stopReason"], "end_turn");
+                        break;
+                    }
+                    let text = msg["params"]["update"]["content"]["text"]
+                        .as_str()
+                        .unwrap_or("");
+                    assert!(!text.contains("late abandoned text"));
+                    echoed |= text.contains("[claude] echo:");
+                }
+                assert!(echoed);
+                break;
+            }
             let error = read_json(&mut lines).await;
             assert_eq!(error["id"], 2);
             assert!(
