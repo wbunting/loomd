@@ -569,10 +569,27 @@ impl DriverSession for PiRpcSession {
     }
 
     async fn config_options(&self) -> Result<Vec<Value>> {
-        let levels = self
+        let levels = match self
             .rpc_command(json!({"type": "get_available_thinking_levels"}))
-            .await?;
-        let state = self.rpc_command(json!({"type": "get_state"})).await?;
+            .await
+        {
+            Ok(levels) => levels,
+            // Older Pi implementations may not expose effort discovery. Omit only
+            // that picker; transport failures and other command errors still propagate.
+            Err(CoreError::Protocol { message, .. })
+                if [
+                    "unknown command",
+                    "unsupported command",
+                    "unrecognized command",
+                    "method not found",
+                ]
+                .iter()
+                .any(|prefix| message.trim().to_ascii_lowercase().starts_with(prefix)) =>
+            {
+                return Ok(Vec::new());
+            }
+            Err(err) => return Err(err),
+        };
         let options: Vec<Value> = levels["levels"]
             .as_array()
             .into_iter()
@@ -583,6 +600,7 @@ impl DriverSession for PiRpcSession {
         if options.len() < 2 {
             return Ok(Vec::new());
         }
+        let state = self.rpc_command(json!({"type": "get_state"})).await?;
         Ok(vec![json!({
             "id": "effort", "name": "Effort", "category": "thought_level", "type": "select",
             "currentValue": state["thinkingLevel"], "options": options

@@ -38,6 +38,8 @@ struct PendingApproval {
 /// survive an options-only update. Publish raw and typed views under one lock.
 #[derive(Default)]
 struct Catalog {
+    // Once a native policy write succeeds, keep checking explicit reports of drift.
+    controlled_approval: bool,
     options: Vec<Value>,
     legacy_models: Value,
     // A catalog-less agent can still acknowledge a model switch.
@@ -70,6 +72,9 @@ impl Catalog {
         })
     }
     fn approval_conflicts(&self, mode: ApprovalMode) -> bool {
+        if !self.controlled_approval && !self.supports_native_approval() {
+            return false;
+        }
         self.options.iter().any(|o| {
             o["id"] == "approval"
                 && o["currentValue"]
@@ -310,12 +315,12 @@ impl ProviderDriver for AcpDriver {
                             }
                             // An empty success acknowledges the write. Never overwrite an explicit
                             // returned policy, or a notification later on the wire.
-                            if let Some(mode) = pending.requested_approval
-                                && !result["configOptions"].is_array()
-                            {
+                            if let Some(mode) = pending.requested_approval {
                                 let mut catalog = reader_catalog.write().unwrap();
-                                if let Some(o) =
-                                    catalog.options.iter_mut().find(|o| o["id"] == "approval")
+                                catalog.controlled_approval = true;
+                                if !result["configOptions"].is_array()
+                                    && let Some(o) =
+                                        catalog.options.iter_mut().find(|o| o["id"] == "approval")
                                 {
                                     o["currentValue"] = json!(mode.as_str());
                                 }

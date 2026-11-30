@@ -625,6 +625,62 @@ async fn acp_server_full_protocol_permissions_and_handoff() {
 }
 
 #[tokio::test]
+async fn pi_without_effort_query_still_exposes_models_on_new_and_cold_load() {
+    let (mut w, sr) = tokio::io::duplex(65536);
+    let (sw, r) = tokio::io::duplex(65536);
+    let mut lines = BufReader::new(r).lines();
+    let mut cfg = Config::default();
+    cfg.pi_compat.enabled = false;
+    let script = r#"
+import json,sys
+model={'id':'basic','provider':'fixture'}
+for line in sys.stdin:
+    m=json.loads(line); cmd=m['type']; res={'type':'response','id':m['id'],'command':cmd,'success':True}
+    if cmd=='get_state': res['data']={'model':model,'sessionId':'fixture-session'}
+    elif cmd=='get_available_models': res['data']={'models':[model]}
+    elif cmd=='get_available_thinking_levels': res.update(success=False,error='Unknown command: '+cmd)
+    else: raise ValueError(cmd)
+    print(json.dumps(res),flush=True)
+"#;
+    cfg.providers.get_mut("pi").unwrap().command =
+        vec!["python3".into(), "-u".into(), "-c".into(), script.into()];
+    let server = tokio::spawn(serve_io(
+        sr,
+        sw,
+        cfg,
+        Arc::new(loomd_drivers::DefaultDriverFactory::default()),
+        AcpServerOptions {
+            pinned_provider: Some("pi".into()),
+            default_model: None,
+            approval: ApprovalMode::Ask,
+            cwd: std::env::temp_dir(),
+            ephemeral: true,
+        },
+    ));
+    let mut sid = Value::Null;
+    for (id, method) in [
+        (1, "session/new"),
+        (2, "session/close"),
+        (3, "session/load"),
+    ] {
+        send_json(&mut w,&json!({"jsonrpc":"2.0","id":id,"method":method,"params":{"sessionId":sid,"cwd":std::env::temp_dir()}})).await;
+        let response = read_json(&mut lines).await;
+        assert_eq!(response["id"], id);
+        assert!(response["error"].is_null(), "{response}");
+        if method != "session/close" {
+            sid = response["result"]["sessionId"].clone();
+            let options = response["result"]["configOptions"].as_array().unwrap();
+            assert!(options.iter().all(|o| o["id"] != "effort"));
+            let model = options.iter().find(|o| o["id"] == "model").unwrap();
+            assert_eq!(model["currentValue"], "fixture/basic");
+            assert_eq!(model["options"][0]["value"], "fixture/basic");
+        }
+    }
+    drop(w);
+    server.await.unwrap().unwrap();
+}
+
+#[tokio::test]
 async fn change_during_new_snapshot_is_published_after_response_and_survives_load() {
     let (mut w, sr) = tokio::io::duplex(65536);
     let (sw, r) = tokio::io::duplex(65536);

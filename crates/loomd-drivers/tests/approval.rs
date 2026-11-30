@@ -85,10 +85,14 @@ for line in sys.stdin:
         elif m.get('type') == 'extension_ui_response':
             assert m['confirmed'] == (policy != 'plan'), m
             complete()
-    elif kind == 'acp':
+    elif kind in ('acp','acp-local'):
         if method == 'initialize':
             emit({'id': mid, 'result': {'protocolVersion': 1}})
         elif method == 'session/new':
+            if kind == 'acp-local':
+                native_approval = False
+                emit({'id':mid,'result':{'sessionId':'local','configOptions':[{'id':'approval','currentValue':'prompt','options':[{'value':'prompt'},{'value':'deny'}]}]}})
+                continue
             emit({'id': mid, 'result': {'sessionId': 'session-1', 'configOptions': [{'id': 'approval', 'options': [{'value': v} for v in ['ask', 'auto-edit', 'yolo', 'plan']]}]}})
         elif method == 'session/set_config_option':
             if params['configId'] == 'preset':
@@ -134,7 +138,7 @@ async fn exercise(kind: &str, initial: ApprovalMode, resume: bool) {
         "codex" => (DriverKind::CodexAppServer, Box::new(CodexDriver)),
         "claude" => (DriverKind::ClaudeStreamJson, Box::new(ClaudeDriver)),
         "pi" => (DriverKind::PiRpc, Box::new(PiRpcDriver)),
-        "acp" => (DriverKind::Acp, Box::new(AcpDriver)),
+        "acp" | "acp-local" => (DriverKind::Acp, Box::new(AcpDriver)),
         _ => unreachable!(),
     };
     let cfg = ProviderConfig {
@@ -161,6 +165,12 @@ async fn exercise(kind: &str, initial: ApprovalMode, resume: bool) {
         resume.then(|| "thread-1".into()),
     );
     let (session, mut events) = driver.start_session(&cfg, opts).await.unwrap();
+    if kind == "acp-local" {
+        session.send_prompt("ask").await.unwrap();
+        finish_turn(&session, &mut events, ApprovalMode::Ask).await;
+        session.close().await.unwrap();
+        return;
+    }
     for mode in [
         ApprovalMode::Yolo,
         ApprovalMode::Plan,
@@ -281,6 +291,16 @@ async fn pi_live_approval_updates_extension_confirmations() {
     tokio::time::timeout(
         Duration::from_secs(15),
         exercise("pi", ApprovalMode::Ask, false),
+    )
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn unrelated_native_approval_vocabulary_uses_local_permissions() {
+    tokio::time::timeout(
+        Duration::from_secs(15),
+        exercise("acp-local", ApprovalMode::Ask, false),
     )
     .await
     .unwrap();
