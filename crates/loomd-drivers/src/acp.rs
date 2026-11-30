@@ -341,7 +341,11 @@ impl AcpSession {
         }
         // A late reply may also restore a native selector. Repair drift
         // against the current policy, never the obsolete requested one.
-        self.reconcile_approval().await?;
+        let repair = self.reconcile_approval().await;
+        // No setter result will carry the late reply's catalog. Publish the
+        // final snapshot even if restoring the newer policy itself failed.
+        self.notify_config_change();
+        repair?;
         Err(superseded())
     }
     async fn reconcile_approval(&self) -> Result<()> {

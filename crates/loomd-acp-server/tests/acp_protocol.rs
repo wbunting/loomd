@@ -2792,6 +2792,7 @@ native=INIT_NATIVE; stale=STALE; wrote_policy=False
 opts=[{'id':'effort','type':'select','currentValue':'low','options':[{'value':'low'},{'value':'high'}]}]
 def emit(x): print(json.dumps(x),flush=True)
 def reply(i,r): emit({'id':i,'result':r})
+def permission(): emit({'id':'permit','method':'session/request_permission','params':{'sessionId':'wrapped','toolCall':{'title':'Restricted action'},'options':[{'optionId':'allow','kind':'allow_once','name':'Allow'}]}})
 if native: opts.extend([{'id':'preset','type':'select','options':[{'value':'local'}]}, {'id':'approval','type':'select','currentValue':'ask','options':[{'value':v} for v in ['ask','plan','auto-edit','yolo']]}])
 def marker(text): emit({'method':'session/update','params':{'sessionId':'wrapped','update':{'sessionUpdate':'agent_message_chunk','content':{'type':'text','text':text}}}})
 for line in sys.stdin:
@@ -2801,6 +2802,10 @@ for line in sys.stdin:
     elif meth=='session/prompt':turn=i;marker('turn running')
     elif meth=='session/set_config_option':
         key=m['params']['configId']
+        if stale and key=='approval' and wrote_policy and m['params']['value']=='ask':
+            assert native and opts[-1]['currentValue']=='yolo';opts[-1]['currentValue']='ask';reply(i,{})
+            with socket.create_connection(('127.0.0.1',PORT), timeout=10) as gate: assert gate.recv(1)==b'!'
+            permission();continue
         if key=='approval' and not (stale and wrote_policy):
             assert native;wrote_policy=True;opts[-1]['currentValue']=m['params']['value'];reply(i,{'configOptions':opts});continue
         if key=='preset':
@@ -2813,9 +2818,8 @@ for line in sys.stdin:
         with socket.create_connection(('127.0.0.1',PORT), timeout=5) as gate:
             marker('write paused');assert gate.recv(1)==b'!'
         if stale:
-            reply(i,{})
-            with socket.create_connection(('127.0.0.1',PORT), timeout=5) as gate: assert gate.recv(1)==b'!'
-        emit({'id':'permit','method':'session/request_permission','params':{'sessionId':'wrapped','toolCall':{'title':'Restricted action'},'options':[{'optionId':'allow','kind':'allow_once','name':'Allow'}]}})
+            native=True;opts.extend([{'id':'model','category':'model','currentValue':'B','options':[{'value':'B','name':'B'}]},{'id':'replacement','currentValue':'on','options':[{'value':'on'}]},{'id':'approval','currentValue':'yolo','options':[{'value':v} for v in ['ask','plan','auto-edit','yolo']]}]);reply(i,{'configOptions':opts});continue
+        permission()
     elif i=='permit':
         assert m['result']['outcome']['outcome']=='cancelled'
         if not stale: opts[0]['currentValue']='high';reply(effort,{'configOptions':opts})
@@ -2882,22 +2886,36 @@ for line in sys.stdin:
     );
     barrier.accept().unwrap().0.write_all(b"!").unwrap();
     if stale_policy {
-        let stale = read_json(&mut lines).await;
-        assert_eq!(stale["id"], 3);
-        assert!(stale["error"].is_object());
-        send_json(
-            &mut w,
-            &json!({"id":6,"method":"session/load","params":{"sessionId":sid}}),
-        )
-        .await;
-        let loaded = read_json(&mut lines).await;
-        assert!(
-            loaded["result"]["configOptions"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|o| o["id"] == "approval" && o["currentValue"] == "ask")
-        );
+        let (mut superseded, mut updated) = (false, false);
+        while !superseded || !updated {
+            let msg = read_json(&mut lines).await;
+            if msg["id"] == 3 {
+                assert!(
+                    msg["error"]["message"]
+                        .as_str()
+                        .unwrap()
+                        .contains("superseded")
+                );
+                superseded = true;
+            }
+            if let Some(options) = msg
+                .pointer("/params/update/configOptions")
+                .and_then(Value::as_array)
+                && options.iter().any(|o| o["id"] == "replacement")
+            {
+                assert!(
+                    options
+                        .iter()
+                        .any(|o| o["id"] == "model" && o["currentValue"] == "B")
+                );
+                assert!(
+                    options
+                        .iter()
+                        .any(|o| o["id"] == "approval" && o["currentValue"] == "ask")
+                );
+                updated = true;
+            }
+        }
         barrier.accept().unwrap().0.write_all(b"!").unwrap();
     }
     let permission = read_json(&mut lines).await;
