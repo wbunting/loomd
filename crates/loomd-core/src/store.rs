@@ -141,7 +141,7 @@ impl SessionStore {
             "UPDATE sessions
              SET provider = ?2,
                  model = COALESCE(?3, model),
-                 native_session_id = COALESCE(?4, native_session_id),
+                 native_session_id = CASE WHEN provider != ?2 OR ?2 = 'auto' THEN ?4 ELSE COALESCE(?4, native_session_id) END,
                  updated_at = ?5
              WHERE id = ?1",
             params![session_id, provider, model, native_session_id, now],

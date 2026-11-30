@@ -41,7 +41,7 @@ impl DriverFactory for DefaultDriverFactory {
 /// Inspect all configured providers and check whether their CLI binaries are present on `PATH`.
 #[must_use]
 pub fn check_providers_health(config: &Config) -> Vec<ProviderHealth> {
-    config
+    let mut health: Vec<_> = config
         .providers
         .iter()
         .filter(|(_, p)| p.is_enabled())
@@ -63,5 +63,21 @@ pub fn check_providers_health(config: &Config) -> Vec<ProviderHealth> {
                 description: cfg.description.clone(),
             }
         })
-        .collect()
+        .collect();
+    if !config.defaults.ranking.is_empty() {
+        let ready = config
+            .defaults
+            .ranking
+            .iter()
+            .any(|e| health.iter().any(|p| p.name == e.provider && p.installed));
+        health.push(ProviderHealth {
+            name: "auto".into(),
+            driver: "ranked".into(),
+            binary: "—".into(),
+            installed: ready,
+            resolved_path: None,
+            description: Some("Follow defaults.ranking".into()),
+        });
+    }
+    health
 }

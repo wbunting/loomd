@@ -14,6 +14,7 @@ use loomd_core::{
     DriverSession, Result, RuntimeEvent, SessionStartOptions, SessionStore, StopReason,
     ToolCallStatus, UiDialogResponse,
 };
+use loomd_drivers::{StartedSession, start_selected};
 use loomd_pi_compat::{ExpandedInput, PiCompatRegistry, PiExtensionBridge};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
@@ -344,39 +345,21 @@ impl ServerState {
             .map(str::to_owned)
             .or_else(|| self.opts.default_model.clone());
 
-        let provider_cfg = match self.config.provider(&requested_provider) {
-            Ok(cfg) => cfg.clone(),
-            Err(err) => {
-                self.send_error(id, -32602, err.to_string());
-                return;
-            }
-        };
-
-        let mut start_opts = SessionStartOptions::new(
+        let opts = SessionStartOptions::new(
             requested_provider.clone(),
             cwd.clone(),
             self.opts.approval,
-            requested_model
-                .clone()
-                .or_else(|| provider_cfg.model.clone()),
+            requested_model.clone(),
             None,
         );
-        let bridge = self
-            .pi_compat
-            .prepare_session(&self.config.pi_compat, provider_cfg.driver, &mut start_opts)
-            .await
-            .map(|(b, _rx)| b);
-
-        let (driver, events_rx) = match self
-            .factory
-            .start(&requested_provider, &provider_cfg, start_opts)
-            .await
-        {
-            Ok(pair) => pair,
+        let StartedSession {
+            driver,
+            events: events_rx,
+            bridge,
+            ..
+        } = match start_selected(&self.config, &self.factory, &self.pi_compat, opts).await {
+            Ok(session) => session,
             Err(err) => {
-                if let Some(ref b) = bridge {
-                    b.shutdown().await;
-                }
                 self.send_error(id, -32000, err.to_string());
                 return;
             }
@@ -459,64 +442,61 @@ impl ServerState {
             }
         };
 
-        let provider_cfg = match self.config.provider(&record.provider) {
-            Ok(cfg) => cfg.clone(),
-            Err(err) => {
-                self.send_error(id, -32602, err.to_string());
-                return;
-            }
-        };
-
         let cwd = params
             .get("cwd")
             .and_then(Value::as_str)
             .map_or_else(|| PathBuf::from(&record.cwd), PathBuf::from);
 
-        let mut start_opts = SessionStartOptions::new(
+        let opts = SessionStartOptions::new(
             record.provider.clone(),
             cwd.clone(),
             self.opts.approval,
             record.model.clone(),
             record.native_session_id.clone(),
         );
-        let bridge = self
-            .pi_compat
-            .prepare_session(&self.config.pi_compat, provider_cfg.driver, &mut start_opts)
-            .await
-            .map(|(b, _rx)| b);
-
-        let (driver, events_rx) = match self
-            .factory
-            .start(&record.provider, &provider_cfg, start_opts)
-            .await
-        {
-            Ok(pair) => pair,
+        let StartedSession {
+            driver,
+            events: events_rx,
+            bridge,
+            ..
+        } = match start_selected(&self.config, &self.factory, &self.pi_compat, opts).await {
+            Ok(session) => session,
             Err(err) => {
-                if let Some(ref b) = bridge {
-                    b.shutdown().await;
-                }
                 self.send_error(id, -32000, err.to_string());
                 return;
             }
         };
 
+        let active_model = driver.current_model().or(record.model);
         let models = driver.list_models().await.unwrap_or_default();
         let meta = self.build_session_metadata(
             &record.id,
             &record.provider,
-            record.model.as_deref(),
+            active_model.as_deref(),
             self.opts.approval,
             &models,
         );
 
+        let pending_handoff = if record.provider == "auto" {
+            match self.store.lock().await.build_handoff_context(sid, 16_000) {
+                Ok(context) => Some(context),
+                Err(err) => {
+                    let _ = driver.close().await;
+                    self.send_error(id, -32000, err.to_string());
+                    return;
+                }
+            }
+        } else {
+            None
+        };
         let live = Arc::new(Mutex::new(LiveAcpSession {
             provider_name: record.provider,
             cwd,
             approval: self.opts.approval,
-            model: record.model,
+            model: active_model,
             driver,
             events_rx: Arc::new(Mutex::new(events_rx)),
-            pending_handoff: None,
+            pending_handoff,
             bridge,
         }));
         self.sessions.lock().await.insert(record.id, live);
@@ -579,7 +559,12 @@ impl ServerState {
                     self.send_error(id, -32000, err.to_string());
                     return;
                 }
-                guard.model = Some(value.to_owned());
+                guard.model = Some(
+                    guard
+                        .driver
+                        .current_model()
+                        .unwrap_or_else(|| value.to_owned()),
+                );
             }
             "approval" => match value.parse::<ApprovalMode>() {
                 Ok(mode) => {
@@ -618,12 +603,6 @@ impl ServerState {
         sid: &str,
         target_provider: &str,
     ) -> std::result::Result<(), String> {
-        let provider_cfg = self
-            .config
-            .provider(target_provider)
-            .map_err(|e| e.to_string())?
-            .clone();
-
         let sess_arc = self
             .sessions
             .lock()
@@ -633,7 +612,7 @@ impl ServerState {
             .ok_or_else(|| format!("session not found: {sid}"))?;
 
         let (cwd, approval, old_driver, old_bridge) = {
-            let mut guard = sess_arc.lock().await;
+            let guard = sess_arc.lock().await;
             if guard.provider_name == target_provider {
                 return Ok(());
             }
@@ -641,7 +620,7 @@ impl ServerState {
                 guard.cwd.clone(),
                 guard.approval,
                 Arc::clone(&guard.driver),
-                guard.bridge.take(),
+                guard.bridge.clone(),
             )
         };
 
@@ -652,29 +631,19 @@ impl ServerState {
             .build_handoff_context(sid, 16_000)
             .ok();
 
+        let opts = SessionStartOptions::new(target_provider.to_owned(), cwd, approval, None, None);
+        let StartedSession {
+            driver: new_driver,
+            events: new_rx,
+            bridge: new_bridge,
+            ..
+        } = start_selected(&self.config, &self.factory, &self.pi_compat, opts)
+            .await
+            .map_err(|e| e.to_string())?;
         if let Some(b) = old_bridge {
             b.shutdown().await;
         }
         let _ = old_driver.close().await;
-
-        let mut start_opts = SessionStartOptions::new(
-            target_provider.to_owned(),
-            cwd,
-            approval,
-            provider_cfg.model.clone(),
-            None,
-        );
-        let new_bridge = self
-            .pi_compat
-            .prepare_session(&self.config.pi_compat, provider_cfg.driver, &mut start_opts)
-            .await
-            .map(|(b, _rx)| b);
-
-        let (new_driver, new_rx) = self
-            .factory
-            .start(target_provider, &provider_cfg, start_opts)
-            .await
-            .map_err(|e| e.to_string())?;
 
         let new_native_id = new_driver.native_session_id();
         let new_model = new_driver.current_model();
@@ -713,9 +682,10 @@ impl ServerState {
         };
 
         let expanded_prompt = match self.pi_compat.expand_slash_input(&prompt_text) {
-            Some(ExpandedInput::Skill { expanded, .. } | ExpandedInput::PromptTemplate { expanded, .. }) => {
-                expanded
-            }
+            Some(
+                ExpandedInput::Skill { expanded, .. }
+                | ExpandedInput::PromptTemplate { expanded, .. },
+            ) => expanded,
             None => prompt_text.clone(),
         };
 
@@ -876,6 +846,7 @@ impl ServerState {
                         .respond_ui_dialog(&dlg.request_id, UiDialogResponse::Cancelled)
                         .await;
                 }
+                RuntimeEvent::Notice { message, .. } if provider_name == "auto" => self.send_session_update(sid,&json!({"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":format!("[loomd] {message}\n")}})),
                 RuntimeEvent::Usage(_)
                 | RuntimeEvent::Notice { .. }
                 | RuntimeEvent::UiStatus { .. }
@@ -886,6 +857,7 @@ impl ServerState {
             }
         }
 
+        let model = driver.current_model().or(model);
         if !assistant_buf.is_empty() {
             let _ = self.store.lock().await.append_message(
                 sid,
@@ -896,6 +868,13 @@ impl ServerState {
             );
         }
 
+        if provider_name == "auto" {
+            sess_arc.lock().await.model = driver.current_model();
+            if stop_reason == StopReason::Error {
+                self.send_error(id, -32000, "auto turn failed".to_owned());
+                return;
+            }
+        }
         let stop_str = match stop_reason {
             StopReason::Cancelled => "cancelled",
             StopReason::MaxTokens => "max_tokens",
@@ -984,7 +963,7 @@ impl ServerState {
         approval: ApprovalMode,
         models: &[loomd_core::ModelInfo],
     ) -> Value {
-        let available_modes: Vec<Value> = self
+        let mut available_modes: Vec<Value> = self
             .config
             .providers
             .iter()
@@ -998,7 +977,7 @@ impl ServerState {
             })
             .collect();
 
-        let provider_options: Vec<Value> = self
+        let mut provider_options: Vec<Value> = self
             .config
             .providers
             .iter()
@@ -1012,6 +991,10 @@ impl ServerState {
             })
             .collect();
 
+        if !self.config.defaults.ranking.is_empty() {
+            available_modes.push(json!({"id":"auto","name":"Auto (ranked)"}));
+            provider_options.push(json!({"value":"auto","name":"Auto (ranked)"}));
+        }
         let mut config_options = vec![
             json!({
                 "id": "provider",

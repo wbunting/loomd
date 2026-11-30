@@ -1,4 +1,7 @@
 pub mod acp;
+mod auto;
+mod selection;
+pub use selection::{StartedSession, start_selected};
 pub mod claude;
 pub mod codex;
 pub mod pi_rpc;

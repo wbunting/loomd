@@ -1,0 +1,438 @@
+//! A logical session with one concrete child at a time. Only this task consumes
+//! child events; failed attempts never complete the caller's turn.
+use std::sync::{
+    Arc, RwLock,
+    atomic::{AtomicBool, Ordering},
+};
+use std::time::Duration;
+
+use async_trait::async_trait;
+use loomd_core::{
+    ApprovalDecision, Config, CoreError, DriverCapabilities, DriverFactory, DriverSession,
+    ModelInfo, Result, RuntimeEvent, SessionStartOptions, SlashCommandInfo, StopReason,
+    ThinkingLevel, UiDialogResponse,
+};
+use loomd_pi_compat::PiCompatRegistry;
+use tokio::sync::{mpsc, watch};
+
+type Child = Arc<dyn DriverSession>;
+type Events = mpsc::UnboundedReceiver<RuntimeEvent>;
+type Active = Arc<RwLock<Option<Child>>>;
+
+fn error(message: impl Into<String>) -> CoreError {
+    CoreError::Protocol {
+        provider: "auto".into(),
+        message: message.into(),
+    }
+}
+
+fn unavailable(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    loomd_core::herdr::is_rate_limit_error_message(&lower)
+        || [
+            "quota reached",
+            "quota exhausted",
+            "usage limit",
+            "resource_exhausted",
+            "overloaded",
+            "service unavailable",
+            "temporarily unavailable",
+            "connection refused",
+            "connection reset",
+            "closed stdout",
+            "process exited",
+            "502 bad gateway",
+            "503",
+            "504 gateway",
+        ]
+        .iter()
+        .any(|s| lower.contains(s))
+}
+
+fn antigravity_quota_banner(text: &str) -> Option<&str> {
+    let line = text.trim_end().rsplit('\n').next()?.trim();
+    let reset = line.strip_prefix("⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in ")?.strip_suffix('.')?;
+    (!reset.is_empty()
+        && reset
+            .bytes()
+            .all(|b| b.is_ascii_digit() || b"dhms ".contains(&b)))
+    .then_some(line)
+}
+
+/// Keep the freshest context, without splitting a UTF-8 character or growing
+/// memory with every streamed chunk for the lifetime of the session.
+fn append_tail(buf: &mut String, text: &str) {
+    buf.push_str(text);
+    if buf.len() > 16_000 {
+        buf.drain(..buf.ceil_char_boundary(buf.len() - 16_000));
+    }
+}
+
+struct Chain {
+    config: Config,
+    factory: Arc<dyn DriverFactory>,
+    compat: PiCompatRegistry,
+    opts: SessionStartOptions,
+    index: usize,
+    tx: mpsc::UnboundedSender<RuntimeEvent>,
+}
+
+impl Chain {
+    fn notice(&self, message: String) {
+        let _ = self.tx.send(RuntimeEvent::Notice {
+            level: "info".into(),
+            message,
+        });
+    }
+    async fn open(&mut self) -> Result<(Child, Events)> {
+        let mut last = "no candidates left; start a new session to retry".to_owned();
+        while let Some(entry) = self.config.defaults.ranking.get(self.index) {
+            let cfg = self.config.provider(&entry.provider)?;
+            let mut opts = self.opts.clone();
+            opts.provider_name.clone_from(&entry.provider);
+            opts.model = entry.model.clone().or_else(|| cfg.model.clone());
+            opts.resume_native_id = None;
+            opts.require_model = true;
+            opts.effort.clone_from(&entry.effort);
+            if let Some(level) = entry
+                .effort
+                .as_deref()
+                .and_then(|e| e.parse::<ThinkingLevel>().ok())
+            {
+                opts.thinking_level = Some(level);
+            }
+            // Auto sessions can change harnesses mid-turn. Keep portable declarative
+            // resources, but don't start a frontend-bound JS sidecar for a transient child.
+            self.compat
+                .prepare_session(&self.config.pi_compat, cfg.driver, &mut opts)
+                .await;
+            let label = format!(
+                "{}{}{}",
+                entry.provider,
+                opts.model
+                    .as_ref()
+                    .map_or(String::new(), |m| format!(" ({m})")),
+                entry
+                    .effort
+                    .as_ref()
+                    .map_or(String::new(), |e| format!(" [{e}]"))
+            );
+            match tokio::time::timeout(
+                Duration::from_secs(45),
+                self.factory.start(&entry.provider, cfg, opts),
+            )
+            .await
+            {
+                Ok(Ok(pair)) => {
+                    self.notice(format!("Auto selected {label}"));
+                    return Ok(pair);
+                }
+                Ok(Err(err)) => last = format!("{label}: {err}"),
+                Err(_) => last = format!("{label}: startup timed out"),
+            }
+            self.notice(format!("Auto skipped {last}"));
+            self.index += 1;
+        }
+        Err(error(format!("auto ranking exhausted: {last}")))
+    }
+}
+
+struct AutoSession {
+    active: Active,
+    busy: Arc<AtomicBool>,
+    prompts: mpsc::UnboundedSender<String>,
+    cancel: watch::Sender<u64>,
+    close: watch::Sender<bool>,
+    done: watch::Receiver<bool>,
+}
+
+impl AutoSession {
+    fn child(&self) -> Result<Child> {
+        self.active
+            .read()
+            .unwrap()
+            .clone()
+            .ok_or_else(|| error("no active provider"))
+    }
+}
+
+#[async_trait]
+impl DriverSession for AutoSession {
+    fn provider_name(&self) -> &'static str {
+        "auto"
+    }
+    fn native_session_id(&self) -> Option<String> {
+        None
+    }
+    fn current_model(&self) -> Option<String> {
+        self.child().ok().map(|c| {
+            c.current_model().map_or_else(
+                || c.provider_name().into(),
+                |m| format!("{}:{m}", c.provider_name()),
+            )
+        })
+    }
+    fn capabilities(&self) -> DriverCapabilities {
+        if let Ok(child) = self.child() {
+            let mut caps = child.capabilities();
+            caps.supports_streaming = true;
+            caps.supports_approvals = true;
+            caps.supports_cancel = true;
+            caps.supports_model_switch = false;
+            return caps;
+        }
+        DriverCapabilities {
+            supports_streaming: true,
+            supports_approvals: true,
+            supports_cancel: true,
+            ..Default::default()
+        }
+    }
+    async fn send_prompt(&self, prompt: &str) -> Result<()> {
+        if self.busy.swap(true, Ordering::SeqCst) {
+            return Err(error("turn already running"));
+        }
+        self.prompts
+            .send(prompt.into())
+            .map_err(|_| error("auto session closed"))
+    }
+    async fn interrupt(&self) -> Result<()> {
+        if self.busy.load(Ordering::SeqCst) {
+            self.cancel
+                .send_modify(|generation| *generation = generation.wrapping_add(1));
+        }
+        Ok(())
+    }
+    async fn respond_approval(&self, id: &str, decision: ApprovalDecision) -> Result<()> {
+        self.child()?.respond_approval(id, decision).await
+    }
+    async fn respond_ui_dialog(&self, id: &str, response: UiDialogResponse) -> Result<()> {
+        self.child()?.respond_ui_dialog(id, response).await
+    }
+    async fn list_commands(&self) -> Result<Vec<SlashCommandInfo>> {
+        self.child()?.list_commands().await
+    }
+    async fn set_model(&self, _: &str) -> Result<()> {
+        Err(error("auto models are selected by defaults.ranking"))
+    }
+    async fn list_models(&self) -> Result<Vec<ModelInfo>> {
+        self.child()?.list_models().await
+    }
+    fn current_thinking_level(&self) -> Option<ThinkingLevel> {
+        self.child().ok().and_then(|c| c.current_thinking_level())
+    }
+    async fn set_thinking_level(&self, level: ThinkingLevel) -> Result<()> {
+        self.child()?.set_thinking_level(level).await
+    }
+    async fn available_thinking_levels(&self) -> Result<Vec<ThinkingLevel>> {
+        self.child()?.available_thinking_levels().await
+    }
+    async fn steer(&self, prompt: &str) -> Result<()> {
+        self.child()?.steer(prompt).await
+    }
+    async fn follow_up(&self, prompt: &str) -> Result<()> {
+        self.child()?.follow_up(prompt).await
+    }
+    async fn compact(&self, instructions: Option<&str>) -> Result<Option<String>> {
+        self.child()?.compact(instructions).await
+    }
+    async fn set_session_name(&self, name: &str) -> Result<()> {
+        self.child()?.set_session_name(name).await
+    }
+    async fn close(&self) -> Result<()> {
+        self.close.send_replace(true);
+        let _ = self.done.clone().wait_for(|done| *done).await;
+        Ok(())
+    }
+}
+
+pub(crate) async fn start(
+    config: &Config,
+    factory: Arc<dyn DriverFactory>,
+    compat: &PiCompatRegistry,
+    opts: SessionStartOptions,
+) -> Result<(Child, Events)> {
+    if config.defaults.ranking.is_empty() {
+        return Err(error("auto requires a nonempty defaults.ranking"));
+    }
+    let (tx, rx) = mpsc::unbounded_channel();
+    let mut config = config.clone();
+    config.pi_compat.ts_bridge = loomd_core::TsBridgeMode::Off;
+    let mut chain = Chain {
+        config,
+        factory,
+        compat: compat.clone(),
+        opts,
+        index: 0,
+        tx,
+    };
+    let initial = chain.open().await?;
+    let active = Arc::new(RwLock::new(Some(initial.0.clone())));
+    let busy = Arc::new(AtomicBool::new(false));
+    let (prompts, mut requests) = mpsc::unbounded_channel::<String>();
+    let (cancel, mut cancelled) = watch::channel(0);
+    let (close, mut closing) = watch::channel(false);
+    let (finished, done) = watch::channel(false);
+    let session = AutoSession {
+        active: active.clone(),
+        busy: busy.clone(),
+        prompts,
+        cancel,
+        close,
+        done,
+    };
+    tokio::spawn(async move {
+        let mut child = Some(initial);
+        let mut history = String::new();
+        loop {
+            let prompt = tokio::select! { biased; _ = closing.changed() => break, p = requests.recv() => match p {Some(p)=>p,None=>break} };
+            // A new user turn can retry a previously exhausted ranking, but a
+            // single prompt never wraps around to an already-failed candidate.
+            if chain.index >= chain.config.defaults.ranking.len() {
+                chain.index = 0;
+            }
+            let mut work = String::new();
+            let outcome = tokio::select! { biased;
+                _ = closing.changed() => break,
+                _ = cancelled.changed() => Ok((StopReason::Cancelled,None)),
+                res = run_turn(&mut chain, &active, &mut child, &history, &prompt, &mut work) => res,
+            };
+            let (reason, usage) = outcome.unwrap_or_else(|e| {
+                let _ = chain.tx.send(RuntimeEvent::Error {
+                    message: e.to_string(),
+                    fatal: true,
+                });
+                (StopReason::Error, None)
+            });
+            if reason == StopReason::Cancelled {
+                retire(&active, &mut child).await;
+            }
+            append_tail(&mut history, "\nUser: ");
+            append_tail(&mut history, &prompt);
+            append_tail(&mut history, "\nAssistant: ");
+            append_tail(&mut history, &work);
+            cancelled.borrow_and_update();
+            busy.store(false, Ordering::SeqCst);
+            let _ = chain.tx.send(RuntimeEvent::TurnCompleted {
+                stop_reason: reason,
+                usage,
+            });
+        }
+        retire(&active, &mut child).await;
+        finished.send_replace(true);
+    });
+    Ok((Arc::new(session), rx))
+}
+
+async fn retire(active: &Active, child: &mut Option<(Child, Events)>) {
+    *active.write().unwrap() = None;
+    if let Some((driver, _)) = child.take() {
+        let _ = driver.close().await;
+    }
+}
+
+type Outcome = (StopReason, Option<loomd_core::UsageStats>);
+async fn run_turn(
+    chain: &mut Chain,
+    active: &Active,
+    child: &mut Option<(Child, Events)>,
+    history: &str,
+    prompt: &str,
+    work: &mut String,
+) -> Result<Outcome> {
+    loop {
+        let body = if child.is_none() {
+            let pair = chain.open().await?;
+            *active.write().unwrap() = Some(pair.0.clone());
+            *child = Some(pair);
+            format!(
+                "<loomd_handoff>\nPrior conversation:\n{history}\nPartial work on the current request:\n{work}\n</loomd_handoff>\nContinue the request below. Verify the workspace and tool effects before acting; do not repeat completed actions.\n\n{prompt}"
+            )
+        } else {
+            prompt.to_owned()
+        };
+        let (driver, events) = child.as_mut().unwrap();
+        let provider = driver.provider_name().to_owned();
+        // Antigravity ACP can deliver the quota rejection as an ordinary
+        // message chunk followed by a *successful* end_turn (no RPC error).
+        // Match only the standalone vendor banner at the end of the stream,
+        // never arbitrary assistant prose mentioning quota.
+        let mut text_tail = String::new();
+        let failure = match driver.send_prompt(&body).await {
+            Err(e)
+                if matches!(e, CoreError::ProcessExited { .. }) || unavailable(&e.to_string()) =>
+            {
+                e.to_string()
+            }
+            Err(e) => return Err(e),
+            Ok(()) => loop {
+                let Some(event) = events.recv().await else {
+                    break "provider closed its event stream".into();
+                };
+                match &event {
+                    RuntimeEvent::TurnCompleted { stop_reason, usage } => {
+                        if matches!(stop_reason, StopReason::EndTurn | StopReason::Error)
+                            && chain.config.provider(&provider)?.driver
+                                == loomd_core::DriverKind::Acp
+                            && let Some(banner) = antigravity_quota_banner(&text_tail)
+                        {
+                            break banner.to_owned();
+                        }
+                        return Ok((stop_reason.clone(), usage.clone()));
+                    }
+                    RuntimeEvent::Error { message, fatal } if *fatal || unavailable(message) => {
+                        break message.clone();
+                    }
+                    RuntimeEvent::RateLimit(info)
+                        if matches!(
+                            info.status.to_ascii_lowercase().as_str(),
+                            "rejected" | "blocked" | "exceeded" | "exhausted" | "rate_limited"
+                        ) =>
+                    {
+                        break format!("rate limit: {}", info.status);
+                    }
+                    RuntimeEvent::TextDelta { text } => {
+                        append_tail(&mut text_tail, text);
+                        append_tail(work, text);
+                    }
+                    RuntimeEvent::ToolCall {
+                        id,
+                        title,
+                        status,
+                        input,
+                        output,
+                        ..
+                    } => append_tail(
+                        work,
+                        &format!(
+                            "\n[tool {id}: {title} {status:?}] {} {}\n",
+                            input.as_ref().map(ToString::to_string).unwrap_or_default(),
+                            output.as_deref().unwrap_or_default()
+                        ),
+                    ),
+                    RuntimeEvent::SessionStarted { .. } => {
+                        let model = driver
+                            .current_model()
+                            .map_or_else(|| provider.clone(), |m| format!("{provider}:{m}"));
+                        let _ = chain.tx.send(RuntimeEvent::SessionStarted {
+                            provider: provider.clone(),
+                            native_session_id: None,
+                            model: Some(model),
+                        });
+                        continue;
+                    }
+                    _ => (),
+                }
+                let _ = chain.tx.send(event);
+            },
+        };
+        retire(active, child).await;
+        chain.index += 1;
+        if chain.index == chain.config.defaults.ranking.len() {
+            return Err(error(format!(
+                "auto ranking exhausted after {provider}: {failure}"
+            )));
+        }
+        chain.notice(format!("Auto handoff from {provider}: {failure}"));
+    }
+}

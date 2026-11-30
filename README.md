@@ -38,6 +38,26 @@ cargo build --release
 ./target/release/loomd
 ```
 
+## Ranked provider/model failover
+
+Set a ranking in `~/.config/loomd/config.toml` (or replace the whole list in `.loomd.toml`):
+
+```toml
+[defaults]
+provider = "auto"
+ranking = [
+  { provider = "agy" },
+  { provider = "pi", model = "vendor/model-id" }, # replace with your exact model ID
+  { provider = "claude" },
+]
+```
+
+You can also keep a pinned default and select `--provider auto`, `/handoff auto`, or the **Auto (ranked)** ACP provider mode. A named provider never falls back. Each entry uses its own `model`, then `[providers.NAME].model`, then that CLI’s default; `--model` and `[defaults].model` do not override the ranking. The same provider can appear with different models or effort levels. For Pi and ACP providers exposing `thought_level` (such as Antigravity), add `effort = "medium"` or `effort = "high"` to an entry. Loomd checks that the provider accepted the setting before sending the prompt.
+
+Auto skips candidates that fail to start and continues an interrupted request on a blocking quota, recognized availability error, or disconnected process. The replacement gets the original request and a bounded transcript of recent conversation, partial output, and reported tool activity. This is a context handoff, **not a rollback**: work already performed remains in the workspace. Only list providers you trust with this context. An informational limit warning, cancellation, refusal, or ordinary request error does not advance the chain.
+
+The selected candidate stays active across turns. A turn never loops back to a failed candidate; exhaustion ends the turn with an error. A new request after exhaustion, or reloading a saved auto session, starts from the top. Reload uses loomd’s saved transcript, not another CLI’s native session ID. Auto supports declarative Pi resources; portable TypeScript extension sidecars require a pinned provider.
+
 ## Herdr Integration
 
 When `loomd` runs interactively inside a [Herdr](https://herdr.dev) terminal pane (`HERDR_ENV=1`, `HERDR_SOCKET_PATH`, and `HERDR_PANE_ID`), it automatically activates native pane-state reporting over Herdr's Unix domain socket (and is a zero-cost no-op outside Herdr):

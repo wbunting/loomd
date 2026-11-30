@@ -10,6 +10,7 @@
 //! - Clean 2-line Pi footer: `<cwd> (<branch>)` + left token telemetry / right `(<provider>) <model> • <thinking>`
 
 use std::path::Path;
+use std::time::Instant;
 
 use loomd_core::{ApprovalRequest, ToolCallStatus, UiDialogKind};
 use ratatui::Frame;
@@ -25,10 +26,13 @@ use crate::menu::{
     AutocompleteState, FilteredItem, PICKER_MAX_VISIBLE, PickerKind, PickerState,
     format_token_count,
 };
+use crate::selection::{
+    ScreenSnapshot, apply_selection_highlight, render_copied_badge,
+};
 use crate::theme::UiTheme;
 
 /// Render the full Pi-fidelity TUI frame.
-pub fn draw_ui(frame: &mut Frame<'_>, state: &AppState) {
+pub fn draw_ui(frame: &mut Frame<'_>, state: &mut AppState) {
     let area = frame.area();
     if area.height < 5 || area.width < 12 {
         return;
@@ -258,6 +262,27 @@ pub fn draw_ui(frame: &mut Frame<'_>, state: &AppState) {
 
     // 6. Render Pi 2-Line Footer (+ optional status badge line)
     render_footer(frame, footer_area, state);
+
+    // 7. Snapshot clean rendered screen for click-and-drag text extraction, then apply overlays.
+    let badge_text_color = state.theme.text;
+    let has_composer = !has_inline_approval && !has_inline_dialog && !has_picker;
+    state.screen = ScreenSnapshot {
+        area,
+        transcript_outer: transcript_area,
+        transcript_inner: transcript_area,
+        composer_outer: has_composer.then_some(main_panel_area),
+        composer_inner: has_composer.then_some(main_panel_area),
+        modal_outer: None,
+        modal_inner: None,
+        buffer: frame.buffer_mut().clone(),
+    };
+
+    if let Some(sel) = state.selection {
+        apply_selection_highlight(frame.buffer_mut(), &sel);
+    }
+    if state.is_copied_badge_visible(Instant::now()) {
+        render_copied_badge(frame.buffer_mut(), area, badge_text_color);
+    }
 }
 
 /// Build and render the borderless Pi transcript viewport.
@@ -1605,20 +1630,29 @@ fn format_footer_stats(state: &AppState) -> String {
 }
 
 fn format_footer_model(state: &AppState) -> String {
-    let (display_provider, display_model) = match state.model.as_deref() {
+    let (display_provider, display_model): (String, &str) = match state.model.as_deref() {
+        Some(m) if state.provider == "auto" => match m.split_once(':') {
+            Some((child_prov, child_model)) => {
+                let short_model = child_model
+                    .split_once('/')
+                    .map_or(child_model, |(_, id)| id);
+                (format!("auto:{child_prov}"), short_model)
+            }
+            None => (state.provider.clone(), m),
+        },
         Some(m) => match m.split_once('/') {
             Some((sub_prov, model_id)) => {
                 // When running on the native `pi` driver, show Pi's own model provider e.g. `(ai-router) gpt-6.1-sol`.
                 // When running on another harness (claude/codex/gemini/etc.), show the harness name e.g. `(claude) sonnet`.
                 if state.provider == "pi" {
-                    (sub_prov, model_id)
+                    (sub_prov.to_owned(), model_id)
                 } else {
-                    (state.provider.as_str(), model_id)
+                    (state.provider.clone(), model_id)
                 }
             }
-            None => (state.provider.as_str(), m),
+            None => (state.provider.clone(), m),
         },
-        None => (state.provider.as_str(), "default"),
+        None => (state.provider.clone(), "default"),
     };
 
     if state.thinking_level == loomd_core::ThinkingLevel::Off {

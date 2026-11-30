@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -16,8 +16,10 @@ use tokio::sync::{Mutex, RwLock, mpsc, oneshot};
 
 use crate::process::{shutdown_child, spawn_line_process};
 
+const MAX_MODEL_LIST_PAGES: usize = 20;
+
 type CodexPendingMap =
-    Arc<Mutex<HashMap<u64, oneshot::Sender<std::result::Result<Value, String>>>>>;
+    Arc<Mutex<Option<HashMap<u64, oneshot::Sender<std::result::Result<Value, String>>>>>>;
 
 /// Native `OpenAI` Codex CLI `app-server` stdio JSON-RPC driver.
 #[derive(Debug, Default)]
@@ -29,6 +31,7 @@ pub struct CodexSession {
     active_turn_id: Arc<RwLock<Option<String>>>,
     current_model: RwLock<Option<String>>,
     thinking_level: RwLock<Option<ThinkingLevel>>,
+    model_provider: RwLock<Option<String>>,
     pending_system_context: Mutex<Option<String>>,
     next_id: AtomicU64,
     stdin_tx: mpsc::UnboundedSender<String>,
@@ -41,7 +44,15 @@ impl CodexSession {
     async fn rpc_call(&self, method: &str, params: Value) -> Result<Value> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = oneshot::channel();
-        self.pending_rpc.lock().await.insert(id, tx);
+        self.pending_rpc
+            .lock()
+            .await
+            .as_mut()
+            .ok_or_else(|| CoreError::ProcessExited {
+                provider: self.provider_name.clone(),
+                detail: "stdout closed".into(),
+            })?
+            .insert(id, tx);
 
         let payload = json!({
             "jsonrpc": "2.0",
@@ -105,9 +116,7 @@ impl ProviderDriver for CodexDriver {
         )?;
 
         let (events_tx, events_rx) = mpsc::unbounded_channel();
-        let pending_rpc: Arc<
-            Mutex<HashMap<u64, oneshot::Sender<std::result::Result<Value, String>>>>,
-        > = Arc::new(Mutex::new(HashMap::new()));
+        let pending_rpc: CodexPendingMap = Arc::new(Mutex::new(Some(HashMap::new())));
         let pending_approvals: Arc<Mutex<HashMap<String, Value>>> =
             Arc::new(Mutex::new(HashMap::new()));
         let active_turn_id = Arc::new(RwLock::new(None));
@@ -135,7 +144,11 @@ impl ProviderDriver for CodexDriver {
 
                 if has_id && !has_method {
                     if let Some(id) = msg.get("id").and_then(Value::as_u64)
-                        && let Some(tx) = reader_rpc.lock().await.remove(&id)
+                        && let Some(tx) = reader_rpc
+                            .lock()
+                            .await
+                            .as_mut()
+                            .and_then(|pending| pending.remove(&id))
                     {
                         if let Some(err) = msg.get("error") {
                             let err_msg = err
@@ -172,10 +185,8 @@ impl ProviderDriver for CodexDriver {
                 }
             }
 
-            let mut pending = reader_rpc.lock().await;
-            for (_, tx) in pending.drain() {
-                let _ = tx.send(Err("codex app-server closed stdout".to_owned()));
-            }
+            // Atomically close the table: fail pending requests and reject new ones after EOF.
+            reader_rpc.lock().await.take();
         });
 
         let session = Arc::new(CodexSession {
@@ -183,7 +194,14 @@ impl ProviderDriver for CodexDriver {
             thread_id: RwLock::new(None),
             active_turn_id,
             current_model: RwLock::new(opts.model.clone()),
-            thinking_level: RwLock::new(opts.thinking_level.or(Some(ThinkingLevel::High))),
+            thinking_level: RwLock::new(
+                opts.effort
+                    .as_deref()
+                    .and_then(|s| s.parse::<ThinkingLevel>().ok())
+                    .or(opts.thinking_level)
+                    .or(Some(ThinkingLevel::High)),
+            ),
+            model_provider: RwLock::new(None),
             pending_system_context: Mutex::new(opts.system_context.clone()),
             next_id: AtomicU64::new(1),
             stdin_tx: spawned.stdin_tx,
@@ -250,6 +268,14 @@ impl ProviderDriver for CodexDriver {
             })?
             .to_owned();
         *session.thread_id.write().await = Some(tid.clone());
+
+        let (detected_model, detected_provider) = extract_codex_thread_model_info(&thread_result);
+        if let Some(model) = detected_model {
+            *session.current_model.write().await = Some(model);
+        }
+        if let Some(provider) = detected_provider {
+            *session.model_provider.write().await = Some(provider);
+        }
 
         let _ = events_tx.send(RuntimeEvent::SessionStarted {
             provider: opts.provider_name,
@@ -376,43 +402,34 @@ impl DriverSession for CodexSession {
     }
 
     async fn list_models(&self) -> Result<Vec<ModelInfo>> {
-        if let Ok(res) = self.rpc_call("model/list", json!({})).await {
-            let arr = res
-                .get("data")
-                .or_else(|| res.get("models"))
-                .and_then(Value::as_array);
-            if let Some(items) = arr {
-                let mut out = Vec::new();
-                for m in items {
-                    if let Some(id) = m
-                        .get("id")
-                        .or_else(|| m.get("model"))
-                        .and_then(Value::as_str)
-                    {
-                        let name = m
-                            .get("displayName")
-                            .or_else(|| m.get("name"))
-                            .and_then(Value::as_str)
-                            .unwrap_or(id)
-                            .to_owned();
-                        out.push(ModelInfo {
-                            id: id.to_owned(),
-                            name,
-                            provider: Some("openai".to_owned()),
-                            context_window: m
-                                .get("contextWindow")
-                                .or_else(|| m.get("modelContextWindow"))
-                                .and_then(Value::as_u64),
-                            supports_reasoning: Some(true),
-                        });
-                    }
-                }
-                if !out.is_empty() {
-                    return Ok(out);
+        let model_provider = self.model_provider.read().await.clone();
+        let mut models = Vec::new();
+        let mut seen_ids = HashSet::new();
+        let mut seen_cursors = HashSet::new();
+        let mut cursor: Option<String> = None;
+
+        for _ in 0..MAX_MODEL_LIST_PAGES {
+            let params = match cursor.as_deref() {
+                Some(c) => json!({ "cursor": c }),
+                None => json!({}),
+            };
+            let res = self.rpc_call("model/list", params).await?;
+            let (page_models, next_cursor) =
+                parse_codex_model_list_page(&res, model_provider.as_deref());
+            for model in page_models {
+                if seen_ids.insert(model.id.clone()) {
+                    models.push(model);
                 }
             }
+            match next_cursor {
+                Some(next) if seen_cursors.insert(next.clone()) => {
+                    cursor = Some(next);
+                }
+                _ => break,
+            }
         }
-        Ok(Vec::new())
+
+        Ok(models)
     }
 
     fn current_thinking_level(&self) -> Option<ThinkingLevel> {
@@ -722,4 +739,195 @@ fn toml_quote(s: &str) -> String {
         .replace('\r', "\\r")
         .replace('\t', "\\t");
     format!("\"{escaped}\"")
+}
+
+fn extract_codex_thread_model_info(thread_result: &Value) -> (Option<String>, Option<String>) {
+    let model = thread_result
+        .get("model")
+        .or_else(|| thread_result.pointer("/thread/model"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let provider = thread_result
+        .get("modelProvider")
+        .or_else(|| thread_result.pointer("/thread/modelProvider"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    (model, provider)
+}
+
+fn parse_codex_model_list_page(
+    response: &Value,
+    default_provider: Option<&str>,
+) -> (Vec<ModelInfo>, Option<String>) {
+    let mut models = Vec::new();
+    let entries = response
+        .get("data")
+        .or_else(|| response.get("models"))
+        .and_then(Value::as_array);
+    if let Some(arr) = entries {
+        for entry in arr {
+            if entry.get("hidden").and_then(Value::as_bool) == Some(true) {
+                continue;
+            }
+            let Some(id) = entry
+                .get("model")
+                .or_else(|| entry.get("id"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                continue;
+            };
+            let name = entry
+                .get("displayName")
+                .or_else(|| entry.get("name"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(id)
+                .to_owned();
+            let provider = entry
+                .get("modelProvider")
+                .or_else(|| entry.get("provider"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .or_else(|| default_provider.map(str::to_owned));
+            models.push(ModelInfo {
+                id: id.to_owned(),
+                name,
+                provider,
+                context_window: None,
+                supports_reasoning: None,
+            });
+        }
+    }
+    let next_cursor = response
+        .get("nextCursor")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    (models, next_cursor)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use loomd_core::DriverKind;
+
+    use super::*;
+
+    #[test]
+    fn extract_thread_model_info_handles_top_level_and_nested() {
+        let top = json!({
+            "thread": { "id": "t-1", "model": "nested-model", "modelProvider": "nested-prov" },
+            "model": "gpt-6.2-sol",
+            "modelProvider": "openai"
+        });
+        assert_eq!(
+            extract_codex_thread_model_info(&top),
+            (Some("gpt-6.2-sol".to_owned()), Some("openai".to_owned()))
+        );
+
+        let nested = json!({
+            "thread": { "id": "t-2", "model": "gpt-6.2-astra", "modelProvider": "azure" }
+        });
+        assert_eq!(
+            extract_codex_thread_model_info(&nested),
+            (Some("gpt-6.2-astra".to_owned()), Some("azure".to_owned()))
+        );
+    }
+
+    #[test]
+    fn parse_model_list_skips_hidden_and_extracts_cursor() {
+        let page = json!({
+            "data": [
+                { "id": "gpt-6.2-sol", "model": "gpt-6.2-sol", "displayName": "GPT-6.2-Sol", "hidden": false },
+                { "id": "internal-hidden", "model": "internal-hidden", "displayName": "Hidden", "hidden": true },
+                { "id": "gpt-6.2-astra", "displayName": "GPT-6.2-Astra" }
+            ],
+            "nextCursor": "cursor-2"
+        });
+        let (models, next) = parse_codex_model_list_page(&page, Some("openai"));
+        assert_eq!(next.as_deref(), Some("cursor-2"));
+        assert_eq!(models.len(), 2);
+        assert_eq!(models[0].id, "gpt-6.2-sol");
+        assert_eq!(models[0].name, "GPT-6.2-Sol");
+        assert_eq!(models[0].provider.as_deref(), Some("openai"));
+        assert_eq!(models[1].id, "gpt-6.2-astra");
+        assert_eq!(models[1].name, "GPT-6.2-Astra");
+    }
+
+    #[tokio::test]
+    async fn codex_driver_detects_model_and_paginates_model_list() {
+        let script = r#"
+import json, sys
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    mid = msg.get("id")
+    method = msg.get("method")
+    params = msg.get("params") or {}
+    if method == "initialize":
+        resp = {"id": mid, "result": {"userAgent": "fake-codex"}}
+    elif method == "thread/start":
+        resp = {"id": mid, "result": {"thread": {"id": "thr-1"}, "model": "gpt-6.2-sol", "modelProvider": "openai"}}
+    elif method == "model/list":
+        cursor = params.get("cursor")
+        if not cursor:
+            resp = {"id": mid, "result": {
+                "data": [
+                    {"id": "gpt-6.2-sol", "model": "gpt-6.2-sol", "displayName": "GPT-6.2-Sol", "hidden": False},
+                    {"id": "hidden-x", "model": "hidden-x", "displayName": "Hidden", "hidden": True}
+                ],
+                "nextCursor": "p2"
+            }}
+        else:
+            resp = {"id": mid, "result": {
+                "data": [
+                    {"id": "gpt-6.2-sol", "model": "gpt-6.2-sol", "displayName": "GPT-6.2-Sol", "hidden": False},
+                    {"id": "gpt-6.2-astra", "model": "gpt-6.2-astra", "displayName": "GPT-6.2-Astra", "hidden": False}
+                ],
+                "nextCursor": None
+            }}
+    else:
+        resp = {"id": mid, "result": {}}
+    print(json.dumps(resp), flush=True)
+"#;
+        let cfg = ProviderConfig {
+            driver: DriverKind::CodexAppServer,
+            command: vec!["python3".to_owned(), "-u".to_owned(), "-c".to_owned(), script.to_owned()],
+            env: BTreeMap::new(),
+            model: None,
+            description: None,
+            enabled: Some(true),
+        };
+        let opts = SessionStartOptions::new(
+            "codex".to_owned(),
+            std::env::temp_dir(),
+            ApprovalMode::Ask,
+            None,
+            None,
+        );
+        let (session, _rx) = CodexDriver.start_session(&cfg, opts).await.unwrap();
+        assert_eq!(session.current_model().as_deref(), Some("gpt-6.2-sol"));
+
+        let models = session.list_models().await.unwrap();
+        let ids: Vec<&str> = models.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(ids, vec!["gpt-6.2-sol", "gpt-6.2-astra"]);
+        assert_eq!(models[0].provider.as_deref(), Some("openai"));
+
+        session.set_model("gpt-6.2-astra").await.unwrap();
+        assert_eq!(session.current_model().as_deref(), Some("gpt-6.2-astra"));
+        let _ = session.close().await;
+    }
 }

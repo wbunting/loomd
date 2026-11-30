@@ -17,7 +17,7 @@ use tokio::sync::{Mutex, RwLock, mpsc, oneshot};
 use crate::process::{shutdown_child, spawn_line_process};
 
 type PiPendingMap =
-    Arc<Mutex<HashMap<String, oneshot::Sender<std::result::Result<Value, String>>>>>;
+    Arc<Mutex<Option<HashMap<String, oneshot::Sender<std::result::Result<Value, String>>>>>>;
 
 /// Native Pi Coding Agent JSONL RPC driver (`pi --mode rpc`).
 #[derive(Debug, Default)]
@@ -42,7 +42,15 @@ impl PiRpcSession {
             obj.insert("id".to_owned(), Value::String(id.clone()));
         }
         let (tx, rx) = oneshot::channel();
-        self.pending_rpc.lock().await.insert(id, tx);
+        self.pending_rpc
+            .lock()
+            .await
+            .as_mut()
+            .ok_or_else(|| CoreError::ProcessExited {
+                provider: self.provider_name.clone(),
+                detail: "stdout closed".into(),
+            })?
+            .insert(id, tx);
 
         self.stdin_tx
             .send(cmd.to_string())
@@ -85,9 +93,13 @@ impl ProviderDriver for PiRpcDriver {
             args.push("--model".to_owned());
             args.push(model.clone());
         }
-        if let Some(level) = opts.thinking_level {
+        if let Some(level) = opts
+            .effort
+            .as_deref()
+            .or_else(|| opts.thinking_level.map(ThinkingLevel::as_str))
+        {
             args.push("--thinking".to_owned());
-            args.push(level.as_str().to_owned());
+            args.push(level.to_owned());
         }
         if let Some(ref resume_id) = opts.resume_native_id {
             args.push("--session".to_owned());
@@ -115,9 +127,7 @@ impl ProviderDriver for PiRpcDriver {
         )?;
 
         let (events_tx, events_rx) = mpsc::unbounded_channel();
-        let pending_rpc: Arc<
-            Mutex<HashMap<String, oneshot::Sender<std::result::Result<Value, String>>>>,
-        > = Arc::new(Mutex::new(HashMap::new()));
+        let pending_rpc: PiPendingMap = Arc::new(Mutex::new(Some(HashMap::new())));
         let context_window: Arc<RwLock<Option<u64>>> = Arc::new(RwLock::new(None));
 
         let reader_rpc = Arc::clone(&pending_rpc);
@@ -144,7 +154,11 @@ impl ProviderDriver for PiRpcDriver {
                 match msg_type {
                     "response" => {
                         if let Some(id) = msg.get("id").and_then(Value::as_str)
-                            && let Some(tx) = reader_rpc.lock().await.remove(id)
+                            && let Some(tx) = reader_rpc
+                                .lock()
+                                .await
+                                .as_mut()
+                                .and_then(|pending| pending.remove(id))
                         {
                             let success =
                                 msg.get("success").and_then(Value::as_bool).unwrap_or(false);
@@ -267,8 +281,34 @@ impl ProviderDriver for PiRpcDriver {
                         }
                     }
                     "agent_end" => {
+                        let last = msg
+                            .get("messages")
+                            .and_then(Value::as_array)
+                            .and_then(|msgs| {
+                                msgs.iter().rev().find(|m| {
+                                    m.get("role").and_then(Value::as_str) == Some("assistant")
+                                })
+                            });
+                        let stop_reason = match last
+                            .and_then(|m| m.get("stopReason"))
+                            .and_then(Value::as_str)
+                        {
+                            Some("error") => {
+                                let message = last
+                                    .and_then(|m| m.get("errorMessage"))
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("Pi returned an error");
+                                let _ = reader_events.send(RuntimeEvent::Error {
+                                    message: message.into(),
+                                    fatal: false,
+                                });
+                                StopReason::Error
+                            }
+                            Some("aborted") => StopReason::Cancelled,
+                            _ => StopReason::EndTurn,
+                        };
                         let _ = reader_events.send(RuntimeEvent::TurnCompleted {
-                            stop_reason: StopReason::EndTurn,
+                            stop_reason,
                             usage: last_usage.take(),
                         });
                     }
@@ -278,10 +318,8 @@ impl ProviderDriver for PiRpcDriver {
                 }
             }
 
-            let mut pending = reader_rpc.lock().await;
-            for (_, tx) in pending.drain() {
-                let _ = tx.send(Err("pi process closed stdout".to_owned()));
-            }
+            // Atomically close the table: fail pending requests and reject new ones after EOF.
+            reader_rpc.lock().await.take();
         });
 
         let session = Arc::new(PiRpcSession {
@@ -297,12 +335,38 @@ impl ProviderDriver for PiRpcDriver {
         });
 
         // Query initial state (active model + thinking level + context window + session ID)
-        if let Ok(state) = session.rpc_command(json!({ "type": "get_state" })).await {
+        let state = session.rpc_command(json!({ "type": "get_state" })).await;
+        let state = if opts.require_model {
+            Some(state?)
+        } else {
+            state.ok()
+        };
+        if let Some(state) = state {
+            if let Some(level) = opts.effort.as_deref()
+                && state.get("thinkingLevel").and_then(Value::as_str) != Some(level)
+            {
+                return Err(CoreError::Protocol {
+                    provider: opts.provider_name,
+                    message: format!("Pi did not select requested thinking level {level}"),
+                });
+            }
             if let Some(model_id) = state.pointer("/model/id").and_then(Value::as_str) {
                 let provider_prefix = state
                     .pointer("/model/provider")
                     .and_then(Value::as_str)
                     .map_or_else(|| model_id.to_owned(), |p| format!("{p}/{model_id}"));
+                if opts.require_model
+                    && opts.model.as_ref().is_some_and(|requested| {
+                        requested != model_id && requested != &provider_prefix
+                    })
+                {
+                    return Err(CoreError::Protocol {
+                        provider: opts.provider_name,
+                        message: format!(
+                            "Pi selected {provider_prefix} instead of the ranked model"
+                        ),
+                    });
+                }
                 *session.current_model.write().await = Some(provider_prefix);
             }
             if let Some(cw) = state.pointer("/model/contextWindow").and_then(Value::as_u64) {
@@ -470,7 +534,22 @@ impl DriverSession for PiRpcSession {
         if let Some(cw) = data.get("contextWindow").and_then(Value::as_u64) {
             *self.context_window.write().await = Some(cw);
         }
-        *self.current_model.write().await = Some(model.to_owned());
+        let resolved = data
+            .get("id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map_or_else(
+                || model.to_owned(),
+                |id| {
+                    data.get("provider")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|p| !p.is_empty())
+                        .map_or_else(|| id.to_owned(), |p| format!("{p}/{id}"))
+                },
+            );
+        *self.current_model.write().await = Some(resolved);
         Ok(())
     }
 
@@ -481,8 +560,18 @@ impl DriverSession for PiRpcSession {
         let mut out = Vec::new();
         if let Some(arr) = data.get("models").and_then(Value::as_array) {
             for m in arr {
-                if let Some(id) = m.get("id").and_then(Value::as_str) {
-                    let provider = m.get("provider").and_then(Value::as_str).map(str::to_owned);
+                if let Some(id) = m
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    let provider = m
+                        .get("provider")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned);
                     let full_id = match &provider {
                         Some(p) => format!("{p}/{id}"),
                         None => id.to_owned(),
@@ -490,6 +579,8 @@ impl DriverSession for PiRpcSession {
                     let name = m
                         .get("name")
                         .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
                         .unwrap_or(&full_id)
                         .to_owned();
                     let context_window = m.get("contextWindow").and_then(Value::as_u64);

@@ -9,7 +9,7 @@ use loomd_core::{
     ApprovalDecision, ApprovalMode, Config, DriverFactory, RuntimeEvent, SessionStartOptions,
     SessionStore, StopReason, UiDialogResponse,
 };
-use loomd_drivers::{DefaultDriverFactory, check_providers_health};
+use loomd_drivers::{DefaultDriverFactory, StartedSession, check_providers_health, start_selected};
 use loomd_pi_compat::{
     ExpandedInput, PiCompatRegistry, extension_tier_counts, run_mcp_bridge_stdio,
 };
@@ -399,7 +399,7 @@ async fn run_headless(
             .clone()
             .or(args.provider.clone())
             .unwrap_or_else(|| rec.provider.clone());
-        if requested != rec.provider || args.handoff.is_some() {
+        if requested != rec.provider || args.handoff.is_some() || requested == "auto" {
             let handoff = store.build_handoff_context(&rec.id, 16_000)?;
             (rec.id, requested, None, Some(handoff))
         } else {
@@ -416,32 +416,24 @@ async fn run_headless(
     };
 
     let pi_compat = PiCompatRegistry::load(&config.pi_compat, cwd);
-    let provider_cfg = config.provider(&target_provider)?;
-    let model = args
-        .model
-        .or_else(|| provider_cfg.model.clone())
-        .or_else(|| config.defaults.model.clone());
-
-    let mut start_opts = SessionStartOptions::new(
+    let model = args.model;
+    let start_opts = SessionStartOptions::new(
         target_provider.clone(),
         cwd.to_path_buf(),
         approval,
         model.clone(),
         resume_native_id,
     );
-    let bridge = pi_compat
-        .prepare_session(&config.pi_compat, provider_cfg.driver, &mut start_opts)
-        .await
-        .map(|(b, _rx)| b);
-
-    let (driver, mut events_rx) = factory
-        .start(&target_provider, provider_cfg, start_opts)
-        .await?;
+    let StartedSession {
+        driver,
+        events: mut events_rx,
+        bridge,
+        ..
+    } = start_selected(config, factory, &pi_compat, start_opts).await?;
 
     let mut expanded_prompt = match pi_compat.expand_slash_input(&prompt) {
         Some(
-            ExpandedInput::Skill { expanded, .. }
-            | ExpandedInput::PromptTemplate { expanded, .. },
+            ExpandedInput::Skill { expanded, .. } | ExpandedInput::PromptTemplate { expanded, .. },
         ) => expanded,
         None => prompt.clone(),
     };
@@ -556,6 +548,11 @@ async fn run_headless(
                     .respond_ui_dialog(&dlg.request_id, UiDialogResponse::Cancelled)
                     .await;
             }
+            RuntimeEvent::Notice { message, .. }
+                if target_provider == "auto" && matches!(args.format, OutputFormat::Text) =>
+            {
+                eprintln!("[loomd] {message}");
+            }
             RuntimeEvent::Notice { .. }
             | RuntimeEvent::UiStatus { .. }
             | RuntimeEvent::UiWidget { .. }
@@ -617,6 +614,9 @@ async fn run_headless(
             println!("{}", serde_json::to_string_pretty(&summary)?);
         }
         OutputFormat::StreamJson => {}
+    }
+    if target_provider == "auto" && final_stop == StopReason::Error {
+        bail!("auto turn failed: {}", errors.join("; "));
     }
 
     Ok(())

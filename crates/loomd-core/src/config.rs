@@ -191,11 +191,21 @@ impl std::fmt::Display for DriverKind {
     }
 }
 
+/// One candidate in the opt-in auto routing chain.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RankedProvider {
+    pub provider: String,
+    pub model: Option<String>,
+    pub effort: Option<String>,
+}
+
 /// Global defaults section in `config.toml`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct DefaultsConfig {
     pub provider: String,
+    pub ranking: Vec<RankedProvider>,
     pub model: Option<String>,
     pub approval: ApprovalMode,
     pub store: Option<PathBuf>,
@@ -205,6 +215,7 @@ impl Default for DefaultsConfig {
     fn default() -> Self {
         Self {
             provider: "pi".to_owned(),
+            ranking: Vec::new(),
             model: None,
             approval: ApprovalMode::Ask,
             store: None,
@@ -481,6 +492,7 @@ struct PartialPiCompatConfig {
 #[derive(Debug, Default, Deserialize)]
 struct PartialDefaults {
     provider: Option<String>,
+    ranking: Option<Vec<RankedProvider>>,
     model: Option<String>,
     approval: Option<ApprovalMode>,
     store: Option<PathBuf>,
@@ -552,6 +564,9 @@ impl Config {
         if let Some(defaults) = partial.defaults {
             if let Some(provider) = defaults.provider {
                 self.defaults.provider = provider;
+            }
+            if let Some(ranking) = defaults.ranking {
+                self.defaults.ranking = ranking;
             }
             if defaults.model.is_some() {
                 self.defaults.model = defaults.model;
@@ -639,7 +654,43 @@ impl Config {
                 )));
             }
         }
-        if !self.providers.contains_key(&self.defaults.provider) {
+        if self.providers.contains_key("auto") {
+            return Err(CoreError::Config("provider name 'auto' is reserved".into()));
+        }
+        let mut candidates = std::collections::HashSet::new();
+        for entry in &self.defaults.ranking {
+            let cfg = self.provider(&entry.provider)?;
+            if let Some(level) = entry.effort.as_deref()
+                && (!matches!(cfg.driver, DriverKind::PiRpc | DriverKind::Acp)
+                    || !matches!(
+                        level,
+                        "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max"
+                    ))
+            {
+                return Err(CoreError::Config(format!(
+                    "unsupported ranked effort {level:?} for {}",
+                    entry.provider
+                )));
+            }
+            if entry.model.as_ref().is_some_and(|m| m.trim().is_empty())
+                || !candidates.insert((
+                    &entry.provider,
+                    entry.model.as_ref().or(cfg.model.as_ref()),
+                    entry.effort.as_ref(),
+                ))
+            {
+                return Err(CoreError::Config(format!(
+                    "invalid or duplicate defaults.ranking entry: {entry:?}"
+                )));
+            }
+        }
+        if self.defaults.provider == "auto" {
+            if self.defaults.ranking.is_empty() {
+                return Err(CoreError::Config(
+                    "auto requires a nonempty defaults.ranking".into(),
+                ));
+            }
+        } else if !self.providers.contains_key(&self.defaults.provider) {
             return Err(CoreError::Config(format!(
                 "default provider '{}' is not defined in [providers]",
                 self.defaults.provider
@@ -683,6 +734,35 @@ mod tests {
         for name in ["agy", "gemini", "opencode", "pi", "claude", "codex"] {
             assert!(cfg.provider(name).is_ok(), "missing provider {name}");
         }
+    }
+
+    #[test]
+    fn auto_requires_distinct_enabled_candidates_and_project_ranking_replaces_user_list() {
+        let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        std::fs::create_dir(&dir).unwrap();
+        let user = dir.join("user.toml");
+        let project = dir.join(".loomd.toml");
+        std::fs::write(
+            &user,
+            "[defaults]\nprovider='auto'\nranking=[{provider='agy'}]",
+        )
+        .unwrap();
+        std::fs::write(
+            &project,
+            "[defaults]\nranking=[{provider='pi',model='one'},{provider='pi',model='two'}]",
+        )
+        .unwrap();
+        let mut cfg = Config::load(Some(&user), Some(&dir)).unwrap();
+        assert_eq!(cfg.defaults.ranking.len(), 2);
+        assert_eq!(cfg.defaults.ranking[0].model.as_deref(), Some("one"));
+        cfg.defaults.ranking[1].model = Some("one".into());
+        assert!(cfg.validate().is_err());
+        cfg.defaults.ranking.pop();
+        cfg.providers.get_mut("pi").unwrap().enabled = Some(false);
+        assert!(cfg.validate().is_err());
+        cfg.defaults.ranking.clear();
+        assert!(cfg.validate().is_err());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

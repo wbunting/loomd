@@ -6,6 +6,7 @@ pub mod fuzzy;
 pub mod markdown;
 pub mod menu;
 pub mod render;
+pub mod selection;
 pub mod theme;
 
 use std::io::{self, Write};
@@ -16,7 +17,7 @@ use std::time::{Duration, Instant};
 
 use crossterm::event::{
     DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture, Event,
-    EventStream, KeyCode, KeyEvent, KeyModifiers, MouseEventKind,
+    EventStream, KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
 use crossterm::execute;
 use crossterm::terminal::{
@@ -33,13 +34,13 @@ use loomd_core::{
     SessionStartOptions, SessionStore, SlashCommandInfo, StopReason, ThinkingLevel, UiDialogKind,
     UiDialogResponse, UiWidgetPlacement,
 };
-use loomd_drivers::check_providers_health;
+use loomd_drivers::{StartedSession, check_providers_health, start_selected};
 use loomd_pi_compat::{
     BridgeAction, ExpandedInput, PiCompatRegistry, PiExtensionBridge, extension_tier_counts,
 };
+use ratatui::Terminal;
 use ratatui::backend::{CrosstermBackend, TestBackend};
 use ratatui::style::{Color, Modifier};
-use ratatui::Terminal;
 use tokio::sync::{mpsc, oneshot};
 
 use crate::app::{
@@ -52,6 +53,7 @@ use crate::menu::{
     thinking_items,
 };
 use crate::render::draw_ui;
+use crate::selection::copy_to_clipboard;
 use crate::theme::UiTheme;
 
 /// Launch parameters for the interactive TUI.
@@ -87,7 +89,7 @@ struct ActiveRuntime {
     bridge: Option<Arc<PiExtensionBridge>>,
     bridge_rx: Option<mpsc::UnboundedReceiver<BridgeAction>>,
     provider_commands: Vec<SlashCommandInfo>,
-    driver_kind: DriverKind,
+    driver_kind: Option<DriverKind>,
 }
 
 fn spawn_model_prefetch(driver: Arc<dyn DriverSession>) -> oneshot::Receiver<Vec<ModelInfo>> {
@@ -273,27 +275,22 @@ pub async fn run_tui(
         .as_deref()
         .and_then(|s| s.parse::<ThinkingLevel>().ok());
 
-    let provider_cfg = config.provider(&initial_provider)?.clone();
     let mut start_opts = SessionStartOptions::new(
         initial_provider.clone(),
         opts.cwd.clone(),
         opts.approval,
-        initial_model.clone().or_else(|| provider_cfg.model.clone()),
+        initial_model.clone(),
         resume_native_id,
     );
     start_opts.thinking_level = initial_thinking;
 
-    let bridge_pair = pi_compat
-        .prepare_session(&config.pi_compat, provider_cfg.driver, &mut start_opts)
-        .await;
-    let (bridge, bridge_rx) = match bridge_pair {
-        Some((b, rx)) => (Some(b), Some(rx)),
-        None => (None, None),
-    };
-
-    let (driver, events_rx) = factory
-        .start(&initial_provider, &provider_cfg, start_opts)
-        .await?;
+    let StartedSession {
+        driver,
+        events: events_rx,
+        bridge,
+        bridge_events: bridge_rx,
+        kind: driver_kind,
+    } = start_selected(&config, &factory, &pi_compat, start_opts).await?;
     let provider_commands = driver.list_commands().await.unwrap_or_default();
     if let Some(ref b) = bridge {
         b.notify_event("session_start", serde_json::json!({})).await;
@@ -370,7 +367,11 @@ pub async fn run_tui(
         thinking_levels_rx,
         bash_rx: None,
         bash_abort_tx: None,
-        pending_handoff: None,
+        pending_handoff: if resumed_existing && initial_provider == "auto" {
+            Some(store.build_handoff_context(&session_record.id, 16_000)?)
+        } else {
+            None
+        },
         assistant_buf: String::new(),
         herdr,
         turn_blocked_by_error: false,
@@ -378,7 +379,7 @@ pub async fn run_tui(
         bridge,
         bridge_rx,
         provider_commands,
-        driver_kind: provider_cfg.driver,
+        driver_kind,
     };
 
     // Enter terminal raw mode with RAII-like cleanup guarantee.
@@ -454,6 +455,7 @@ async fn tui_event_loop(
                 if state.streaming || state.running_bash {
                     state.spinner_tick = state.spinner_tick.wrapping_add(1);
                 }
+                state.expire_copied_badge(Instant::now());
                 if let Some(armed) = state.ctrl_c_armed_at
                     && armed.elapsed() > Duration::from_millis(1800)
                 {
@@ -605,36 +607,16 @@ async fn tui_event_loop(
                         }
                     }
                     Some(Ok(Event::Paste(pasted))) => {
-                        if let Some(picker) = state.picker.as_mut() {
-                            for ch in pasted.chars().filter(|c| !c.is_control()) {
-                                picker.insert_char(ch);
-                            }
-                        } else if let Some(dlg) = state.pending_dialog.as_mut() {
-                            if matches!(dlg.request.kind, UiDialogKind::Input | UiDialogKind::Editor) {
-                                dlg.text_input.push_str(&pasted);
-                            }
-                        } else {
-                            state.editor.insert_str(&pasted);
-                            state.refresh_autocomplete(cwd, store);
+                        handle_paste_event(&pasted, cwd, store, state);
+                    }
+                    Some(Ok(Event::Mouse(mouse))) => {
+                        if let Some(copied) = handle_mouse_event(mouse, state, Instant::now()) {
+                            copy_to_clipboard(terminal.backend_mut(), &copied);
                         }
                     }
-                    Some(Ok(Event::Mouse(mouse))) => match mouse.kind {
-                        MouseEventKind::ScrollUp => {
-                            if let Some(picker) = state.picker.as_mut() {
-                                picker.move_up();
-                            } else {
-                                state.scroll_from_bottom = state.scroll_from_bottom.saturating_add(3);
-                            }
-                        }
-                        MouseEventKind::ScrollDown => {
-                            if let Some(picker) = state.picker.as_mut() {
-                                picker.move_down();
-                            } else {
-                                state.scroll_from_bottom = state.scroll_from_bottom.saturating_sub(3);
-                            }
-                        }
-                        _ => {}
-                    },
+                    Some(Ok(Event::Resize(_, _))) => {
+                        state.clear_selection();
+                    }
                     Some(Err(err)) => return Err(err.into()),
                     None => break,
                     _ => {}
@@ -644,6 +626,97 @@ async fn tui_event_loop(
     }
 
     Ok(())
+}
+
+/// Handle a terminal mouse event (wheel scroll or click-and-drag text selection).
+/// Returns `Some(text)` when a drag or multi-click finishes over non-empty text and should be
+/// copied to the clipboard.
+fn handle_mouse_event(mouse: MouseEvent, state: &mut AppState, now: Instant) -> Option<String> {
+    match mouse.kind {
+        MouseEventKind::ScrollUp => {
+            state.clear_idle_selection();
+            if let Some(picker) = state.picker.as_mut() {
+                picker.move_up();
+            } else {
+                state.scroll_from_bottom = state.scroll_from_bottom.saturating_add(3);
+            }
+            None
+        }
+        MouseEventKind::ScrollDown => {
+            state.clear_idle_selection();
+            if let Some(picker) = state.picker.as_mut() {
+                picker.move_down();
+            } else {
+                state.scroll_from_bottom = state.scroll_from_bottom.saturating_sub(3);
+            }
+            None
+        }
+        MouseEventKind::Down(MouseButton::Left) => {
+            state.begin_selection(mouse.column, mouse.row, now);
+            None
+        }
+        MouseEventKind::Drag(MouseButton::Left) => {
+            state.update_selection(mouse.column, mouse.row);
+            None
+        }
+        MouseEventKind::Up(MouseButton::Left) => {
+            state.finish_selection(mouse.column, mouse.row, now)
+        }
+        _ => None,
+    }
+}
+
+fn sanitize_single_line_paste(text: &str) -> String {
+    let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+    let trimmed = normalized.trim_end_matches('\n');
+    let mut out = String::with_capacity(trimmed.len());
+    for ch in trimmed.chars() {
+        if ch == '\n' || ch == '\t' {
+            out.push(' ');
+        } else if !ch.is_control() {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+fn sanitize_editor_paste(text: &str) -> String {
+    let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+    let trimmed = normalized.trim_end_matches('\n');
+    let mut out = String::with_capacity(trimmed.len());
+    for ch in trimmed.chars() {
+        if ch == '\n' || ch == '\t' || !ch.is_control() {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+fn handle_paste_event(text: &str, cwd: &Path, store: &SessionStore, state: &mut AppState) {
+    state.clear_idle_selection();
+    if state.pending_approval.is_some() {
+        return;
+    }
+    if let Some(dlg) = state.pending_dialog.as_mut() {
+        if matches!(dlg.request.kind, UiDialogKind::Input | UiDialogKind::Editor) {
+            let cleaned = sanitize_single_line_paste(text);
+            dlg.text_input.push_str(&cleaned);
+        }
+        return;
+    }
+    if let Some(picker) = state.picker.as_mut() {
+        let cleaned = sanitize_single_line_paste(text);
+        if !cleaned.is_empty() {
+            picker.insert_str(&cleaned);
+        }
+        return;
+    }
+    let cleaned = sanitize_editor_paste(text);
+    if cleaned.is_empty() {
+        return;
+    }
+    state.editor.insert_str(&cleaned);
+    state.refresh_autocomplete(cwd, store);
 }
 
 /// Suspend raw mode, open current editor text in `$VISUAL` / `$EDITOR` / `nano`, and restore TUI (`Ctrl+G`).
@@ -878,6 +951,8 @@ async fn handle_key_event(
     state: &mut AppState,
     runtime: &mut ActiveRuntime,
 ) -> Result<bool> {
+    state.clear_idle_selection();
+
     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
     let alt = key.modifiers.contains(KeyModifiers::ALT);
     let shift = key.modifiers.contains(KeyModifiers::SHIFT);
@@ -1436,6 +1511,8 @@ async fn handle_picker_key(
     state: &mut AppState,
     runtime: &mut ActiveRuntime,
 ) -> Result<bool> {
+    state.clear_idle_selection();
+
     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
     let alt = key.modifiers.contains(KeyModifiers::ALT);
 
@@ -1746,13 +1823,22 @@ async fn cycle_model(
     let next_id = state.cached_models[next_idx].id.clone();
     match runtime.driver.set_model(&next_id).await {
         Ok(()) => {
-            state.model = Some(next_id.clone());
+            let effective_model = runtime
+                .driver
+                .current_model()
+                .unwrap_or_else(|| next_id.clone());
+            state.model = Some(effective_model.clone());
             state.sync_context_window_from_models();
-            let _ = store.update_session_runtime(session_id, &state.provider, Some(&next_id), None);
+            let _ = store.update_session_runtime(
+                session_id,
+                &state.provider,
+                Some(&effective_model),
+                None,
+            );
             runtime
                 .herdr
                 .report_metadata(&state.provider, state.model.as_deref());
-            state.set_notice(format!("Model: {next_id}"));
+            state.set_notice(format!("Model: {effective_model}"));
         }
         Err(err) => state.push_notice(format!("Model switch failed: {err}"), NoticeLevel::Error),
     }
@@ -2114,18 +2200,22 @@ async fn handle_slash_command(
         }
         SlashCommand::Model(Some(model_id)) => match runtime.driver.set_model(&model_id).await {
             Ok(()) => {
-                state.model = Some(model_id.clone());
+                let effective_model = runtime
+                    .driver
+                    .current_model()
+                    .unwrap_or_else(|| model_id.clone());
+                state.model = Some(effective_model.clone());
                 state.sync_context_window_from_models();
                 let _ = store.update_session_runtime(
                     session_id,
                     &state.provider,
-                    Some(&model_id),
+                    Some(&effective_model),
                     None,
                 );
                 runtime
                     .herdr
                     .report_metadata(&state.provider, state.model.as_deref());
-                state.set_notice(format!("Model: {model_id}"));
+                state.set_notice(format!("Model: {effective_model}"));
             }
             Err(err) => state.push_notice(format!("Model switch failed: {err}"), NoticeLevel::Error),
         },
@@ -2253,11 +2343,6 @@ async fn handle_slash_command(
         }
         SlashCommand::Resume(Some(id_prefix)) => match store.get_session(&id_prefix)? {
             Some(rec) => {
-                let provider_cfg = config.provider(&rec.provider)?.clone();
-                if let Some(ref b) = runtime.bridge {
-                    b.shutdown().await;
-                }
-                let _ = runtime.driver.close().await;
                 let mut start_opts = SessionStartOptions::new(
                     rec.provider.clone(),
                     cwd.to_path_buf(),
@@ -2266,17 +2351,17 @@ async fn handle_slash_command(
                     rec.native_session_id.clone(),
                 );
                 start_opts.thinking_level = Some(state.thinking_level);
-                let bridge_pair = runtime
-                    .pi_compat
-                    .prepare_session(&config.pi_compat, provider_cfg.driver, &mut start_opts)
-                    .await;
-                let (new_bridge, new_bridge_rx) = match bridge_pair {
-                    Some((b, rx)) => (Some(b), Some(rx)),
-                    None => (None, None),
-                };
-                let (new_driver, new_rx) = factory
-                    .start(&rec.provider, &provider_cfg, start_opts)
-                    .await?;
+                let StartedSession {
+                    driver: new_driver,
+                    events: new_rx,
+                    bridge: new_bridge,
+                    bridge_events: new_bridge_rx,
+                    kind,
+                } = start_selected(config, factory, &runtime.pi_compat, start_opts).await?;
+                if let Some(ref b) = runtime.bridge {
+                    b.shutdown().await;
+                }
+                let _ = runtime.driver.close().await;
                 let new_commands = new_driver.list_commands().await.unwrap_or_default();
                 if let Some(ref b) = new_bridge {
                     b.notify_event("session_start", serde_json::json!({})).await;
@@ -2317,8 +2402,12 @@ async fn handle_slash_command(
                 runtime.bridge = new_bridge;
                 runtime.bridge_rx = new_bridge_rx;
                 runtime.provider_commands = new_commands;
-                runtime.driver_kind = provider_cfg.driver;
-                runtime.pending_handoff = None;
+                runtime.driver_kind = kind;
+                runtime.pending_handoff = if rec.provider == "auto" {
+                    Some(store.build_handoff_context(session_id, 16_000)?)
+                } else {
+                    None
+                };
                 runtime.turn_blocked_by_error = false;
                 state.streaming = false;
                 state.pending_approval = None;
@@ -2360,7 +2449,7 @@ async fn handle_slash_command(
         }
         SlashCommand::Mcp => {
             let mut items: Vec<MenuItem> = Vec::new();
-            if runtime.driver_kind == DriverKind::PiRpc {
+            if runtime.driver_kind == Some(DriverKind::PiRpc) {
                 items.push(MenuItem {
                     value: "native-pi".to_owned(),
                     label: "Native Pi Runtime".to_owned(),
@@ -2419,10 +2508,13 @@ async fn handle_slash_command(
                     });
                 }
             }
+            let driver_label = runtime
+                .driver_kind
+                .map_or_else(|| "auto (ranked failover)".to_owned(), |k| k.to_string());
             state.picker = Some(PickerState::new(
                 PickerKind::Mcp,
                 format!("MCP & Harness Injection ({})", state.provider),
-                Some(format!("Driver: {}", runtime.driver_kind)),
+                Some(format!("Driver: {driver_label}")),
                 items,
             ));
         }
@@ -2470,7 +2562,7 @@ async fn handle_slash_command(
                 if !b.tools.is_empty() {
                     lines.push(format!("  Bridged MCP tools: {}", b.tools.join(", ")));
                 }
-            } else if runtime.driver_kind == DriverKind::PiRpc
+            } else if runtime.driver_kind == Some(DriverKind::PiRpc)
                 && !runtime.provider_commands.is_empty()
             {
                 let cmds: Vec<String> = runtime
@@ -2522,7 +2614,7 @@ async fn handle_slash_command(
             }
         }
         SlashCommand::Custom { name, args } => {
-            let is_native_pi_cmd = runtime.driver_kind == DriverKind::PiRpc
+            let is_native_pi_cmd = runtime.driver_kind == Some(DriverKind::PiRpc)
                 && (runtime
                     .provider_commands
                     .iter()
@@ -2554,7 +2646,7 @@ async fn handle_slash_command(
                 if let Err(err) = bridge.run_command(&name, &args).await {
                     state.push_notice(format!("Command '/{name}' failed: {err}"), NoticeLevel::Error);
                 }
-            } else if runtime.driver_kind == DriverKind::PiRpc {
+            } else if runtime.driver_kind == Some(DriverKind::PiRpc) {
                 submit_prompt_text(raw_input, raw_input, cwd, store, session_id, state, runtime)
                     .await;
             } else {
@@ -2581,34 +2673,31 @@ async fn switch_provider(
     with_handoff: bool,
     start_source: &str,
 ) -> Result<()> {
-    let provider_cfg = config.provider(target)?.clone();
     let handoff_ctx = if with_handoff {
         Some(store.build_handoff_context(session_id, 16_000)?)
     } else {
         None
     };
 
-    if let Some(ref b) = runtime.bridge {
-        b.shutdown().await;
-    }
-    let _ = runtime.driver.close().await;
     let mut start_opts = SessionStartOptions::new(
         target.to_owned(),
         cwd.to_path_buf(),
         state.approval,
-        provider_cfg.model.clone(),
+        None,
         None,
     );
     start_opts.thinking_level = Some(state.thinking_level);
-    let bridge_pair = runtime
-        .pi_compat
-        .prepare_session(&config.pi_compat, provider_cfg.driver, &mut start_opts)
-        .await;
-    let (new_bridge, new_bridge_rx) = match bridge_pair {
-        Some((b, rx)) => (Some(b), Some(rx)),
-        None => (None, None),
-    };
-    let (new_driver, new_rx) = factory.start(target, &provider_cfg, start_opts).await?;
+    let StartedSession {
+        driver: new_driver,
+        events: new_rx,
+        bridge: new_bridge,
+        bridge_events: new_bridge_rx,
+        kind,
+    } = start_selected(config, factory, &runtime.pi_compat, start_opts).await?;
+    if let Some(ref b) = runtime.bridge {
+        b.shutdown().await;
+    }
+    let _ = runtime.driver.close().await;
     let new_commands = new_driver.list_commands().await.unwrap_or_default();
     if let Some(ref b) = new_bridge {
         b.notify_event("session_start", serde_json::json!({})).await;
@@ -2658,7 +2747,7 @@ async fn switch_provider(
     runtime.bridge = new_bridge;
     runtime.bridge_rx = new_bridge_rx;
     runtime.provider_commands = new_commands;
-    runtime.driver_kind = provider_cfg.driver;
+    runtime.driver_kind = kind;
     runtime.pending_handoff = handoff_ctx;
     runtime.assistant_buf.clear();
     runtime.turn_blocked_by_error = false;
@@ -2691,7 +2780,7 @@ async fn switch_provider(
 
 /// Render an `AppState` snapshot into a 24-bit ANSI string (for screenshot testing & visual fidelity verification).
 #[must_use]
-pub fn render_state_to_ansi(state: &AppState, width: u16, height: u16) -> String {
+pub fn render_state_to_ansi(state: &mut AppState, width: u16, height: u16) -> String {
     let backend = TestBackend::new(width, height);
     let mut terminal = Terminal::new(backend).expect("test terminal");
     terminal
@@ -2959,7 +3048,7 @@ mod herdr_tui_tests {
             bridge: None,
             bridge_rx: None,
             provider_commands: Vec::new(),
-            driver_kind: DriverKind::PiRpc,
+            driver_kind: Some(DriverKind::PiRpc),
         };
 
         // 1. Submit prompt via Enter
@@ -3106,7 +3195,7 @@ mod herdr_tui_tests {
             bridge: None,
             bridge_rx: None,
             provider_commands: Vec::new(),
-            driver_kind: DriverKind::ClaudeStreamJson,
+            driver_kind: Some(DriverKind::ClaudeStreamJson),
         };
 
         handle_runtime_event(
@@ -3339,7 +3428,7 @@ mod pi_fidelity_tests {
             bridge: None,
             bridge_rx: None,
             provider_commands: Vec::new(),
-            driver_kind: DriverKind::PiRpc,
+            driver_kind: Some(DriverKind::PiRpc),
         };
 
         // Shift+Tab cycles thinking medium -> high and propagates to driver
@@ -3442,7 +3531,7 @@ mod pi_fidelity_tests {
             text: "## Workspace Summary\n\nEverything is configured cleanly.".to_owned(),
         });
 
-        let ansi = render_state_to_ansi(&state, 110, 34);
+        let ansi = render_state_to_ansi(&mut state, 110, 34);
         // Must NOT contain old cruft
         assert!(!ansi.contains("policy:ask"));
         assert!(!ansi.contains("Conversation"));
@@ -3514,12 +3603,18 @@ mod pi_fidelity_tests {
                 thinking: "Everything looks good. Let me summarize clearly.".to_owned(),
                 text: "## Workspace Summary\n\nEverything is configured cleanly:\n\n- **Cargo**: `cargo 1.86.0`\n- **Workspace**: resolver `2` with `loomd-core` and `loomd-tui`\n\n```rust\nfn main() {\n    println!(\"hello from loomd\");\n}\n```".to_owned(),
             });
-            let _ = std::fs::write(dir.join("loomd-conv-collapsed.ansi"), render_state_to_ansi(&conv, 110, 44));
+            let _ = std::fs::write(
+                dir.join("loomd-conv-collapsed.ansi"),
+                render_state_to_ansi(&mut conv, 110, 44),
+            );
 
             conv.hide_thinking = false;
             conv.expand_tools = true;
             conv.set_notice("Tool output: expanded");
-            let _ = std::fs::write(dir.join("loomd-conv-expanded.ansi"), render_state_to_ansi(&conv, 110, 44));
+            let _ = std::fs::write(
+                dir.join("loomd-conv-expanded.ansi"),
+                render_state_to_ansi(&mut conv, 110, 44),
+            );
 
             let mut banner = AppState::with_cwd(
                 PathBuf::from("/srv/dev/worktrees/loomd/t3-f7e94a09-d25ae0630aa36a60"),
@@ -3537,7 +3632,10 @@ mod pi_fidelity_tests {
                 "omarchy-app".to_owned(),
                 "sentry-cli".to_owned(),
             ];
-            let _ = std::fs::write(dir.join("loomd-startup-banner.ansi"), render_state_to_ansi(&banner, 110, 30));
+            let _ = std::fs::write(
+                dir.join("loomd-startup-banner.ansi"),
+                render_state_to_ansi(&mut banner, 110, 30),
+            );
         }
     }
 
@@ -3585,7 +3683,7 @@ mod pi_fidelity_tests {
             bridge: None,
             bridge_rx: None,
             provider_commands: Vec::new(),
-            driver_kind: DriverKind::PiRpc,
+            driver_kind: Some(DriverKind::PiRpc),
         };
 
         // Ctrl+J inserts a newline in multiline editor
@@ -3720,8 +3818,76 @@ mod pi_fidelity_tests {
         state
             .status_badges
             .insert("mode".to_owned(), "\x1b[38;2;127;216;143mbuild\x1b[39m".to_owned());
-        let ansi = render_state_to_ansi(&state, 100, 24);
+        let ansi = render_state_to_ansi(&mut state, 100, 24);
         assert!(ansi.contains("build"));
         assert!(!ansi.contains("build72k"));
+
+        // Pasting a screenshot path does not open slash autocomplete and submits as prompt
+        handle_paste_event(
+            "/home/will/dl/screenshots/shot.png\n",
+            Path::new("/tmp"),
+            &store,
+            &mut state,
+        );
+        assert_eq!(state.editor.text, "/home/will/dl/screenshots/shot.png");
+        assert!(!state.autocomplete.is_visible());
+        assert_eq!(parse_slash_command(&state.editor.text), None);
+
+        // Mouse drag selection extracts text and arms the Copied! badge
+        let now = Instant::now();
+        state.items.push(TranscriptItem::User {
+            text: "hello selectable world".to_owned(),
+        });
+        let _ = render_state_to_ansi(&mut state, 100, 24);
+        let row = (0..state.screen.area.height)
+            .find(|&r| {
+                let mut line = String::new();
+                for c in 0..state.screen.area.width {
+                    line.push_str(state.screen.buffer[(c, r)].symbol());
+                }
+                line.contains("selectable")
+            })
+            .expect("rendered user line");
+        let start_col = (0..state.screen.area.width)
+            .find(|&c| {
+                let mut s = String::new();
+                for x in c..(c + 10).min(state.screen.area.width) {
+                    s.push_str(state.screen.buffer[(x, row)].symbol());
+                }
+                s == "selectable"
+            })
+            .expect("selectable column");
+        handle_mouse_event(
+            MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: start_col,
+                row,
+                modifiers: KeyModifiers::NONE,
+            },
+            &mut state,
+            now,
+        );
+        handle_mouse_event(
+            MouseEvent {
+                kind: MouseEventKind::Drag(MouseButton::Left),
+                column: start_col + 9,
+                row,
+                modifiers: KeyModifiers::NONE,
+            },
+            &mut state,
+            now,
+        );
+        let copied = handle_mouse_event(
+            MouseEvent {
+                kind: MouseEventKind::Up(MouseButton::Left),
+                column: start_col + 9,
+                row,
+                modifiers: KeyModifiers::NONE,
+            },
+            &mut state,
+            now,
+        );
+        assert_eq!(copied.as_deref(), Some("selectable"));
+        assert!(state.is_copied_badge_visible(now));
     }
 }

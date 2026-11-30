@@ -651,6 +651,7 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "loomd-core",
+ "loomd-drivers",
  "loomd-pi-compat",
  "serde",
  "serde_json",
@@ -700,6 +701,7 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "loomd-core",
+ "loomd-pi-compat",
  "serde",
  "serde_json",
  "tokio",
