@@ -317,6 +317,33 @@ async fn acp_server_full_protocol_permissions_and_handoff() {
     assert!(codex_reply.contains("<loomd_handoff"));
     assert!(codex_reply.contains("APPROVED_OK"));
 
+    // 5b. session/set_config_option provider -> claude:claude-opus-4-6 (provider+model combo handoff!)
+    send_json(
+        &mut client_w,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 55,
+            "method": "session/set_config_option",
+            "params": {
+                "sessionId": sid,
+                "configId": "provider",
+                "value": "claude:claude-opus-4-6"
+            }
+        }),
+    )
+    .await;
+    let combo_resp = read_json(&mut lines).await;
+    assert_eq!(combo_resp["id"], 55);
+    let config_opts = combo_resp["result"]["configOptions"]
+        .as_array()
+        .expect("configOptions array");
+    assert!(config_opts
+        .iter()
+        .any(|o| o["id"] == "provider" && o["currentValue"] == "claude"));
+    assert!(config_opts
+        .iter()
+        .any(|o| o["id"] == "model" && o["currentValue"] == "claude-opus-4-6"));
+
     // 6. session/cancel + session/close
     send_json(
         &mut client_w,

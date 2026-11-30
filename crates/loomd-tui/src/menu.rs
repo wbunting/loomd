@@ -1,9 +1,13 @@
 //! Pi-style inline autocomplete menu (below the editor) and interactive fzf selectors.
 
+use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
 use std::process::Command;
 
-use loomd_core::{ApprovalMode, ModelInfo, ProviderHealth, SessionRecord, ThinkingLevel};
+use loomd_core::{
+    ApprovalMode, ModelInfo, ProviderHealth, ProviderTarget, RankedProvider, SessionRecord,
+    ThinkingLevel,
+};
 
 use crate::app::looks_like_slash_path;
 use crate::fuzzy::fuzzy_match;
@@ -50,15 +54,15 @@ pub const SLASH_COMMANDS: &[SlashCommandSpec] = &[
     SlashCommandSpec {
         name: "provider",
         aliases: &["switch", "use"],
-        arg_hint: Some("<name>"),
-        description: "Switch underlying provider harness",
+        arg_hint: Some("<provider[:model]>"),
+        description: "Switch provider or provider:model (starts fresh session)",
         arg_kind: Some(SlashArgKind::Provider),
     },
     SlashCommandSpec {
         name: "handoff",
         aliases: &["transfer"],
-        arg_hint: Some("<name>"),
-        description: "Transfer conversation context to another provider",
+        arg_hint: Some("<provider[:model]>"),
+        description: "Transfer conversation context to a provider or provider:model",
         arg_kind: Some(SlashArgKind::Handoff),
     },
     SlashCommandSpec {
@@ -365,7 +369,11 @@ impl PickerState {
             PickerKind::Mcp => {
                 "↑/↓ inspect · Escape/Ctrl+C to close".to_owned()
             }
-            PickerKind::Provider | PickerKind::Handoff | PickerKind::Theme => {
+            PickerKind::Provider | PickerKind::Handoff => {
+                "Enter to select · Type <provider> <model> for custom · Escape/Ctrl+C to cancel"
+                    .to_owned()
+            }
+            PickerKind::Theme => {
                 "Enter to select · ↑/↓ navigate · Escape/Ctrl+C to cancel".to_owned()
             }
         };
@@ -763,6 +771,222 @@ pub fn provider_items(health: &[ProviderHealth], active_provider: &str) -> Vec<M
             .then_with(|| a.label.cmp(&b.label))
     });
     items
+}
+
+/// Build `MenuItem`s for provider and provider+model(+effort) selection (`/handoff` and `/provider`).
+///
+/// Includes:
+/// 1. Configured `defaults.ranking` combos that specify a model or effort
+/// 2. All configured providers (including `auto` when a ranking is present)
+/// 3. Cached / previously discovered `(provider, model)` combos from `provider_models`
+#[must_use]
+pub fn handoff_items(
+    health: &[ProviderHealth],
+    ranking: &[RankedProvider],
+    provider_models: &BTreeMap<String, Vec<ModelInfo>>,
+    active_provider: &str,
+    active_model: Option<&str>,
+    active_thinking: ThinkingLevel,
+) -> Vec<MenuItem> {
+    let health_map: BTreeMap<&str, &ProviderHealth> =
+        health.iter().map(|h| (h.name.as_str(), h)).collect();
+
+    // Resolve concrete active (provider, model) even when running in `auto` mode (`"pi:ai-router/..."`).
+    let (active_concrete_provider, active_concrete_model) = if active_provider == "auto" {
+        match active_model {
+            Some(raw) => match raw.split_once(':') {
+                Some((p, m)) => (Some(p), Some(m)),
+                None => (Some(raw), None),
+            },
+            None => (None, None),
+        }
+    } else {
+        (Some(active_provider), active_model)
+    };
+
+    let model_matches = |candidate: &str, active: Option<&str>| -> bool {
+        let Some(cur) = active else {
+            return false;
+        };
+        if cur == candidate {
+            return true;
+        }
+        candidate
+            .split_once('/')
+            .is_some_and(|(_, short)| cur == short)
+            || cur
+                .split_once('/')
+                .is_some_and(|(_, short)| candidate == short)
+    };
+
+    let mut ranked_items = Vec::new();
+    let mut ranked_provider_models: HashSet<(String, String)> = HashSet::new();
+    let mut any_combo_active = false;
+
+    for (idx, entry) in ranking.iter().enumerate() {
+        if entry.model.is_none() && entry.effort.is_none() {
+            continue;
+        }
+        let Some(h) = health_map.get(entry.provider.as_str()) else {
+            continue;
+        };
+        let target = ProviderTarget {
+            provider: entry.provider.clone(),
+            model: entry.model.clone(),
+            effort: entry.effort.clone(),
+        };
+        let value = target.canonical_arg();
+        let label = match (&entry.model, &entry.effort) {
+            (Some(m), Some(e)) => format!("{}:{m} [{e}]", entry.provider),
+            (Some(m), None) => format!("{}:{m}", entry.provider),
+            (None, Some(e)) => format!("{} [{e}]", entry.provider),
+            (None, None) => entry.provider.clone(),
+        };
+        let matched_model = entry.model.as_deref().and_then(|mid| {
+            provider_models
+                .get(&entry.provider)
+                .and_then(|list| list.iter().find(|m| m.id == mid))
+        });
+        let badge = if h.installed {
+            format!("[ranked #{}]", idx + 1)
+        } else {
+            format!("[ranked #{} · missing]", idx + 1)
+        };
+        let description = match (matched_model, entry.model.as_deref()) {
+            (Some(info), Some(mid)) if info.name != mid => Some(info.name.clone()),
+            _ => Some(h.driver.clone()),
+        };
+        let mut detail_parts = vec![h.driver.clone(), h.name.clone()];
+        if let Some(ref m) = entry.model {
+            if let Some(info) = matched_model {
+                match info.context_window {
+                    Some(cw) => detail_parts.push(format!("{} ({})", info.name, format_token_count(cw))),
+                    None => detail_parts.push(info.name.clone()),
+                }
+            } else {
+                detail_parts.push(m.clone());
+            }
+        }
+        if let Some(ref e) = entry.effort {
+            detail_parts.push(format!("effort: {e}"));
+        }
+        let is_active = active_concrete_provider == Some(entry.provider.as_str())
+            && entry
+                .model
+                .as_deref()
+                .is_none_or(|m| model_matches(m, active_concrete_model))
+            && entry
+                .effort
+                .as_deref()
+                .is_none_or(|e| e == active_thinking.as_str());
+        if is_active {
+            any_combo_active = true;
+        }
+        if let Some(ref m) = entry.model {
+            ranked_provider_models.insert((entry.provider.clone(), m.clone()));
+        }
+        ranked_items.push(MenuItem {
+            value,
+            label,
+            badge: Some(badge),
+            description,
+            detail: Some(detail_parts.join(" · ")),
+            is_active,
+            extra_search: format!(
+                "{} {} {} {} {} ranked #{}",
+                entry.provider,
+                entry.model.as_deref().unwrap_or(""),
+                entry.effort.as_deref().unwrap_or(""),
+                matched_model.map_or("", |m| m.name.as_str()),
+                h.driver,
+                idx + 1,
+            ),
+            accepts_arg: false,
+        });
+    }
+
+    let mut cached_combo_items = Vec::new();
+    let mut provider_order: Vec<&ProviderHealth> = health
+        .iter()
+        .filter(|h| h.name != "auto")
+        .collect();
+    provider_order.sort_by(|a, b| {
+        let a_active = active_concrete_provider == Some(a.name.as_str());
+        let b_active = active_concrete_provider == Some(b.name.as_str());
+        b_active
+            .cmp(&a_active)
+            .then_with(|| b.installed.cmp(&a.installed))
+            .then_with(|| a.name.cmp(&b.name))
+    });
+
+    for h in provider_order {
+        let Some(models) = provider_models.get(&h.name) else {
+            continue;
+        };
+        for m in models {
+            if ranked_provider_models.contains(&(h.name.clone(), m.id.clone())) {
+                continue;
+            }
+            let value = format!("{}:{}", h.name, m.id);
+            let is_active = active_concrete_provider == Some(h.name.as_str())
+                && model_matches(&m.id, active_concrete_model);
+            if is_active {
+                any_combo_active = true;
+            }
+            let badge = if h.installed {
+                format!("[{}]", h.name)
+            } else {
+                format!("[{} · missing]", h.name)
+            };
+            let description = if m.name == m.id {
+                Some(h.driver.clone())
+            } else {
+                Some(m.name.clone())
+            };
+            let detail = match m.context_window {
+                Some(cw) => format!(
+                    "{} · {} · {} ({})",
+                    h.driver,
+                    h.name,
+                    m.name,
+                    format_token_count(cw)
+                ),
+                None => format!("{} · {} · {}", h.driver, h.name, m.name),
+            };
+            cached_combo_items.push(MenuItem {
+                value: value.clone(),
+                label: value,
+                badge: Some(badge),
+                description,
+                detail: Some(detail),
+                is_active,
+                extra_search: format!(
+                    "{} {} {} {} {}",
+                    h.name,
+                    m.id,
+                    m.name,
+                    m.provider.as_deref().unwrap_or(""),
+                    h.driver
+                ),
+                accepts_arg: false,
+            });
+        }
+    }
+
+    let mut base_providers = provider_items(health, active_provider);
+    if any_combo_active {
+        for item in &mut base_providers {
+            item.is_active = false;
+        }
+    }
+
+    let mut out = Vec::with_capacity(
+        ranked_items.len() + base_providers.len() + cached_combo_items.len(),
+    );
+    out.extend(ranked_items);
+    out.extend(base_providers);
+    out.extend(cached_combo_items);
+    out
 }
 
 /// Build `MenuItem`s for model selection (`/model` / `Ctrl+L`), matching Pi's `[provider]` + `Model Name:` display.
@@ -1211,5 +1435,124 @@ mod tests {
         assert_eq!(items[0].label, "gpt-6.1-sol");
         assert!(items[0].is_active);
         assert!(items[0].detail.as_deref().unwrap_or("").contains("872k"));
+    }
+
+    #[test]
+    fn handoff_items_includes_ranked_providers_and_cached_combos_and_deduplicates() {
+        let health = vec![
+            ProviderHealth {
+                name: "pi".to_owned(),
+                driver: "pi-rpc".to_owned(),
+                binary: "pi".to_owned(),
+                installed: true,
+                resolved_path: Some("/usr/bin/pi".to_owned()),
+                description: Some("Pi Coding Agent".to_owned()),
+            },
+            ProviderHealth {
+                name: "codex".to_owned(),
+                driver: "codex-app-server".to_owned(),
+                binary: "codex".to_owned(),
+                installed: true,
+                resolved_path: Some("/usr/bin/codex".to_owned()),
+                description: Some("OpenAI Codex".to_owned()),
+            },
+            ProviderHealth {
+                name: "auto".to_owned(),
+                driver: "ranked".to_owned(),
+                binary: "—".to_owned(),
+                installed: true,
+                resolved_path: None,
+                description: Some("Follow defaults.ranking".to_owned()),
+            },
+        ];
+        let ranking = vec![
+            RankedProvider {
+                provider: "pi".to_owned(),
+                model: Some("ai-router/claude-opus-5-5".to_owned()),
+                effort: Some("medium".to_owned()),
+            },
+            RankedProvider {
+                provider: "codex".to_owned(),
+                model: Some("gpt-5.4".to_owned()),
+                effort: None,
+            },
+        ];
+        let mut provider_models = BTreeMap::new();
+        provider_models.insert(
+            "pi".to_owned(),
+            vec![
+                ModelInfo {
+                    id: "ai-router/claude-opus-5-5".to_owned(),
+                    name: "Claude Opus 5.5".to_owned(),
+                    provider: Some("ai-router".to_owned()),
+                    context_window: Some(200_000),
+                    supports_reasoning: Some(true),
+                },
+                ModelInfo {
+                    id: "ai-router/claude-sonnet-4-6".to_owned(),
+                    name: "Claude Sonnet 4.6".to_owned(),
+                    provider: Some("ai-router".to_owned()),
+                    context_window: Some(200_000),
+                    supports_reasoning: Some(true),
+                },
+            ],
+        );
+        provider_models.insert(
+            "codex".to_owned(),
+            vec![
+                ModelInfo {
+                    id: "gpt-5.4".to_owned(),
+                    name: "GPT-5.4".to_owned(),
+                    provider: Some("openai".to_owned()),
+                    context_window: Some(1_000_000),
+                    supports_reasoning: Some(true),
+                },
+                ModelInfo {
+                    id: "gpt-5.3-codex".to_owned(),
+                    name: "GPT-5.3 Codex".to_owned(),
+                    provider: Some("openai".to_owned()),
+                    context_window: Some(400_000),
+                    supports_reasoning: Some(true),
+                },
+            ],
+        );
+
+        let items = handoff_items(
+            &health,
+            &ranking,
+            &provider_models,
+            "auto",
+            Some("pi:ai-router/claude-opus-5-5"),
+            ThinkingLevel::Medium,
+        );
+
+        assert_eq!(items[0].value, "pi:ai-router/claude-opus-5-5 medium");
+        assert!(items[0].is_active);
+        assert_eq!(items[0].badge.as_deref(), Some("[ranked #1]"));
+        assert_eq!(items[1].value, "codex:gpt-5.4");
+        assert_eq!(items[1].badge.as_deref(), Some("[ranked #2]"));
+
+        assert_eq!(
+            items
+                .iter()
+                .filter(|i| i.value.starts_with("pi:ai-router/claude-opus-5-5"))
+                .count(),
+            1
+        );
+        assert_eq!(
+            items.iter().filter(|i| i.value == "codex:gpt-5.4").count(),
+            1
+        );
+        assert!(
+            items
+                .iter()
+                .any(|i| i.value == "pi:ai-router/claude-sonnet-4-6")
+        );
+        assert!(items.iter().any(|i| i.value == "codex:gpt-5.3-codex"));
+        assert!(items.iter().any(|i| i.value == "codex"));
+        assert!(items.iter().any(|i| i.value == "auto"));
+
+        let filtered = filter_menu_items(&items, "codex 5.3");
+        assert_eq!(filtered[0].item.value, "codex:gpt-5.3-codex");
     }
 }

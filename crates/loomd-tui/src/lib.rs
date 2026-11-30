@@ -32,7 +32,7 @@ use loomd_core::{
     ApprovalDecision, ApprovalMode, ApprovalOptionKind, Config, DriverFactory, DriverKind,
     DriverSession, HerdrAgentState, HerdrReporter, ModelInfo, Result, RuntimeEvent,
     SessionStartOptions, SessionStore, SlashCommandInfo, StopReason, ThinkingLevel, UiDialogKind,
-    UiDialogResponse, UiWidgetPlacement,
+    UiDialogResponse, UiWidgetPlacement, format_provider_target_label,
 };
 use loomd_drivers::{StartedSession, check_providers_health, start_selected};
 use loomd_pi_compat::{
@@ -49,7 +49,7 @@ use crate::app::{
 };
 use crate::menu::{
     AutocompleteState, AutocompleteTrigger, MenuItem, PickerKind, PickerState, SettingsSnapshot,
-    format_token_count, model_items, provider_items, session_items, settings_items, theme_items,
+    format_token_count, handoff_items, model_items, session_items, settings_items, theme_items,
     thinking_items,
 };
 use crate::render::draw_ui;
@@ -61,6 +61,7 @@ use crate::theme::UiTheme;
 pub struct TuiLaunchOptions {
     pub provider: String,
     pub model: Option<String>,
+    pub thinking_level: Option<ThinkingLevel>,
     pub approval: ApprovalMode,
     pub cwd: PathBuf,
     pub resume_session_id: Option<String>,
@@ -77,7 +78,7 @@ struct BashRunResult {
 struct ActiveRuntime {
     driver: Arc<dyn DriverSession>,
     events_rx: mpsc::UnboundedReceiver<RuntimeEvent>,
-    models_rx: Option<oneshot::Receiver<Vec<ModelInfo>>>,
+    models_rx: Option<oneshot::Receiver<(Option<String>, Vec<ModelInfo>)>>,
     thinking_levels_rx: Option<oneshot::Receiver<Vec<ThinkingLevel>>>,
     bash_rx: Option<oneshot::Receiver<BashRunResult>>,
     bash_abort_tx: Option<oneshot::Sender<()>>,
@@ -92,13 +93,95 @@ struct ActiveRuntime {
     driver_kind: Option<DriverKind>,
 }
 
-fn spawn_model_prefetch(driver: Arc<dyn DriverSession>) -> oneshot::Receiver<Vec<ModelInfo>> {
+fn resolve_concrete_provider(provider: &str, model: Option<&str>) -> Option<String> {
+    if provider != "auto" {
+        return (!provider.trim().is_empty()).then(|| provider.to_owned());
+    }
+    model
+        .and_then(|m| m.split_once(':').map(|(p, _)| p))
+        .filter(|p| !p.trim().is_empty() && *p != "auto")
+        .map(str::to_owned)
+}
+
+fn spawn_model_prefetch(
+    driver: Arc<dyn DriverSession>,
+) -> oneshot::Receiver<(Option<String>, Vec<ModelInfo>)> {
     let (tx, rx) = oneshot::channel();
     tokio::spawn(async move {
         let models = driver.list_models().await.unwrap_or_default();
-        let _ = tx.send(models);
+        let concrete = resolve_concrete_provider(
+            driver.provider_name(),
+            driver.current_model().as_deref(),
+        );
+        let _ = tx.send((concrete, models));
     });
     rx
+}
+
+fn seed_handoff_caches(config: &Config, store: &SessionStore, state: &mut AppState) {
+    state.ranked_providers.clone_from(&config.defaults.ranking);
+    if let Ok(stored) = store.load_provider_models() {
+        for (prov, models) in stored {
+            let entry = state.provider_models.entry(prov).or_default();
+            for m in models {
+                if !entry.iter().any(|existing| existing.id == m.id) {
+                    entry.push(m);
+                }
+            }
+        }
+    }
+    for (name, cfg) in &config.providers {
+        if !cfg.is_enabled() {
+            continue;
+        }
+        if let Some(ref model_id) = cfg.model
+            && !model_id.trim().is_empty()
+        {
+            let entry = state.provider_models.entry(name.clone()).or_default();
+            if !entry.iter().any(|existing| existing.id == *model_id) {
+                let nested_provider = model_id.split_once('/').map(|(p, _)| p.to_owned());
+                entry.push(ModelInfo {
+                    id: model_id.clone(),
+                    name: model_id.clone(),
+                    provider: nested_provider,
+                    context_window: None,
+                    supports_reasoning: None,
+                });
+            }
+        }
+    }
+}
+
+fn cache_discovered_models(
+    concrete_provider: Option<&str>,
+    models: &[ModelInfo],
+    store: &SessionStore,
+    state: &mut AppState,
+) {
+    let Some(prov) = concrete_provider else {
+        return;
+    };
+    if prov == "auto" || models.is_empty() {
+        return;
+    }
+    state
+        .provider_models
+        .insert(prov.to_owned(), models.to_vec());
+    let _ = store.save_provider_models(prov, models);
+    if let Some(picker) = state.picker.as_mut()
+        && matches!(picker.kind, PickerKind::Handoff | PickerKind::Provider)
+    {
+        let selected_val = picker.selected_item().map(|f| f.item.value.clone());
+        let updated = handoff_items(
+            &state.cached_providers,
+            &state.ranked_providers,
+            &state.provider_models,
+            &state.provider,
+            state.model.as_deref(),
+            state.thinking_level,
+        );
+        picker.replace_items(updated, selected_val.as_deref());
+    }
 }
 
 fn spawn_thinking_prefetch(
@@ -269,11 +352,13 @@ pub async fn run_tui(
         };
 
     let pi_compat = PiCompatRegistry::load(&config.pi_compat, &opts.cwd);
-    let initial_thinking = pi_compat
-        .ui_settings
-        .default_thinking_level
-        .as_deref()
-        .and_then(|s| s.parse::<ThinkingLevel>().ok());
+    let initial_thinking = opts.thinking_level.or_else(|| {
+        pi_compat
+            .ui_settings
+            .default_thinking_level
+            .as_deref()
+            .and_then(|s| s.parse::<ThinkingLevel>().ok())
+    });
 
     let mut start_opts = SessionStartOptions::new(
         initial_provider.clone(),
@@ -304,6 +389,7 @@ pub async fn run_tui(
         session_record.id.clone(),
     );
     state.cached_providers = check_providers_health(&config);
+    seed_handoff_caches(&config, &store, &mut state);
     if let Some(lvl) = driver.current_thinking_level().or(initial_thinking) {
         state.thinking_level = lvl;
     }
@@ -472,9 +558,10 @@ async fn tui_event_loop(
                 }
             } => {
                 runtime.models_rx = None;
-                if let Some(models) = models_res {
-                    state.cached_models = models;
+                if let Some((concrete_provider, models)) = models_res {
+                    state.cached_models.clone_from(&models);
                     state.models_loaded = true;
+                    cache_discovered_models(concrete_provider.as_deref(), &models, store, state);
                     state.sync_context_window_from_models();
                     state.refresh_autocomplete(cwd, store);
                 }
@@ -1118,6 +1205,7 @@ async fn handle_key_event(
 
     if state.cached_providers.is_empty() {
         state.cached_providers = check_providers_health(config);
+        seed_handoff_caches(config, store, state);
     }
 
     // 3. Inline Pi-style interactive selector (`/model`, `/thinking`, `/provider`, `/handoff`, `/resume`, `/settings`, `/theme`, `/mcp`).
@@ -1703,6 +1791,16 @@ async fn handle_picker_key(
             let picked = state.picker.as_ref().and_then(|p| {
                 p.selected_item()
                     .map(|sel| (p.kind, sel.item.value.clone()))
+                    .or_else(|| {
+                        let raw = p.query.trim();
+                        if matches!(p.kind, PickerKind::Handoff | PickerKind::Provider)
+                            && !raw.is_empty()
+                        {
+                            Some((p.kind, raw.to_owned()))
+                        } else {
+                            None
+                        }
+                    })
             });
             if let Some((picked_kind, value)) = picked {
                 state.picker = None;
@@ -2133,11 +2231,19 @@ async fn handle_slash_command(
         SlashCommand::SwitchProvider(None) => {
             let health = check_providers_health(config);
             state.cached_providers.clone_from(&health);
-            let items = provider_items(&health, &state.provider);
+            seed_handoff_caches(config, store, state);
+            let items = handoff_items(
+                &health,
+                &state.ranked_providers,
+                &state.provider_models,
+                &state.provider,
+                state.model.as_deref(),
+                state.thinking_level,
+            );
             state.picker = Some(PickerState::new(
                 PickerKind::Provider,
-                "Provider",
-                Some("Switch underlying provider harness (starts fresh session)".to_owned()),
+                "Provider / Model",
+                Some("Switch to a provider or provider:model (starts fresh session)".to_owned()),
                 items,
             ));
         }
@@ -2153,11 +2259,22 @@ async fn handle_slash_command(
         SlashCommand::Handoff(None) => {
             let health = check_providers_health(config);
             state.cached_providers.clone_from(&health);
-            let items = provider_items(&health, &state.provider);
+            seed_handoff_caches(config, store, state);
+            let items = handoff_items(
+                &health,
+                &state.ranked_providers,
+                &state.provider_models,
+                &state.provider,
+                state.model.as_deref(),
+                state.thinking_level,
+            );
             state.picker = Some(PickerState::new(
                 PickerKind::Handoff,
-                "Handoff to Provider",
-                Some("Transfer current conversation context to another provider".to_owned()),
+                "Handoff to Provider / Model",
+                Some(
+                    "Transfer current conversation context to a provider or provider:model"
+                        .to_owned(),
+                ),
                 items,
             ));
         }
@@ -2177,6 +2294,8 @@ async fn handle_slash_command(
                 let fetched = runtime.driver.list_models().await.unwrap_or_default();
                 state.cached_models.clone_from(&fetched);
                 state.models_loaded = true;
+                let concrete = resolve_concrete_provider(&state.provider, state.model.as_deref());
+                cache_discovered_models(concrete.as_deref(), &fetched, store, state);
                 state.sync_context_window_from_models();
                 fetched
             };
@@ -2673,6 +2792,9 @@ async fn switch_provider(
     with_handoff: bool,
     start_source: &str,
 ) -> Result<()> {
+    let resolved = config.parse_provider_target(target)?;
+    let requested_thinking = resolved.thinking_level()?;
+
     let handoff_ctx = if with_handoff {
         Some(store.build_handoff_context(session_id, 16_000)?)
     } else {
@@ -2680,13 +2802,14 @@ async fn switch_provider(
     };
 
     let mut start_opts = SessionStartOptions::new(
-        target.to_owned(),
+        resolved.provider.clone(),
         cwd.to_path_buf(),
         state.approval,
-        None,
+        resolved.model.clone(),
         None,
     );
-    start_opts.thinking_level = Some(state.thinking_level);
+    start_opts.thinking_level = requested_thinking.or(Some(state.thinking_level));
+    start_opts.require_model = resolved.model.is_some();
     let StartedSession {
         driver: new_driver,
         events: new_rx,
@@ -2703,20 +2826,20 @@ async fn switch_provider(
         b.notify_event("session_start", serde_json::json!({})).await;
     }
 
-    let new_model = new_driver.current_model();
+    let new_model = new_driver.current_model().or_else(|| resolved.model.clone());
     let new_native = new_driver.native_session_id();
 
     if with_handoff {
         let _ = store.update_session_runtime(
             session_id,
-            target,
+            &resolved.provider,
             new_model.as_deref(),
             new_native.as_deref(),
         );
     } else {
         let rec = store.create_session(
             "TUI session",
-            target,
+            &resolved.provider,
             new_model.as_deref(),
             &cwd.to_string_lossy(),
             new_native.as_deref(),
@@ -2727,9 +2850,9 @@ async fn switch_provider(
         state.telemetry.reset();
     }
 
-    target.clone_into(&mut state.provider);
+    state.provider.clone_from(&resolved.provider);
     state.model = new_model;
-    if let Some(lvl) = new_driver.current_thinking_level() {
+    if let Some(lvl) = new_driver.current_thinking_level().or(requested_thinking) {
         state.thinking_level = lvl;
     }
     state.streaming = false;
@@ -2765,15 +2888,20 @@ async fn switch_provider(
         .herdr
         .report_state(HerdrAgentState::Idle, Some(session_id), None);
 
+    let display_target = format_provider_target_label(
+        &resolved.provider,
+        state.model.as_deref(),
+        resolved.effort.as_deref(),
+    );
     if with_handoff {
         state.push_notice(
             format!(
-                "Handed off transcript to '{target}'. Your next prompt includes full context."
+                "Handed off transcript to '{display_target}'. Your next prompt includes full context."
             ),
             NoticeLevel::Muted,
         );
     } else {
-        state.set_notice(format!("Switched provider to {target}"));
+        state.set_notice(format!("Switched provider to {display_target}"));
     }
     Ok(())
 }
@@ -3889,5 +4017,290 @@ mod pi_fidelity_tests {
         );
         assert_eq!(copied.as_deref(), Some("selectable"));
         assert!(state.is_copied_badge_visible(now));
+    }
+
+    #[tokio::test]
+    async fn handoff_to_model_provider_combo_via_slash_and_picker() {
+        use std::sync::Mutex as StdMutex;
+
+        struct RecordingSession {
+            provider: String,
+            model: Option<String>,
+            thinking: Option<ThinkingLevel>,
+            prompts: Arc<StdMutex<Vec<String>>>,
+        }
+
+        #[async_trait]
+        impl DriverSession for RecordingSession {
+            fn provider_name(&self) -> &str {
+                &self.provider
+            }
+            fn native_session_id(&self) -> Option<String> {
+                Some(format!("native-{}", self.provider))
+            }
+            fn current_model(&self) -> Option<String> {
+                self.model.clone()
+            }
+            fn current_thinking_level(&self) -> Option<ThinkingLevel> {
+                self.thinking
+            }
+            fn capabilities(&self) -> DriverCapabilities {
+                DriverCapabilities::default()
+            }
+            async fn send_prompt(&self, prompt: &str) -> Result<()> {
+                self.prompts.lock().unwrap().push(prompt.to_owned());
+                Ok(())
+            }
+            async fn interrupt(&self) -> Result<()> {
+                Ok(())
+            }
+            async fn respond_approval(&self, _: &str, _: ApprovalDecision) -> Result<()> {
+                Ok(())
+            }
+            async fn set_model(&self, _: &str) -> Result<()> {
+                Ok(())
+            }
+            async fn close(&self) -> Result<()> {
+                Ok(())
+            }
+        }
+
+        type RecordedStart = (String, Option<String>, Option<ThinkingLevel>, bool);
+
+        struct RecordingFactory {
+            starts: Arc<StdMutex<Vec<RecordedStart>>>,
+            prompts: Arc<StdMutex<Vec<String>>>,
+        }
+
+        #[async_trait]
+        impl DriverFactory for RecordingFactory {
+            async fn start(
+                &self,
+                provider_name: &str,
+                _provider_cfg: &loomd_core::ProviderConfig,
+                opts: SessionStartOptions,
+            ) -> Result<(
+                Arc<dyn DriverSession>,
+                mpsc::UnboundedReceiver<RuntimeEvent>,
+            )> {
+                self.starts.lock().unwrap().push((
+                    provider_name.to_owned(),
+                    opts.model.clone(),
+                    opts.thinking_level,
+                    opts.require_model,
+                ));
+                let (_tx, rx) = mpsc::unbounded_channel();
+                Ok((
+                    Arc::new(RecordingSession {
+                        provider: provider_name.to_owned(),
+                        model: opts.model,
+                        thinking: opts.thinking_level,
+                        prompts: Arc::clone(&self.prompts),
+                    }),
+                    rx,
+                ))
+            }
+        }
+
+        let mut config = Config::default();
+        config.defaults.ranking = vec![
+            loomd_core::RankedProvider {
+                provider: "pi".to_owned(),
+                model: Some("ai-router/claude-opus-5-5".to_owned()),
+                effort: Some("medium".to_owned()),
+            },
+            loomd_core::RankedProvider {
+                provider: "codex".to_owned(),
+                model: Some("gpt-5.4".to_owned()),
+                effort: Some("high".to_owned()),
+            },
+        ];
+
+        let starts = Arc::new(StdMutex::new(Vec::new()));
+        let prompts = Arc::new(StdMutex::new(Vec::new()));
+        let factory: Arc<dyn DriverFactory> = Arc::new(RecordingFactory {
+            starts: Arc::clone(&starts),
+            prompts: Arc::clone(&prompts),
+        });
+
+        let store = SessionStore::open_in_memory().unwrap();
+        let rec = store
+            .create_session(
+                "Combo Handoff",
+                "pi",
+                Some("ai-router/claude-opus-5-5"),
+                "/tmp",
+                None,
+            )
+            .unwrap();
+        store
+            .append_message(
+                &rec.id,
+                "user",
+                "Remember token ORBIT-77",
+                "pi",
+                Some("ai-router/claude-opus-5-5"),
+            )
+            .unwrap();
+        store
+            .append_message(
+                &rec.id,
+                "assistant",
+                "Noted ORBIT-77.",
+                "pi",
+                Some("ai-router/claude-opus-5-5"),
+            )
+            .unwrap();
+        let mut sid = rec.id.clone();
+
+        let (_tx, rx) = mpsc::unbounded_channel();
+        let initial_driver: Arc<dyn DriverSession> = Arc::new(RecordingSession {
+            provider: "pi".to_owned(),
+            model: Some("ai-router/claude-opus-5-5".to_owned()),
+            thinking: Some(ThinkingLevel::Medium),
+            prompts: Arc::clone(&prompts),
+        });
+
+        let mut state = AppState::with_cwd(
+            PathBuf::from("/tmp"),
+            "pi".to_owned(),
+            Some("ai-router/claude-opus-5-5".to_owned()),
+            ApprovalMode::Ask,
+            sid.clone(),
+        );
+        let mut runtime = ActiveRuntime {
+            driver: initial_driver,
+            events_rx: rx,
+            models_rx: None,
+            thinking_levels_rx: None,
+            bash_rx: None,
+            bash_abort_tx: None,
+            pending_handoff: None,
+            assistant_buf: String::new(),
+            herdr: HerdrReporter::noop(),
+            turn_blocked_by_error: false,
+            pi_compat: PiCompatRegistry::default(),
+            bridge: None,
+            bridge_rx: None,
+            provider_commands: Vec::new(),
+            driver_kind: Some(DriverKind::PiRpc),
+        };
+
+        // 1. Direct `/handoff codex:gpt-5.4 high` hands off to provider+model+effort combo.
+        handle_slash_command(
+            SlashCommand::Handoff(Some("codex:gpt-5.4 high".to_owned())),
+            "/handoff codex:gpt-5.4 high",
+            &config,
+            &factory,
+            &store,
+            Path::new("/tmp"),
+            &mut sid,
+            &mut state,
+            &mut runtime,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(sid, rec.id);
+        assert_eq!(state.provider, "codex");
+        assert_eq!(state.model.as_deref(), Some("gpt-5.4"));
+        assert_eq!(state.thinking_level, ThinkingLevel::High);
+        assert!(runtime.pending_handoff.as_deref().unwrap().contains("ORBIT-77"));
+        assert!(
+            state.items.iter().any(|i| matches!(
+                i,
+                TranscriptItem::System { text, .. }
+                    if text.contains("Handed off transcript to 'codex (gpt-5.4) [high]'")
+            )),
+            "expected combo handoff notice in transcript"
+        );
+        {
+            let recorded = starts.lock().unwrap();
+            assert_eq!(recorded.len(), 1);
+            assert_eq!(
+                recorded[0],
+                (
+                    "codex".to_owned(),
+                    Some("gpt-5.4".to_owned()),
+                    Some(ThinkingLevel::High),
+                    true
+                )
+            );
+        }
+
+        // Next prompt delivers `<loomd_handoff>` with prior transcript to the handed-off session.
+        submit_prompt_text(
+            "what was the token?",
+            "what was the token?",
+            Path::new("/tmp"),
+            &store,
+            &sid,
+            &mut state,
+            &mut runtime,
+        )
+        .await;
+        state.streaming = false;
+        assert!(prompts.lock().unwrap()[0].contains("<loomd_handoff"));
+        assert!(prompts.lock().unwrap()[0].contains("ORBIT-77"));
+
+        // 2. Bare `/handoff` opens picker containing ranked combos, and custom `<provider> <model>` works on Enter!
+        handle_slash_command(
+            SlashCommand::Handoff(None),
+            "/handoff",
+            &config,
+            &factory,
+            &store,
+            Path::new("/tmp"),
+            &mut sid,
+            &mut state,
+            &mut runtime,
+        )
+        .await
+        .unwrap();
+        let picker = state.picker.as_ref().expect("handoff picker opened");
+        assert_eq!(picker.kind, PickerKind::Handoff);
+        assert!(
+            picker
+                .filtered
+                .iter()
+                .any(|f| f.item.value == "pi:ai-router/claude-opus-5-5 medium")
+        );
+
+        // Type custom uncached combo `"claude claude-opus-4-6"` inside picker and press Enter.
+        for ch in "claude claude-opus-4-6".chars() {
+            handle_key_event(
+                KeyEvent::from(KeyCode::Char(ch)),
+                &config,
+                &factory,
+                &store,
+                Path::new("/tmp"),
+                &mut sid,
+                &mut state,
+                &mut runtime,
+            )
+            .await
+            .unwrap();
+        }
+        assert_eq!(state.picker.as_ref().unwrap().filtered.len(), 0);
+        let ansi = render_state_to_ansi(&mut state, 100, 24);
+        assert!(ansi.contains("Press Enter to hand off to: claude claude-opus-4-6"));
+
+        handle_key_event(
+            KeyEvent::from(KeyCode::Enter),
+            &config,
+            &factory,
+            &store,
+            Path::new("/tmp"),
+            &mut sid,
+            &mut state,
+            &mut runtime,
+        )
+        .await
+        .unwrap();
+
+        assert!(state.picker.is_none());
+        assert_eq!(state.provider, "claude");
+        assert_eq!(state.model.as_deref(), Some("claude-opus-4-6"));
+        assert!(runtime.pending_handoff.as_deref().unwrap().contains("ORBIT-77"));
     }
 }

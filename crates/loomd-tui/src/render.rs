@@ -1178,15 +1178,26 @@ fn render_picker(frame: &mut Frame<'_>, area: Rect, picker: &PickerState, t: &Ui
 
     // Items
     if picker.filtered.is_empty() {
-        let empty_msg = if picker.kind == PickerKind::Resume && !picker.scope_all {
-            "  No sessions in current folder. Press Tab to view all."
+        let custom_query = picker.query.trim();
+        let (empty_msg, empty_style) = if picker.kind == PickerKind::Resume && !picker.scope_all {
+            (
+                "  No sessions in current folder. Press Tab to view all.".to_owned(),
+                Style::default().fg(t.dim),
+            )
+        } else if picker.kind == PickerKind::Handoff && !custom_query.is_empty() {
+            (
+                format!("  Press Enter to hand off to: {custom_query}"),
+                Style::default().fg(t.accent),
+            )
+        } else if picker.kind == PickerKind::Provider && !custom_query.is_empty() {
+            (
+                format!("  Press Enter to switch to: {custom_query}"),
+                Style::default().fg(t.accent),
+            )
         } else {
-            "  No matches"
+            ("  No matches".to_owned(), Style::default().fg(t.dim))
         };
-        lines.push(Line::from(Span::styled(
-            empty_msg,
-            Style::default().fg(t.dim),
-        )));
+        lines.push(Line::from(Span::styled(empty_msg, empty_style)));
     } else {
         let visible_rows = picker.filtered.len().min(max_item_rows);
         let scroll = clamp_scroll(

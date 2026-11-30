@@ -513,15 +513,18 @@ impl ServerState {
             self.send_error(id, -32602, "missing modeId");
             return;
         };
-        if let Err(msg) = self.switch_session_provider(sid, mode_id).await {
-            self.send_error(id, -32000, msg);
-            return;
-        }
+        let resolved_provider = match self.switch_session_provider(sid, mode_id).await {
+            Ok(p) => p,
+            Err(msg) => {
+                self.send_error(id, -32000, msg);
+                return;
+            }
+        };
         self.send_session_update(
             sid,
             &json!({
                 "sessionUpdate": "current_mode_update",
-                "currentModeId": mode_id
+                "currentModeId": resolved_provider
             }),
         );
         self.send_result(id, &json!({}));
@@ -602,7 +605,13 @@ impl ServerState {
         &self,
         sid: &str,
         target_provider: &str,
-    ) -> std::result::Result<(), String> {
+    ) -> std::result::Result<String, String> {
+        let resolved = self
+            .config
+            .parse_provider_target(target_provider)
+            .map_err(|e| e.to_string())?;
+        let requested_thinking = resolved.thinking_level().map_err(|e| e.to_string())?;
+
         let sess_arc = self
             .sessions
             .lock()
@@ -613,8 +622,11 @@ impl ServerState {
 
         let (cwd, approval, old_driver, old_bridge) = {
             let guard = sess_arc.lock().await;
-            if guard.provider_name == target_provider {
-                return Ok(());
+            if guard.provider_name == resolved.provider
+                && resolved.model.is_none()
+                && resolved.effort.is_none()
+            {
+                return Ok(resolved.provider);
             }
             (
                 guard.cwd.clone(),
@@ -631,7 +643,15 @@ impl ServerState {
             .build_handoff_context(sid, 16_000)
             .ok();
 
-        let opts = SessionStartOptions::new(target_provider.to_owned(), cwd, approval, None, None);
+        let mut opts = SessionStartOptions::new(
+            resolved.provider.clone(),
+            cwd,
+            approval,
+            resolved.model.clone(),
+            None,
+        );
+        opts.thinking_level = requested_thinking;
+        opts.require_model = resolved.model.is_some();
         let StartedSession {
             driver: new_driver,
             events: new_rx,
@@ -646,22 +666,22 @@ impl ServerState {
         let _ = old_driver.close().await;
 
         let new_native_id = new_driver.native_session_id();
-        let new_model = new_driver.current_model();
+        let new_model = new_driver.current_model().or_else(|| resolved.model.clone());
         let _ = self.store.lock().await.update_session_runtime(
             sid,
-            target_provider,
+            &resolved.provider,
             new_model.as_deref(),
             new_native_id.as_deref(),
         );
 
         let mut guard = sess_arc.lock().await;
-        target_provider.clone_into(&mut guard.provider_name);
+        guard.provider_name.clone_from(&resolved.provider);
         guard.model = new_model;
         guard.driver = new_driver;
         guard.events_rx = Arc::new(Mutex::new(new_rx));
         guard.pending_handoff = handoff;
         guard.bridge = new_bridge;
-        Ok(())
+        Ok(resolved.provider)
     }
 
     async fn handle_session_prompt(&self, id: &Value, params: &Value) {

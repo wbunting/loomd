@@ -4,8 +4,8 @@ use std::process::Command;
 use std::time::Instant;
 
 use loomd_core::{
-    ApprovalMode, ApprovalRequest, ModelInfo, ProviderHealth, SessionRecord, SessionStore,
-    ThinkingLevel, ToolCallStatus, UiDialogRequest, UsageStats,
+    ApprovalMode, ApprovalRequest, ModelInfo, ProviderHealth, RankedProvider, SessionRecord,
+    SessionStore, ThinkingLevel, ToolCallStatus, UiDialogRequest, UsageStats,
 };
 use serde_json::Value;
 
@@ -13,7 +13,7 @@ use crate::editor::PiEditor;
 use crate::menu::{
     AutocompleteState, AutocompleteTrigger, INLINE_MENU_MAX_VISIBLE, MenuItem, PickerState,
     SlashArgKind, collect_workspace_files, detect_trigger, file_items, filter_menu_items,
-    model_items, provider_items, session_items, slash_command_items, theme_items, thinking_items,
+    handoff_items, model_items, session_items, slash_command_items, theme_items, thinking_items,
 };
 use crate::selection::{
     COPIED_BADGE_DURATION, ClickRecord, ScreenPos, ScreenSnapshot, TextSelection, clamp_pos,
@@ -405,6 +405,8 @@ pub struct AppState {
     pub picker: Option<PickerState>,
     pub cached_models: Vec<ModelInfo>,
     pub models_loaded: bool,
+    pub provider_models: BTreeMap<String, Vec<ModelInfo>>,
+    pub ranked_providers: Vec<RankedProvider>,
     pub cached_providers: Vec<ProviderHealth>,
     pub cached_files: Vec<String>,
     pub files_loaded: bool,
@@ -479,6 +481,8 @@ impl AppState {
             picker: None,
             cached_models: Vec::new(),
             models_loaded: false,
+            provider_models: BTreeMap::new(),
+            ranked_providers: Vec::new(),
             cached_providers: Vec::new(),
             cached_files: Vec::new(),
             files_loaded: false,
@@ -642,7 +646,14 @@ impl AppState {
             }
             AutocompleteTrigger::SlashArg { kind, query, .. } => match kind {
                 SlashArgKind::Provider | SlashArgKind::Handoff => {
-                    let base = provider_items(&self.cached_providers, &self.provider);
+                    let base = handoff_items(
+                        &self.cached_providers,
+                        &self.ranked_providers,
+                        &self.provider_models,
+                        &self.provider,
+                        self.model.as_deref(),
+                        self.thinking_level,
+                    );
                     filter_menu_items(&base, query)
                 }
                 SlashArgKind::Model => {

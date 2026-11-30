@@ -169,3 +169,78 @@ fn explicit_provider_stays_pinned_and_unrelated_errors_do_not_retry() {
     assert!(String::from_utf8_lossy(&out.stdout).contains("invalid request"));
     assert!(!project.0.join("received.json").exists());
 }
+
+#[test]
+fn cli_handoff_accepts_provider_model_combo() {
+    let project = Project::new();
+    let store_path = project.0.join("sessions.db");
+    let conf = project.0.join("conf.toml");
+    let cfg_text = format!(
+        "[defaults]\nprovider = 'first'\nstore = '{}'\n[pi_compat]\nenabled = false\n\
+         [providers.first]\ndriver = 'claude-stream-json'\ncommand = ['sh', 'first_ok.sh']\n\
+         [providers.backup]\ndriver = 'claude-stream-json'\ncommand = ['sh', 'backup.sh']\n",
+        store_path.display()
+    );
+    fs::write(&conf, cfg_text).unwrap();
+    fs::write(
+        project.0.join("first_ok.sh"),
+        r#"
+. ./handshake.sh
+printf '%s\n' '{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"Remember NEBULA-9"}}}'
+printf '%s\n' '{"type":"result","is_error":false}'
+"#,
+    )
+    .unwrap();
+
+    // Turn 1: establish a persisted session on `first`.
+    let turn1 = Command::new(env!("CARGO_BIN_EXE_loomd"))
+        .current_dir(&project.0)
+        .args([
+            "--config",
+            "conf.toml",
+            "run",
+            "--provider",
+            "first:model-one",
+            "-p",
+            "store token NEBULA-9",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        turn1.status.success(),
+        "{}",
+        String::from_utf8_lossy(&turn1.stderr)
+    );
+
+    // Turn 2: hand off to `backup:model-custom` with `--continue --handoff`.
+    let turn2 = Command::new(env!("CARGO_BIN_EXE_loomd"))
+        .current_dir(&project.0)
+        .args([
+            "--config",
+            "conf.toml",
+            "run",
+            "--continue",
+            "--handoff",
+            "backup:model-custom",
+            "-p",
+            "repeat token",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        turn2.status.success(),
+        "{}",
+        String::from_utf8_lossy(&turn2.stderr)
+    );
+
+    let args_txt = fs::read_to_string(project.0.join("args")).unwrap();
+    assert!(
+        args_txt.lines().any(|a| a == "model-custom"),
+        "expected --model model-custom in backup args, got: {args_txt}"
+    );
+    let request: Value =
+        serde_json::from_slice(&fs::read(project.0.join("received.json")).unwrap()).unwrap();
+    let handoff = request["message"]["content"].as_str().unwrap();
+    assert!(handoff.contains("<loomd_handoff"), "missing handoff header: {handoff}");
+    assert!(handoff.contains("NEBULA-9"), "missing prior transcript: {handoff}");
+}

@@ -200,6 +200,72 @@ pub struct RankedProvider {
     pub effort: Option<String>,
 }
 
+/// Resolved target for `/handoff`, `/provider`, CLI `--handoff`/`--provider`, and ACP mode switches.
+///
+/// Accepts `<provider>`, `<provider>:<model>`, `<provider>/<model>`, `<provider> <model>`,
+/// and optional trailing `[effort]` / `<effort>` thinking level.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProviderTarget {
+    pub provider: String,
+    pub model: Option<String>,
+    pub effort: Option<String>,
+}
+
+impl ProviderTarget {
+    /// Canonical argument string that round-trips cleanly through [`Config::parse_provider_target`].
+    #[must_use]
+    pub fn canonical_arg(&self) -> String {
+        match (self.model.as_deref(), self.effort.as_deref()) {
+            (Some(model), Some(effort)) => format!("{}:{model} {effort}", self.provider),
+            (Some(model), None) => format!("{}:{model}", self.provider),
+            (None, Some(effort)) => format!("{} [{effort}]", self.provider),
+            (None, None) => self.provider.clone(),
+        }
+    }
+
+    /// Human-readable display label matching `Auto selected <provider> (<model>) [<effort>]`.
+    #[must_use]
+    pub fn display_label(&self) -> String {
+        format_provider_target_label(
+            &self.provider,
+            self.model.as_deref(),
+            self.effort.as_deref(),
+        )
+    }
+
+    /// Parse the optional effort string into a [`ThinkingLevel`].
+    pub fn thinking_level(&self) -> Result<Option<ThinkingLevel>> {
+        self.effort
+            .as_deref()
+            .map(str::parse::<ThinkingLevel>)
+            .transpose()
+    }
+}
+
+/// Format a provider + optional model + optional effort label consistently across TUI notices and logs.
+#[must_use]
+pub fn format_provider_target_label(
+    provider: &str,
+    model: Option<&str>,
+    effort: Option<&str>,
+) -> String {
+    if provider == "auto" {
+        return "auto".to_owned();
+    }
+    let mut out = provider.to_owned();
+    if let Some(m) = model.filter(|m| !m.trim().is_empty()) {
+        out.push_str(" (");
+        out.push_str(m);
+        out.push(')');
+    }
+    if let Some(e) = effort.filter(|e| !e.trim().is_empty()) {
+        out.push_str(" [");
+        out.push_str(e);
+        out.push(']');
+    }
+    out
+}
+
 /// Global defaults section in `config.toml`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -706,11 +772,164 @@ impl Config {
             .ok_or_else(|| CoreError::UnknownProvider(name.to_owned()))
     }
 
+    /// Parse a provider or provider+model(+effort) target specification.
+    ///
+    /// Supported forms:
+    /// - `<provider>` or `auto`
+    /// - `<provider>:<model>` (e.g. `pi:ai-router/claude-opus-5-5`, `codex:gpt-5.4`)
+    /// - `<provider>/<model>` when `<provider>` is an enabled configured provider
+    /// - `<provider> <model>` or `<provider> (<model>)`
+    /// - Optional trailing `<effort>` or `[<effort>]` thinking level (e.g. `medium`, `[high]`)
+    pub fn parse_provider_target(&self, raw: &str) -> Result<ProviderTarget> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err(CoreError::Config("empty provider target".to_owned()));
+        }
+
+        if trimmed == "auto" {
+            return Ok(ProviderTarget {
+                provider: "auto".to_owned(),
+                model: None,
+                effort: None,
+            });
+        }
+        if self.provider(trimmed).is_ok() {
+            return Ok(ProviderTarget {
+                provider: trimmed.to_owned(),
+                model: None,
+                effort: None,
+            });
+        }
+
+        let tokens: Vec<&str> = trimmed.split_whitespace().collect();
+        match tokens.as_slice() {
+            [single] => self.parse_inline_provider_model(single),
+            [first, second] => {
+                if let Some((provider, model)) = self.try_split_inline_combo(first)? {
+                    let level = parse_effort_token(second)?;
+                    return Ok(ProviderTarget {
+                        provider,
+                        model: Some(model),
+                        effort: Some(level.as_str().to_owned()),
+                    });
+                }
+                if *first == "auto" {
+                    return Err(CoreError::Config(
+                        "provider 'auto' follows defaults.ranking and does not accept model or effort overrides".to_owned(),
+                    ));
+                }
+                self.provider(first)?;
+                if second.starts_with('[') && second.ends_with(']') {
+                    let level = parse_effort_token(second)?;
+                    return Ok(ProviderTarget {
+                        provider: (*first).to_owned(),
+                        model: None,
+                        effort: Some(level.as_str().to_owned()),
+                    });
+                }
+                let model = strip_wrapping_parens(second);
+                if model.is_empty() {
+                    return Err(CoreError::Config(format!(
+                        "missing model for provider '{first}'"
+                    )));
+                }
+                Ok(ProviderTarget {
+                    provider: (*first).to_owned(),
+                    model: Some(model.to_owned()),
+                    effort: None,
+                })
+            }
+            [first, second, third] => {
+                if *first == "auto" {
+                    return Err(CoreError::Config(
+                        "provider 'auto' follows defaults.ranking and does not accept model or effort overrides".to_owned(),
+                    ));
+                }
+                self.provider(first)?;
+                let model = strip_wrapping_parens(second);
+                if model.is_empty() {
+                    return Err(CoreError::Config(format!(
+                        "missing model for provider '{first}'"
+                    )));
+                }
+                let level = parse_effort_token(third)?;
+                Ok(ProviderTarget {
+                    provider: (*first).to_owned(),
+                    model: Some(model.to_owned()),
+                    effort: Some(level.as_str().to_owned()),
+                })
+            }
+            _ => Err(CoreError::Config(format!(
+                "invalid provider/model target '{trimmed}' (expected <provider>, <provider>:<model>, or <provider> <model> [effort])"
+            ))),
+        }
+    }
+
+    fn parse_inline_provider_model(&self, token: &str) -> Result<ProviderTarget> {
+        if let Some((provider, model)) = self.try_split_inline_combo(token)? {
+            return Ok(ProviderTarget {
+                provider,
+                model: Some(model),
+                effort: None,
+            });
+        }
+        Err(CoreError::UnknownProvider(token.to_owned()))
+    }
+
+    fn try_split_inline_combo(&self, token: &str) -> Result<Option<(String, String)>> {
+        if let Some((left, right)) = token.split_once(':') {
+            if left == "auto" {
+                return Err(CoreError::Config(
+                    "provider 'auto' follows defaults.ranking and does not accept a model override"
+                        .to_owned(),
+                ));
+            }
+            self.provider(left)?;
+            let model = strip_wrapping_parens(right.trim());
+            if model.is_empty() {
+                return Err(CoreError::Config(format!("missing model after '{left}:'")));
+            }
+            return Ok(Some((left.to_owned(), model.to_owned())));
+        }
+        if let Some((left, right)) = token.split_once('/') {
+            if left == "auto" {
+                return Err(CoreError::Config(
+                    "provider 'auto' follows defaults.ranking and does not accept a model override"
+                        .to_owned(),
+                ));
+            }
+            if self.provider(left).is_ok() {
+                let model = strip_wrapping_parens(right.trim());
+                if model.is_empty() {
+                    return Err(CoreError::Config(format!("missing model after '{left}/'")));
+                }
+                return Ok(Some((left.to_owned(), model.to_owned())));
+            }
+        }
+        Ok(None)
+    }
+
     /// Render a clean, commented default TOML file suitable for `loomd init`.
     #[must_use]
     pub fn render_default_toml(&self) -> String {
         toml::to_string_pretty(self).unwrap_or_default()
     }
+}
+
+fn strip_wrapping_parens(raw: &str) -> &str {
+    raw.strip_prefix('(')
+        .and_then(|s| s.strip_suffix(')'))
+        .unwrap_or(raw)
+        .trim()
+}
+
+fn parse_effort_token(raw: &str) -> Result<ThinkingLevel> {
+    let inner = raw
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(raw)
+        .trim();
+    inner.parse::<ThinkingLevel>()
 }
 
 #[must_use]
@@ -803,5 +1022,120 @@ command = ["my-agent", "--acp"]
         assert!(loaded.provider("claude").is_ok());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parse_provider_target_supports_combos_and_effort() {
+        let mut cfg = Config::default();
+
+        // Bare providers and auto
+        assert_eq!(
+            cfg.parse_provider_target("codex").unwrap(),
+            ProviderTarget {
+                provider: "codex".to_owned(),
+                model: None,
+                effort: None,
+            }
+        );
+        assert_eq!(
+            cfg.parse_provider_target("auto").unwrap(),
+            ProviderTarget {
+                provider: "auto".to_owned(),
+                model: None,
+                effort: None,
+            }
+        );
+
+        // Colon, slash, and whitespace combos
+        for input in [
+            "codex:gpt-5.4",
+            "codex/gpt-5.4",
+            "codex gpt-5.4",
+            "codex (gpt-5.4)",
+        ] {
+            let parsed = cfg.parse_provider_target(input).unwrap();
+            assert_eq!(
+                parsed,
+                ProviderTarget {
+                    provider: "codex".to_owned(),
+                    model: Some("gpt-5.4".to_owned()),
+                    effort: None,
+                },
+                "input: {input}"
+            );
+            assert_eq!(
+                cfg.parse_provider_target(&parsed.canonical_arg()).unwrap(),
+                parsed
+            );
+            assert_eq!(parsed.display_label(), "codex (gpt-5.4)");
+        }
+
+        // Nested slash in model ID + effort variants
+        for input in [
+            "pi:ai-router/claude-opus-5-5 medium",
+            "pi:ai-router/claude-opus-5-5 [medium]",
+            "pi/ai-router/claude-opus-5-5 medium",
+            "pi ai-router/claude-opus-5-5 medium",
+            "pi (ai-router/claude-opus-5-5) [medium]",
+        ] {
+            let parsed = cfg.parse_provider_target(input).unwrap();
+            assert_eq!(
+                parsed,
+                ProviderTarget {
+                    provider: "pi".to_owned(),
+                    model: Some("ai-router/claude-opus-5-5".to_owned()),
+                    effort: Some("medium".to_owned()),
+                },
+                "input: {input}"
+            );
+            assert_eq!(parsed.thinking_level().unwrap(), Some(ThinkingLevel::Medium));
+            assert_eq!(
+                cfg.parse_provider_target(&parsed.canonical_arg()).unwrap(),
+                parsed
+            );
+            assert_eq!(
+                parsed.display_label(),
+                "pi (ai-router/claude-opus-5-5) [medium]"
+            );
+        }
+
+        // Model ID containing a colon (e.g. Ollama tag)
+        assert_eq!(
+            cfg.parse_provider_target("opencode:ollama/llama3:8b").unwrap(),
+            ProviderTarget {
+                provider: "opencode".to_owned(),
+                model: Some("ollama/llama3:8b".to_owned()),
+                effort: None,
+            }
+        );
+
+        // Provider with bracketed effort only
+        let effort_only = cfg.parse_provider_target("pi [high]").unwrap();
+        assert_eq!(
+            effort_only,
+            ProviderTarget {
+                provider: "pi".to_owned(),
+                model: None,
+                effort: Some("high".to_owned()),
+            }
+        );
+        assert_eq!(
+            cfg.parse_provider_target(&effort_only.canonical_arg())
+                .unwrap(),
+            effort_only
+        );
+
+        // Rejection cases
+        assert!(cfg.parse_provider_target("").is_err());
+        assert!(cfg.parse_provider_target("auto:gpt-5.4").is_err());
+        assert!(cfg.parse_provider_target("auto gpt-5.4").is_err());
+        assert!(cfg.parse_provider_target("unknown:gpt-5.4").is_err());
+        assert!(cfg.parse_provider_target("ai-router/claude-opus-5-5").is_err());
+        assert!(cfg.parse_provider_target("codex:").is_err());
+        assert!(cfg.parse_provider_target("codex gpt-5.4 bogus").is_err());
+
+        // Disabled provider rejected
+        cfg.providers.get_mut("codex").unwrap().enabled = Some(false);
+        assert!(cfg.parse_provider_target("codex:gpt-5.4").is_err());
     }
 }

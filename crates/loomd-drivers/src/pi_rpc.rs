@@ -356,14 +356,14 @@ impl ProviderDriver for PiRpcDriver {
                     .and_then(Value::as_str)
                     .map_or_else(|| model_id.to_owned(), |p| format!("{p}/{model_id}"));
                 if opts.require_model
-                    && opts.model.as_ref().is_some_and(|requested| {
-                        requested != model_id && requested != &provider_prefix
-                    })
+                    && let Some(requested) = opts.model.as_deref()
+                    && requested != model_id
+                    && requested != provider_prefix
                 {
                     return Err(CoreError::Protocol {
                         provider: opts.provider_name,
                         message: format!(
-                            "Pi selected {provider_prefix} instead of the ranked model"
+                            "Pi selected {provider_prefix} instead of requested model '{requested}'"
                         ),
                     });
                 }
