@@ -320,7 +320,7 @@ impl ServerState {
                     }
                     guard.config_revision
                 };
-                let options = match driver.config_options().await {
+                let options = match driver.live_config_options().await {
                     Ok(opts) => opts,
                     Err(err) => {
                         tracing::warn!(%sid,%err,"cannot publish wrapped configuration");
@@ -671,7 +671,7 @@ impl ServerState {
                     (guard.driver.clone(), guard.config_revision)
                 };
                 let changes = driver.config_option_changes();
-                let options = driver.config_options().await;
+                let options = driver.live_config_options().await;
                 let models = driver.list_models().await.unwrap_or_default();
                 let guard = existing.lock().await;
                 if guard.closed {

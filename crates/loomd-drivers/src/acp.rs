@@ -915,6 +915,19 @@ impl DriverSession for AcpSession {
         Some(self.config_changes.subscribe())
     }
 
+    async fn live_config_options(&self) -> Result<Vec<Value>> {
+        match self.config_options().await {
+            Err(err @ CoreError::Protocol { .. }) => {
+                // The child may advertise its only recovery control in the same
+                // snapshot that refuses native approval. The server owns the
+                // displayed approval selector; dispatch still checks native policy.
+                tracing::warn!(%err,"publishing advertised controls despite native policy refusal");
+                self.config_options_for_write().await
+            }
+            result => result,
+        }
+    }
+
     async fn config_options_for_write(&self) -> Result<Vec<Value>> {
         Ok(self.catalog.read().unwrap().options.clone())
     }

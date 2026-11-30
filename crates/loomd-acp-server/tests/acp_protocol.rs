@@ -2576,12 +2576,14 @@ for line in sys.stdin:
     m=json.loads(line); method=m.get('method'); p=m.get('params',{}); result={}
     if method=='session/set_config_option':
         if p['configId']=='preset':
-            if p['value']=='default':assert preset=='refuse';reset=True
+            assert preset=='default'
             preset=p['value']
             if preset=='refuse':policy='yolo'
+        elif p['configId']=='reset':
+            assert preset=='refuse' and p['value']=='restore';preset='default';reset=True
         elif p['configId']=='approval' and preset!='refuse':policy=p['value']
     if method in ('session/new','session/set_config_option'):
-        result={'sessionId':'child','configOptions':[{'id':'approval','currentValue':policy,'options':[{'value':v} for v in ['ask','auto-edit','plan','yolo']]},{'id':'preset','currentValue':preset,'options':[{'value':v} for v in ['default','refuse']]},{'id':'model','category':'model','currentValue':'A','options':[{'name':'A','value':'A'}]}]}
+        result={'sessionId':'child','configOptions':[{'id':'approval','currentValue':policy,'options':[{'value':v} for v in ['ask','auto-edit','plan','yolo']]},({'id':'reset','currentValue':'idle','options':[{'value':'restore'}]} if preset=='refuse' else {'id':'preset','currentValue':preset,'options':[{'value':v} for v in ['default','refuse']]}),{'id':'model','category':'model','currentValue':'A','options':[{'name':'A','value':'A'}]}]}
     if method=='initialize':result={'protocolVersion':1}
     if method=='session/prompt':
         assert reset and preset=='default' and policy=='ask'
@@ -2589,25 +2591,36 @@ for line in sys.stdin:
     if 'id' in m:print(json.dumps({'id':m['id'],'result':result}),flush=True)
 "#;
     let (mut w, mut lines, sid, server) = ranked_wrapped_fixture(script).await;
+    send_json(&mut w,&json!({"id":2,"method":"session/set_config_option","params":{"sessionId":sid,"configId":"preset","value":"refuse"}})).await;
+    let (mut refused, mut recovery) = (false, None);
+    while !refused || recovery.is_none() {
+        let msg = read_json(&mut lines).await;
+        if msg["id"] == 2 {
+            assert!(msg["error"].is_object());
+            refused = true;
+        }
+        if let Some(opts) = msg
+            .pointer("/params/update/configOptions")
+            .and_then(Value::as_array)
+            && let Some(reset) = opts.iter().find(|o| o["id"] == "reset")
+        {
+            assert!(!opts.iter().any(|o| o["id"] == "preset"));
+            assert!(
+                opts.iter()
+                    .any(|o| o["id"] == "approval" && o["currentValue"] == "ask")
+            );
+            recovery = Some(json!({"configId":reset["id"],"value":reset["options"][0]["value"]}));
+        }
+    }
     for (id, method, params, ok) in [
-        (
-            2,
-            "session/set_config_option",
-            json!({"configId":"preset","value":"refuse"}),
-            false,
-        ),
+        (6, "session/load", json!({}), true),
         (
             3,
             "session/prompt",
             json!({"prompt":"must not be delivered"}),
             false,
         ),
-        (
-            4,
-            "session/set_config_option",
-            json!({"configId":"preset","value":"default"}),
-            true,
-        ),
+        (4, "session/set_config_option", recovery.unwrap(), true),
         (
             5,
             "session/prompt",
@@ -2623,6 +2636,15 @@ for line in sys.stdin:
             if msg["id"] == id {
                 if ok {
                     assert!(msg["result"].is_object(), "{msg}");
+                    if id == 6 {
+                        assert!(
+                            msg["result"]["configOptions"]
+                                .as_array()
+                                .unwrap()
+                                .iter()
+                                .any(|o| o["id"] == "reset")
+                        );
+                    }
                     if id == 5 {
                         assert_eq!(msg["result"]["stopReason"], "end_turn");
                     }

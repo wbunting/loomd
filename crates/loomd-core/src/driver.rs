@@ -190,6 +190,12 @@ pub trait DriverSession: Send + Sync + 'static {
         Ok(Vec::new())
     }
 
+    /// Metadata for an already-live client. Discovery is not authorization to
+    /// dispatch a prompt or confirmation that a candidate is ready for handoff.
+    async fn live_config_options(&self) -> Result<Vec<serde_json::Value>> {
+        self.config_options().await
+    }
+
     /// Options advertised for write validation. A protocol driver with a local
     /// catalog can validate recovery writes even when policy reconciliation fails.
     async fn config_options_for_write(&self) -> Result<Vec<serde_json::Value>> {

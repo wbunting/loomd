@@ -331,6 +331,18 @@ impl DriverSession for AutoSession {
             .filter(writable_option)
             .collect())
     }
+    async fn live_config_options(&self) -> Result<Vec<serde_json::Value>> {
+        let child = self.active.child.read().unwrap().clone();
+        let Some(child) = child else {
+            return Ok(Vec::new());
+        };
+        Ok(child
+            .live_config_options()
+            .await?
+            .into_iter()
+            .filter(writable_option)
+            .collect())
+    }
     async fn prepare_option_target(&self, id: &str) -> Result<Option<Child>> {
         let child = self.child()?;
         if !child
