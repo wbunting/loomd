@@ -27,6 +27,8 @@ pub struct CodexDriver;
 
 pub struct CodexSession {
     provider_name: String,
+    approval_mode: Arc<RwLock<ApprovalMode>>,
+    policy_override: RwLock<Option<ApprovalMode>>,
     thread_id: RwLock<Option<String>>,
     active_turn_id: Arc<RwLock<Option<String>>>,
     current_model: RwLock<Option<String>>,
@@ -126,7 +128,8 @@ impl ProviderDriver for CodexDriver {
         let reader_turn = Arc::clone(&active_turn_id);
         let reader_stdin = spawned.stdin_tx.clone();
         let reader_events = events_tx.clone();
-        let approval_mode = opts.approval;
+        let approval_mode = Arc::new(RwLock::new(opts.approval));
+        let reader_approval = Arc::clone(&approval_mode);
 
         tokio::spawn(async move {
             let mut lines = spawned.stdout.lines();
@@ -169,7 +172,7 @@ impl ProviderDriver for CodexDriver {
                     if has_id {
                         let rpc_id = msg.get("id").cloned().unwrap_or(Value::Null);
                         handle_codex_server_request(
-                            approval_mode,
+                            *reader_approval.read().await,
                             rpc_id,
                             method,
                             &params,
@@ -191,6 +194,8 @@ impl ProviderDriver for CodexDriver {
 
         let session = Arc::new(CodexSession {
             provider_name: opts.provider_name.clone(),
+            approval_mode,
+            policy_override: RwLock::new(None),
             thread_id: RwLock::new(None),
             active_turn_id,
             current_model: RwLock::new(opts.model.clone()),
@@ -226,11 +231,7 @@ impl ProviderDriver for CodexDriver {
             )
             .await?;
 
-        let (approval_policy, sandbox) = match opts.approval {
-            ApprovalMode::Ask | ApprovalMode::AutoEdit => ("on-request", "workspace-write"),
-            ApprovalMode::Yolo => ("never", "danger-full-access"),
-            ApprovalMode::Plan => ("untrusted", "read-only"),
-        };
+        let (approval_policy, sandbox) = codex_policy(opts.approval);
 
         let cwd_str = opts.cwd.to_string_lossy().into_owned();
         let mut start_params = json!({
@@ -334,6 +335,11 @@ impl DriverSession for CodexSession {
             "threadId": tid,
             "input": [{ "type": "text", "text": effective_prompt }]
         });
+        // Codex turn overrides persist for subsequent turns, including resumed threads.
+        if let Some(mode) = *self.policy_override.read().await {
+            params["approvalPolicy"] = json!(codex_policy(mode).0);
+            params["sandboxPolicy"] = codex_sandbox_policy(mode);
+        }
         if let Some(model) = self.current_model.read().await.clone()
             && let Some(obj) = params.as_object_mut()
         {
@@ -394,6 +400,12 @@ impl DriverSession for CodexSession {
                 provider: self.provider_name.clone(),
                 detail: "stdin channel closed".to_owned(),
             })
+    }
+
+    async fn set_approval_mode(&self, mode: ApprovalMode) -> Result<()> {
+        *self.approval_mode.write().await = mode;
+        *self.policy_override.write().await = Some(mode);
+        Ok(())
     }
 
     async fn set_model(&self, model: &str) -> Result<()> {
@@ -503,6 +515,28 @@ fn codex_effort_for_thinking(level: ThinkingLevel) -> Option<&'static str> {
         ThinkingLevel::Medium => Some("medium"),
         ThinkingLevel::High => Some("high"),
         ThinkingLevel::Xhigh | ThinkingLevel::Max => Some("xhigh"),
+    }
+}
+
+fn codex_policy(mode: ApprovalMode) -> (&'static str, &'static str) {
+    match mode {
+        ApprovalMode::Ask | ApprovalMode::AutoEdit => ("on-request", "workspace-write"),
+        ApprovalMode::Yolo => ("never", "danger-full-access"),
+        ApprovalMode::Plan => ("untrusted", "read-only"),
+    }
+}
+
+fn codex_sandbox_policy(mode: ApprovalMode) -> Value {
+    match mode {
+        ApprovalMode::Yolo => json!({ "type": "dangerFullAccess" }),
+        ApprovalMode::Plan => json!({ "type": "readOnly", "networkAccess": false }),
+        ApprovalMode::Ask | ApprovalMode::AutoEdit => json!({
+            "type": "workspaceWrite",
+            "writableRoots": [],
+            "networkAccess": false,
+            "excludeTmpdirEnvVar": false,
+            "excludeSlashTmp": false
+        }),
     }
 }
 
@@ -905,7 +939,12 @@ for line in sys.stdin:
 "#;
         let cfg = ProviderConfig {
             driver: DriverKind::CodexAppServer,
-            command: vec!["python3".to_owned(), "-u".to_owned(), "-c".to_owned(), script.to_owned()],
+            command: vec![
+                "python3".to_owned(),
+                "-u".to_owned(),
+                "-c".to_owned(),
+                script.to_owned(),
+            ],
             env: BTreeMap::new(),
             model: None,
             description: None,

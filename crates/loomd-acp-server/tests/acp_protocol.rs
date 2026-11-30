@@ -130,6 +130,15 @@ impl DriverSession for MockSession {
         Ok(())
     }
 
+    async fn set_approval_mode(&self, mode: ApprovalMode) -> Result<()> {
+        if mode == ApprovalMode::Plan {
+            return Err(loomd_core::CoreError::Config("mock rejected policy".into()));
+        }
+        self.approved
+            .store(mode == ApprovalMode::Yolo, Ordering::SeqCst);
+        Ok(())
+    }
+
     async fn set_model(&self, model: &str) -> Result<()> {
         *self.model.lock().await = Some(model.to_owned());
         Ok(())
@@ -343,6 +352,33 @@ async fn acp_server_full_protocol_permissions_and_handoff() {
     assert!(saw_approved_text);
     assert!(approved.load(Ordering::SeqCst));
 
+    // Live config changes must reach the driver; rejected updates preserve the prior value.
+    approved.store(false, Ordering::SeqCst);
+    for (id, mode) in [(30, "yolo"), (31, "plan")] {
+        send_json(
+            &mut client_w,
+            &json!({
+                "jsonrpc":"2.0", "id":id, "method":"session/set_config_option",
+                "params":{"sessionId":sid,"configId":"approval","value":mode}
+            }),
+        )
+        .await;
+        let response = read_json(&mut lines).await;
+        assert_eq!(response["id"], id);
+        if mode == "plan" {
+            assert!(response.get("error").is_some(), "{response}");
+        } else {
+            let options = response["result"]["configOptions"].as_array().unwrap();
+            assert!(
+                options
+                    .iter()
+                    .any(|option| option["id"] == "approval" && option["currentValue"] == "yolo")
+            );
+        }
+    }
+
+    assert!(approved.load(Ordering::SeqCst));
+
     // 4. session/set_mode -> codex (cross-provider handoff!)
     send_json(
         &mut client_w,
@@ -394,6 +430,33 @@ async fn acp_server_full_protocol_permissions_and_handoff() {
     assert!(codex_reply.contains("[codex]"));
     assert!(codex_reply.contains("<loomd_handoff"));
     assert!(codex_reply.contains("APPROVED_OK"));
+
+    // 5b. session/set_config_option provider -> claude:claude-opus-4-6 (provider+model combo handoff!)
+    send_json(
+        &mut client_w,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 55,
+            "method": "session/set_config_option",
+            "params": {
+                "sessionId": sid,
+                "configId": "provider",
+                "value": "claude:claude-opus-4-6"
+            }
+        }),
+    )
+    .await;
+    let combo_resp = read_json(&mut lines).await;
+    assert_eq!(combo_resp["id"], 55);
+    let config_opts = combo_resp["result"]["configOptions"]
+        .as_array()
+        .expect("configOptions array");
+    assert!(config_opts
+        .iter()
+        .any(|o| o["id"] == "provider" && o["currentValue"] == "claude"));
+    assert!(config_opts
+        .iter()
+        .any(|o| o["id"] == "model" && o["currentValue"] == "claude-opus-4-6"));
 
     // 6. session/cancel + session/close
     send_json(

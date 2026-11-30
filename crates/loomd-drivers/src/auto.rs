@@ -8,9 +8,9 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use loomd_core::{
-    ApprovalDecision, Config, CoreError, DriverCapabilities, DriverFactory, DriverSession,
-    ModelInfo, Result, RuntimeEvent, SessionStartOptions, SlashCommandInfo, StopReason,
-    ThinkingLevel, UiDialogResponse,
+    ApprovalDecision, ApprovalMode, Config, CoreError, DriverCapabilities, DriverFactory,
+    DriverSession, ModelInfo, Result, RuntimeEvent, SessionStartOptions, SlashCommandInfo,
+    StopReason, ThinkingLevel, UiDialogResponse,
 };
 use loomd_pi_compat::PiCompatRegistry;
 use tokio::sync::{mpsc, watch};
@@ -73,6 +73,7 @@ struct Chain {
     factory: Arc<dyn DriverFactory>,
     compat: PiCompatRegistry,
     opts: SessionStartOptions,
+    approval_mode: Arc<RwLock<ApprovalMode>>,
     index: usize,
     tx: mpsc::UnboundedSender<RuntimeEvent>,
 }
@@ -89,6 +90,7 @@ impl Chain {
         while let Some(entry) = self.config.defaults.ranking.get(self.index) {
             let cfg = self.config.provider(&entry.provider)?;
             let mut opts = self.opts.clone();
+            opts.approval = *self.approval_mode.read().unwrap();
             opts.provider_name.clone_from(&entry.provider);
             opts.model = entry.model.clone().or_else(|| cfg.model.clone());
             opts.resume_native_id = None;
@@ -139,6 +141,7 @@ impl Chain {
 
 struct AutoSession {
     active: Active,
+    approval_mode: Arc<RwLock<ApprovalMode>>,
     busy: Arc<AtomicBool>,
     prompts: mpsc::UnboundedSender<String>,
     cancel: watch::Sender<u64>,
@@ -212,6 +215,11 @@ impl DriverSession for AutoSession {
     async fn list_commands(&self) -> Result<Vec<SlashCommandInfo>> {
         self.child()?.list_commands().await
     }
+    async fn set_approval_mode(&self, mode: ApprovalMode) -> Result<()> {
+        self.child()?.set_approval_mode(mode).await?;
+        *self.approval_mode.write().unwrap() = mode;
+        Ok(())
+    }
     async fn set_model(&self, _: &str) -> Result<()> {
         Err(error("auto models are selected by defaults.ranking"))
     }
@@ -270,7 +278,9 @@ pub(crate) async fn start(
     let (tx, rx) = mpsc::unbounded_channel();
     let mut config = config.clone();
     config.pi_compat.ts_bridge = loomd_core::TsBridgeMode::Off;
+    let approval_mode = Arc::new(RwLock::new(opts.approval));
     let mut chain = Chain {
+        approval_mode: approval_mode.clone(),
         config,
         factory,
         compat: compat.clone(),
@@ -287,6 +297,7 @@ pub(crate) async fn start(
     let (finished, done) = watch::channel(false);
     let session = AutoSession {
         active: active.clone(),
+        approval_mode,
         busy: busy.clone(),
         prompts,
         cancel,

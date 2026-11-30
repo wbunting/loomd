@@ -7,7 +7,8 @@ pub mod store;
 
 pub use config::{
     ApprovalMode, Config, DefaultsConfig, DriverKind, PiCompatConfig, ProviderConfig,
-    ThinkingLevel, TsBridgeMode, TuiConfig,
+    ProviderTarget, RankedProvider, ThinkingLevel, TsBridgeMode, TuiConfig,
+    format_provider_target_label,
 };
 pub use driver::{
     DriverFactory, DriverSession, McpServerSpec, ModelInfo, ProviderDriver, SessionStartOptions,

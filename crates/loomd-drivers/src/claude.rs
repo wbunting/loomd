@@ -29,6 +29,7 @@ pub struct ClaudeDriver;
 
 pub struct ClaudeSession {
     provider_name: String,
+    approval_mode: Arc<RwLock<ApprovalMode>>,
     session_id: Arc<RwLock<Option<String>>>,
     current_model: Arc<RwLock<Option<String>>>,
     thinking_level: Arc<RwLock<Option<ThinkingLevel>>>,
@@ -117,13 +118,13 @@ impl ProviderDriver for ClaudeDriver {
         ensure_flag(&mut args, "--verbose");
         ensure_flag(&mut args, "--include-partial-messages");
 
-        let perm_mode = match opts.approval {
-            ApprovalMode::Ask => "default",
-            ApprovalMode::AutoEdit => "acceptEdits",
-            ApprovalMode::Yolo => "bypassPermissions",
-            ApprovalMode::Plan => "plan",
-        };
-        ensure_flag_val(&mut args, "--permission-mode", perm_mode);
+        ensure_flag_val(
+            &mut args,
+            "--permission-mode",
+            claude_permission_mode(opts.approval),
+        );
+        // Permit an explicit live switch to bypassPermissions; this flag alone does not enable it.
+        ensure_flag(&mut args, "--allow-dangerously-skip-permissions");
 
         if let Some(ref model) = opts.model {
             ensure_flag_val(&mut args, "--model", model);
@@ -174,7 +175,8 @@ impl ProviderDriver for ClaudeDriver {
         let reader_stdin = spawned.stdin_tx.clone();
         let reader_events = events_tx.clone();
         let reader_provider = opts.provider_name.clone();
-        let approval_mode = opts.approval;
+        let approval_mode = Arc::new(RwLock::new(opts.approval));
+        let reader_approval = Arc::clone(&approval_mode);
 
         tokio::spawn(async move {
             let mut lines = spawned.stdout.lines();
@@ -339,7 +341,7 @@ impl ProviderDriver for ClaudeDriver {
                     }
                     "control_request" => {
                         handle_claude_control_request(
-                            approval_mode,
+                            *reader_approval.read().await,
                             &msg,
                             &reader_stdin,
                             &reader_inputs,
@@ -437,6 +439,7 @@ impl ProviderDriver for ClaudeDriver {
 
         let session = Arc::new(ClaudeSession {
             provider_name: opts.provider_name.clone(),
+            approval_mode,
             session_id,
             current_model,
             thinking_level: Arc::new(RwLock::new(
@@ -573,6 +576,16 @@ impl DriverSession for ClaudeSession {
             })
     }
 
+    async fn set_approval_mode(&self, mode: ApprovalMode) -> Result<()> {
+        self.control_request(json!({
+            "subtype": "set_permission_mode",
+            "mode": claude_permission_mode(mode)
+        }))
+        .await?;
+        *self.approval_mode.write().await = mode;
+        Ok(())
+    }
+
     async fn set_model(&self, model: &str) -> Result<()> {
         let resp = self
             .control_request(json!({
@@ -683,6 +696,15 @@ fn extract_claude_tool_output(val: &Value) -> Option<String> {
         None
     } else {
         Some(val.to_string())
+    }
+}
+
+fn claude_permission_mode(mode: ApprovalMode) -> &'static str {
+    match mode {
+        ApprovalMode::Ask => "default",
+        ApprovalMode::AutoEdit => "acceptEdits",
+        ApprovalMode::Yolo => "bypassPermissions",
+        ApprovalMode::Plan => "plan",
     }
 }
 

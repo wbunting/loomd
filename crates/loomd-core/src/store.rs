@@ -1,3 +1,4 @@
+use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
 
 use chrono::{DateTime, Utc};
@@ -5,6 +6,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use crate::driver::ModelInfo;
 use crate::error::{CoreError, Result};
 
 /// Metadata for a persisted `loomd` session.
@@ -86,8 +88,21 @@ impl SessionStore {
                 created_at TEXT NOT NULL
             );
 
+            CREATE TABLE IF NOT EXISTS provider_models (
+                provider TEXT NOT NULL,
+                model_id TEXT NOT NULL,
+                model_name TEXT NOT NULL,
+                model_provider TEXT,
+                context_window INTEGER,
+                supports_reasoning INTEGER,
+                sort_order INTEGER NOT NULL DEFAULT 0,
+                updated_at TEXT NOT NULL,
+                PRIMARY KEY (provider, model_id)
+            );
+
             CREATE INDEX IF NOT EXISTS idx_messages_session_id ON messages(session_id, id);
             CREATE INDEX IF NOT EXISTS idx_sessions_updated ON sessions(updated_at DESC);
+            CREATE INDEX IF NOT EXISTS idx_provider_models_order ON provider_models(provider, sort_order);
             ",
         )?;
         Ok(())
@@ -271,6 +286,123 @@ impl SessionStore {
         Ok(count > 0)
     }
 
+    /// Cache the discovered model catalog for a concrete provider so `/handoff` and autocomplete
+    /// can offer provider+model combos across sessions without spawning idle CLIs.
+    pub fn save_provider_models(&self, provider: &str, models: &[ModelInfo]) -> Result<()> {
+        if provider.trim().is_empty() || provider == "auto" || models.is_empty() {
+            return Ok(());
+        }
+        let now = Utc::now().to_rfc3339();
+        let tx = self.conn.unchecked_transaction()?;
+        tx.execute(
+            "DELETE FROM provider_models WHERE provider = ?1",
+            params![provider],
+        )?;
+        {
+            let mut stmt = tx.prepare(
+                "INSERT OR REPLACE INTO provider_models
+                 (provider, model_id, model_name, model_provider, context_window, supports_reasoning, sort_order, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            )?;
+            for (idx, m) in models.iter().enumerate() {
+                stmt.execute(params![
+                    provider,
+                    m.id,
+                    m.name,
+                    m.provider,
+                    m.context_window.and_then(|v| i64::try_from(v).ok()),
+                    m.supports_reasoning.map(i64::from),
+                    i64::try_from(idx).unwrap_or(i64::MAX),
+                    now
+                ])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Load cached model catalogs per concrete provider, supplemented with any `(provider, model)`
+    /// pairs previously recorded in `sessions` or `messages`.
+    pub fn load_provider_models(&self) -> Result<BTreeMap<String, Vec<ModelInfo>>> {
+        let mut out: BTreeMap<String, Vec<ModelInfo>> = BTreeMap::new();
+        let mut seen: BTreeMap<String, HashSet<String>> = BTreeMap::new();
+
+        {
+            let mut stmt = self.conn.prepare(
+                "SELECT provider, model_id, model_name, model_provider, context_window, supports_reasoning
+                 FROM provider_models
+                 ORDER BY provider ASC, sort_order ASC",
+            )?;
+            let rows = stmt.query_map([], |row| {
+                let provider: String = row.get(0)?;
+                let id: String = row.get(1)?;
+                let name: String = row.get(2)?;
+                let model_provider: Option<String> = row.get(3)?;
+                let context_window: Option<i64> = row.get(4)?;
+                let supports_reasoning: Option<i64> = row.get(5)?;
+                Ok((
+                    provider,
+                    ModelInfo {
+                        id,
+                        name,
+                        provider: model_provider,
+                        context_window: context_window.and_then(|v| u64::try_from(v).ok()),
+                        supports_reasoning: supports_reasoning.map(|v| v != 0),
+                    },
+                ))
+            })?;
+            for row in rows {
+                let (provider, info) = row?;
+                if provider == "auto" {
+                    continue;
+                }
+                if seen
+                    .entry(provider.clone())
+                    .or_default()
+                    .insert(info.id.clone())
+                {
+                    out.entry(provider).or_default().push(info);
+                }
+            }
+        }
+
+        // Supplement with distinct (provider, model) pairs seen in saved sessions and messages.
+        {
+            let mut stmt = self.conn.prepare(
+                "SELECT provider, model FROM (
+                    SELECT provider, model, updated_at AS ts FROM sessions
+                    WHERE provider != 'auto' AND model IS NOT NULL AND trim(model) != ''
+                    UNION ALL
+                    SELECT provider, model, created_at AS ts FROM messages
+                    WHERE provider != 'auto' AND model IS NOT NULL AND trim(model) != ''
+                 )
+                 ORDER BY ts DESC",
+            )?;
+            let rows = stmt.query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })?;
+            for row in rows {
+                let (provider, model_id) = row?;
+                if seen
+                    .entry(provider.clone())
+                    .or_default()
+                    .insert(model_id.clone())
+                {
+                    let nested_provider = model_id.split_once('/').map(|(p, _)| p.to_owned());
+                    out.entry(provider).or_default().push(ModelInfo {
+                        id: model_id.clone(),
+                        name: model_id,
+                        provider: nested_provider,
+                        context_window: None,
+                        supports_reasoning: None,
+                    });
+                }
+            }
+        }
+
+        Ok(out)
+    }
+
     /// Synthesize a structured handoff context block so another provider can seamlessly
     /// continue a conversation started on a different CLI harness.
     pub fn build_handoff_context(&self, session_id: &str, max_chars: usize) -> Result<String> {
@@ -295,9 +427,15 @@ impl SessionStore {
             body
         };
 
+        let previous_model_attr = session
+            .model
+            .as_deref()
+            .filter(|m| !m.trim().is_empty())
+            .map_or(String::new(), |m| format!(" previous_model=\"{m}\""));
+
         Ok(format!(
-            "<loomd_handoff session_id=\"{}\" previous_provider=\"{}\" cwd=\"{}\">\n\
-             The user switched providers mid-conversation. Below is the exact prior transcript.\n\
+            "<loomd_handoff session_id=\"{}\" previous_provider=\"{}\"{previous_model_attr} cwd=\"{}\">\n\
+             The user switched providers or models mid-conversation. Below is the exact prior transcript.\n\
              Continue naturally from this context without repeating prior answers.\n\n\
              {transcript}\
              </loomd_handoff>",
@@ -349,5 +487,63 @@ mod tests {
         let handoff = store.build_handoff_context(&sess.id, 4000).unwrap();
         assert!(handoff.contains("PINEAPPLE-42"));
         assert!(handoff.contains("previous_provider=\"pi\""));
+        assert!(handoff.contains("previous_model=\"gpt-6.1-sol\""));
+    }
+
+    #[test]
+    fn provider_models_cache_roundtrip_and_history_supplement() {
+        let store = SessionStore::open_in_memory().unwrap();
+        store
+            .save_provider_models(
+                "pi",
+                &[
+                    ModelInfo {
+                        id: "ai-router/claude-opus-5-5".to_owned(),
+                        name: "Claude Opus 5.5".to_owned(),
+                        provider: Some("ai-router".to_owned()),
+                        context_window: Some(200_000),
+                        supports_reasoning: Some(true),
+                    },
+                    ModelInfo {
+                        id: "ai-router/gpt-5.4".to_owned(),
+                        name: "GPT-5.4".to_owned(),
+                        provider: Some("ai-router".to_owned()),
+                        context_window: Some(1_000_000),
+                        supports_reasoning: Some(true),
+                    },
+                ],
+            )
+            .unwrap();
+        // Auto should never be persisted directly.
+        store
+            .save_provider_models(
+                "auto",
+                &[ModelInfo {
+                    id: "ignored".to_owned(),
+                    name: "Ignored".to_owned(),
+                    provider: None,
+                    context_window: None,
+                    supports_reasoning: None,
+                }],
+            )
+            .unwrap();
+
+        // Historical session supplements uncached provider models.
+        let sess = store
+            .create_session("History", "codex", Some("gpt-5.4"), "/tmp", None)
+            .unwrap();
+        store
+            .append_message(&sess.id, "assistant", "hi", "claude", Some("claude-opus-4-6"))
+            .unwrap();
+
+        let loaded = store.load_provider_models().unwrap();
+        assert!(!loaded.contains_key("auto"));
+        let pi_models = loaded.get("pi").expect("pi models");
+        assert_eq!(pi_models.len(), 2);
+        assert_eq!(pi_models[0].id, "ai-router/claude-opus-5-5");
+        assert_eq!(pi_models[0].context_window, Some(200_000));
+        assert_eq!(pi_models[1].id, "ai-router/gpt-5.4");
+        assert_eq!(loaded.get("codex").unwrap()[0].id, "gpt-5.4");
+        assert_eq!(loaded.get("claude").unwrap()[0].id, "claude-opus-4-6");
     }
 }

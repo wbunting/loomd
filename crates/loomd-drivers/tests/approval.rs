@@ -1,0 +1,225 @@
+//! Exercise live permission changes against real subprocess protocol readers, without credentials.
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::time::Duration;
+
+use loomd_core::{
+    ApprovalDecision, ApprovalMode, DriverKind, DriverSession, ProviderConfig, ProviderDriver,
+    RuntimeEvent, SessionStartOptions,
+};
+use loomd_drivers::{AcpDriver, ClaudeDriver, CodexDriver, PiRpcDriver};
+use tokio::sync::mpsc;
+
+const MOCK: &str = r"
+import json, sys
+kind, initial, resume = sys.argv[1:4]
+native_mode = 'bypassPermissions' if initial == 'yolo' else 'default'
+policy = initial
+
+def emit(value):
+    print(json.dumps(value), flush=True)
+
+def complete():
+    if kind == 'codex':
+        emit({'method': 'turn/completed', 'params': {'turn': {'status': 'completed'}}})
+    elif kind == 'claude':
+        emit({'type': 'result', 'is_error': False})
+    elif kind == 'pi':
+        emit({'type': 'agent_end'})
+    else:
+        emit({'id': prompt_id, 'result': {'stopReason': 'end_turn'}})
+
+for line in sys.stdin:
+    m = json.loads(line)
+    mid, method, params = m.get('id'), m.get('method'), m.get('params', {})
+    if kind == 'codex':
+        if method == 'initialize':
+            emit({'id': mid, 'result': {}})
+        elif method in ['thread/start', 'thread/resume']:
+            expected = 'never' if initial == 'yolo' else 'on-request'
+            sandbox = 'danger-full-access' if initial == 'yolo' else 'workspace-write'
+            assert params['approvalPolicy'] == expected, params
+            assert params['sandbox'] == sandbox, params
+            assert (method == 'thread/resume') == (resume == 'yes'), method
+            emit({'id': mid, 'result': {'thread': {'id': 'thread-1'}}})
+        elif method == 'turn/start':
+            policy = params['input'][0]['text']
+            expected = {'ask': 'on-request', 'auto-edit': 'on-request', 'yolo': 'never', 'plan': 'untrusted'}[policy]
+            sandbox = {'ask': 'workspaceWrite', 'auto-edit': 'workspaceWrite', 'yolo': 'dangerFullAccess', 'plan': 'readOnly'}[policy]
+            assert params['approvalPolicy'] == expected, params
+            assert params['sandboxPolicy']['type'] == sandbox, params
+            emit({'id': mid, 'result': {'turn': {'id': 'turn-1'}}})
+            emit({'id': 'permission', 'method': 'item/commandExecution/requestApproval', 'params': {}})
+        elif mid == 'permission':
+            assert m['result']['decision'] == ('decline' if policy == 'plan' else 'accept'), m
+            complete()
+    elif kind == 'claude':
+        if m.get('type') == 'control_request':
+            req = m['request']
+            if req['subtype'] == 'initialize':
+                assert '--allow-dangerously-skip-permissions' in sys.argv
+                idx = sys.argv.index('--permission-mode')
+                assert sys.argv[idx + 1] == ('bypassPermissions' if initial == 'yolo' else 'default')
+            if req['subtype'] == 'set_permission_mode':
+                native_mode = req['mode']
+            emit({'type': 'control_response', 'response': {'subtype': 'success', 'request_id': m['request_id'], 'response': {}}})
+        elif m.get('type') == 'user':
+            policy = m['message']['content']
+            assert native_mode == {'ask': 'default', 'auto-edit': 'acceptEdits', 'yolo': 'bypassPermissions', 'plan': 'plan'}[policy]
+            emit({'type': 'control_request', 'request_id': 'permission', 'request': {'subtype': 'can_use_tool', 'tool_name': 'Bash', 'input': {'command': 'true'}}})
+        elif m.get('type') == 'control_response':
+            result = m['response']['response']
+            assert result['behavior'] == ('deny' if policy == 'plan' else 'allow'), m
+            if policy != 'plan':
+                assert result['updatedInput'] == {'command': 'true'}, m
+            complete()
+    elif kind == 'pi':
+        if m.get('type') == 'get_state':
+            emit({'type': 'response', 'id': mid, 'success': True, 'data': {}})
+        elif m.get('type') == 'prompt':
+            policy = m['message']
+            emit({'type': 'response', 'id': mid, 'success': True, 'data': {}})
+            emit({'type': 'extension_ui_request', 'id': 'permission', 'method': 'confirm', 'title': 'Run tool?'})
+        elif m.get('type') == 'extension_ui_response':
+            assert m['confirmed'] == (policy != 'plan'), m
+            complete()
+    elif kind == 'acp':
+        if method == 'initialize':
+            emit({'id': mid, 'result': {'protocolVersion': 1}})
+        elif method == 'session/new':
+            emit({'id': mid, 'result': {'sessionId': 'session-1', 'configOptions': [{'id': 'approval', 'options': [{'value': v} for v in ['ask', 'auto-edit', 'yolo', 'plan']]}]}})
+        elif method == 'session/set_config_option':
+            assert params['configId'] == 'approval', params
+            policy = params['value']
+            emit({'id': mid, 'result': {}})
+        elif method == 'session/prompt':
+            assert params['prompt'][0]['text'] == policy, params
+            prompt_id = mid
+            emit({'id': 'permission', 'method': 'session/request_permission', 'params': {'toolCall': {'kind': 'execute'}, 'options': [{'optionId': 'yes', 'name': 'Allow', 'kind': 'allow_once'}, {'optionId': 'no', 'name': 'Deny', 'kind': 'reject_once'}]}})
+        elif mid == 'permission':
+            assert m['result']['outcome']['optionId'] == ('no' if policy == 'plan' else 'yes'), m
+            complete()
+";
+
+async fn exercise(kind: &str, initial: ApprovalMode, resume: bool) {
+    let (driver_kind, driver): (DriverKind, Box<dyn ProviderDriver>) = match kind {
+        "codex" => (DriverKind::CodexAppServer, Box::new(CodexDriver)),
+        "claude" => (DriverKind::ClaudeStreamJson, Box::new(ClaudeDriver)),
+        "pi" => (DriverKind::PiRpc, Box::new(PiRpcDriver)),
+        "acp" => (DriverKind::Acp, Box::new(AcpDriver)),
+        _ => unreachable!(),
+    };
+    let cfg = ProviderConfig {
+        driver: driver_kind,
+        command: vec![
+            "python3".into(),
+            "-u".into(),
+            "-c".into(),
+            MOCK.into(),
+            kind.into(),
+            initial.as_str().into(),
+            if resume { "yes" } else { "no" }.into(),
+        ],
+        env: BTreeMap::new(),
+        model: None,
+        description: None,
+        enabled: Some(true),
+    };
+    let opts = SessionStartOptions::new(
+        kind.into(),
+        std::env::temp_dir(),
+        initial,
+        None,
+        resume.then(|| "thread-1".into()),
+    );
+    let (session, mut events) = driver.start_session(&cfg, opts).await.unwrap();
+    for mode in [
+        ApprovalMode::Yolo,
+        ApprovalMode::Plan,
+        ApprovalMode::Ask,
+        ApprovalMode::AutoEdit,
+        ApprovalMode::Yolo,
+    ] {
+        session.set_approval_mode(mode).await.unwrap();
+        session.send_prompt(mode.as_str()).await.unwrap();
+        finish_turn(&session, &mut events, mode).await;
+    }
+    session.close().await.unwrap();
+}
+
+async fn finish_turn(
+    session: &Arc<dyn DriverSession>,
+    events: &mut mpsc::UnboundedReceiver<RuntimeEvent>,
+    mode: ApprovalMode,
+) {
+    let mut approvals = 0;
+    loop {
+        match events
+            .recv()
+            .await
+            .expect("driver closed before completing turn")
+        {
+            RuntimeEvent::ApprovalRequested(req) => {
+                assert!(matches!(mode, ApprovalMode::Ask | ApprovalMode::AutoEdit));
+                approvals += 1;
+                session
+                    .respond_approval(
+                        &req.request_id,
+                        ApprovalDecision::AllowOnce { option_id: None },
+                    )
+                    .await
+                    .unwrap();
+            }
+            RuntimeEvent::TurnCompleted { .. } => break,
+            RuntimeEvent::Error { message, .. } => panic!("driver error: {message}"),
+            _ => {}
+        }
+    }
+    assert_eq!(
+        approvals,
+        usize::from(matches!(mode, ApprovalMode::Ask | ApprovalMode::AutoEdit))
+    );
+}
+
+#[tokio::test]
+async fn codex_live_approval_updates_start_and_resumed_threads() {
+    tokio::time::timeout(Duration::from_secs(15), async {
+        for resume in [false, true] {
+            for mode in [ApprovalMode::Ask, ApprovalMode::Yolo] {
+                exercise("codex", mode, resume).await;
+            }
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn claude_live_approval_updates_native_control_and_reader() {
+    tokio::time::timeout(
+        Duration::from_secs(15),
+        exercise("claude", ApprovalMode::Ask, false),
+    )
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn pi_live_approval_updates_extension_confirmations() {
+    tokio::time::timeout(
+        Duration::from_secs(15),
+        exercise("pi", ApprovalMode::Ask, false),
+    )
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn acp_live_approval_updates_advertised_config_and_reader() {
+    tokio::time::timeout(
+        Duration::from_secs(15),
+        exercise("acp", ApprovalMode::Ask, false),
+    )
+    .await
+    .unwrap();
+}

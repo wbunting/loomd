@@ -38,6 +38,48 @@ cargo build --release
 ./target/release/loomd
 ```
 
+## Tool approval / auto-approve
+
+Open `/settings` → **Tool approval** and press Space/Enter to cycle the running
+session’s policy, or type `/approval yolo` to auto-approve all tools. Changes are
+session-local; set the startup default in `~/.config/loomd/config.toml` (or the
+project’s `.loomd.toml`) to keep it across launches:
+
+```toml
+[defaults]
+approval = "yolo" # ask | auto-edit | yolo | plan
+```
+
+For one launch, use `loomd --approval yolo`; headless mode also accepts
+`loomd run --yolo -p "your task"`. The default remains `ask`.
+
+| Policy | Behavior |
+| --- | --- |
+| `ask` | Show permission requests from the wrapped CLI. |
+| `auto-edit` | Auto-approve file edits where supported; still ask for shell execution. |
+| `yolo` | Auto-approve all tool permission requests. **Only use with trusted tasks and workspaces.** |
+| `plan` | Request native planning/read-only behavior where supported; deny tool permission requests. |
+
+Loomd forwards the policy rather than just changing the UI:
+
+- **Codex:** `approvalPolicy` + sandbox on thread start/resume; live changes also
+  send `approvalPolicy` + `sandboxPolicy` on the next turn. `yolo` uses `never` +
+  `danger-full-access` (**disables the Codex sandbox**); switching back restores
+  workspace-write/read-only on the next turn. Permission-request handling updates immediately,
+  but changing modes does not revoke operations already running.
+- **Claude:** `--permission-mode` at startup and `set_permission_mode` over the
+  live control channel (`default`, `acceptEdits`, `bypassPermissions`, `plan`).
+- **ACP:** forwards compatible advertised `approval` config options; otherwise
+  applies the policy when handling `session/request_permission`.
+- **Pi:** Pi has no native permission-mode RPC; applies to extension confirmation
+  requests only. This does not add a sandbox or tool gate to Pi’s built-in tools.
+
+The same live setting is exposed to ACP clients through
+`session/set_config_option` with `configId = "approval"`. Ranked failover carries
+the selected policy to subsequent providers. Pending prompts still need an answer;
+changing the policy affects future permission requests. These policies cannot make
+a provider read-only if it offers neither a native restriction nor permission requests.
+
 ## Ranked provider/model failover
 
 Set a ranking in `~/.config/loomd/config.toml` (or replace the whole list in `.loomd.toml`):

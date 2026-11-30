@@ -152,7 +152,7 @@ struct RunArgs {
     #[arg(short = 'c', long)]
     r#continue: bool,
 
-    /// Hand off the resumed/continued session's transcript into this target provider.
+    /// Hand off the resumed/continued session's transcript into this target provider or provider:model combo.
     #[arg(long)]
     handoff: Option<String>,
 
@@ -238,10 +238,18 @@ async fn main() -> Result<()> {
 
     match cli.command {
         None => {
-            let provider = cli
-                .provider
-                .unwrap_or_else(|| config.defaults.provider.clone());
-            let model = cli.model.or_else(|| config.defaults.model.clone());
+            let (provider, target_model, thinking_level) = match cli.provider {
+                Some(raw) => {
+                    let parsed = config.parse_provider_target(&raw)?;
+                    let thinking = parsed.thinking_level()?;
+                    (parsed.provider, parsed.model, thinking)
+                }
+                None => (config.defaults.provider.clone(), None, None),
+            };
+            let model = cli
+                .model
+                .or(target_model)
+                .or_else(|| config.defaults.model.clone());
             let approval = match cli.approval {
                 Some(raw) => raw.parse::<ApprovalMode>()?,
                 None => config.defaults.approval,
@@ -252,6 +260,7 @@ async fn main() -> Result<()> {
                 TuiLaunchOptions {
                     provider,
                     model,
+                    thinking_level,
                     approval,
                     cwd,
                     resume_session_id: cli.resume,
@@ -391,14 +400,23 @@ async fn run_headless(
         None
     };
 
+    let parsed_target = match args.handoff.as_deref().or(args.provider.as_deref()) {
+        Some(raw) => Some(config.parse_provider_target(raw)?),
+        None => None,
+    };
+    let target_thinking = match parsed_target.as_ref() {
+        Some(t) => t.thinking_level()?,
+        None => None,
+    };
+    let target_model_from_combo = parsed_target.as_ref().and_then(|t| t.model.clone());
+    let model = args.model.or(target_model_from_combo.clone());
+
     let (session_id, target_provider, resume_native_id, handoff_prefix) = if let Some(rec) =
         existing
     {
-        let requested = args
-            .handoff
-            .clone()
-            .or(args.provider.clone())
-            .unwrap_or_else(|| rec.provider.clone());
+        let requested = parsed_target
+            .as_ref()
+            .map_or_else(|| rec.provider.clone(), |t| t.provider.clone());
         if requested != rec.provider || args.handoff.is_some() || requested == "auto" {
             let handoff = store.build_handoff_context(&rec.id, 16_000)?;
             (rec.id, requested, None, Some(handoff))
@@ -406,30 +424,39 @@ async fn run_headless(
             (rec.id, rec.provider, rec.native_session_id, None)
         }
     } else {
-        let provider = args
-            .handoff
-            .or(args.provider)
-            .unwrap_or_else(|| config.defaults.provider.clone());
+        let provider = parsed_target
+            .as_ref()
+            .map_or_else(|| config.defaults.provider.clone(), |t| t.provider.clone());
         let title: String = prompt.chars().take(60).collect();
-        let rec = store.create_session(&title, &provider, args.model.as_deref(), &cwd_str, None)?;
+        let rec = store.create_session(&title, &provider, model.as_deref(), &cwd_str, None)?;
         (rec.id, provider, None, None)
     };
 
     let pi_compat = PiCompatRegistry::load(&config.pi_compat, cwd);
-    let model = args.model;
-    let start_opts = SessionStartOptions::new(
+    let mut start_opts = SessionStartOptions::new(
         target_provider.clone(),
         cwd.to_path_buf(),
         approval,
         model.clone(),
         resume_native_id,
     );
+    start_opts.thinking_level = target_thinking;
+    start_opts.require_model = target_model_from_combo.is_some();
     let StartedSession {
         driver,
         events: mut events_rx,
         bridge,
         ..
     } = start_selected(config, factory, &pi_compat, start_opts).await?;
+
+    if handoff_prefix.is_some() {
+        let _ = store.update_session_runtime(
+            &session_id,
+            &target_provider,
+            driver.current_model().or_else(|| model.clone()).as_deref(),
+            driver.native_session_id().as_deref(),
+        );
+    }
 
     let mut expanded_prompt = match pi_compat.expand_slash_input(&prompt) {
         Some(
