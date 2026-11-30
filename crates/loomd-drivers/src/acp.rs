@@ -88,7 +88,18 @@ impl Catalog {
                     .is_some_and(|v| v != mode.as_str())
         })
     }
-    fn apply(&mut self, payload: &Value) {
+    /// Return whether an observer's catalog changed, not merely whether the
+    /// provider sent a snapshot. Some children echo it on every policy write.
+    fn apply(&mut self, payload: &Value) -> bool {
+        let changed = payload["configOptions"]
+            .as_array()
+            .is_some_and(|opts| opts != &self.options)
+            || payload
+                .get("models")
+                .is_some_and(|models| models != &self.legacy_models);
+        // An empty setter reply can update these independently of the raw options.
+        let previous_model = self.current_model.take();
+        let previous_thinking = self.thinking;
         if let Some(options) = payload["configOptions"].as_array() {
             self.options.clone_from(options);
             (self.thinking, self.thinking_id, self.levels) = extract_acp_thinking(payload);
@@ -106,6 +117,7 @@ impl Catalog {
         if self.current_model.is_none() {
             self.current_model.clone_from(&self.confirmed_model);
         }
+        changed || previous_model != self.current_model || previous_thinking != self.thinking
     }
     fn confirm_model(&mut self, model: &str) {
         self.confirmed_model = Some(model.into());
@@ -404,8 +416,10 @@ impl ProviderDriver for AcpDriver {
                 if let Some(snapshot) = msg.get("result").or_else(|| msg.pointer("/params/update"))
                     && (snapshot["configOptions"].is_array() || snapshot.get("models").is_some())
                 {
-                    reader_catalog.write().unwrap().apply(snapshot);
-                    if msg.get("method").and_then(Value::as_str) == Some("session/update") {
+                    let changed = reader_catalog.write().unwrap().apply(snapshot);
+                    if changed
+                        && msg.get("method").and_then(Value::as_str) == Some("session/update")
+                    {
                         reader_config_changes
                             .send_modify(|generation| *generation = generation.wrapping_add(1));
                     }

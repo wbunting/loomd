@@ -2459,7 +2459,7 @@ for line in sys.stdin:
         assert (model,effort,policy)==('A','low','plan');result={'stopReason':'end_turn'}
     if 'id' in m:print(json.dumps({'id':m['id'],'result':result}),flush=True)
 "#;
-    let (mut w, mut lines, sid, server) = ranked_wrapped_fixture(script).await;
+    let (mut w, mut lines, sid, server) = wrapped_fixture(script, "auto").await;
     send_json(&mut w,&json!({"id":2,"method":"session/set_config_option","params":{"sessionId":sid,"configId":"approval","value":"plan"}})).await;
     loop {
         let msg = read_json(&mut lines).await;
@@ -2529,8 +2529,9 @@ for line in sys.stdin:
     server.await.unwrap().unwrap();
 }
 
-async fn ranked_wrapped_fixture(
+async fn wrapped_fixture(
     script: &str,
+    provider: &str,
 ) -> (
     tokio::io::DuplexStream,
     tokio::io::Lines<BufReader<tokio::io::DuplexStream>>,
@@ -2555,7 +2556,7 @@ async fn ranked_wrapped_fixture(
         cfg,
         Arc::new(loomd_drivers::DefaultDriverFactory::default()),
         AcpServerOptions {
-            pinned_provider: Some("auto".into()),
+            pinned_provider: Some(provider.into()),
             default_model: None,
             approval: ApprovalMode::Ask,
             cwd: std::env::temp_dir(),
@@ -2570,8 +2571,17 @@ async fn ranked_wrapped_fixture(
 
 #[tokio::test]
 async fn ranked_preset_can_recover_refused_native_approval() {
+    check_refused_approval("auto").await;
+}
+
+#[tokio::test]
+async fn duplicate_repair_notifications_do_not_loop_on_a_direct_session() {
+    check_refused_approval("agy").await;
+}
+
+async fn check_refused_approval(provider: &str) {
     let script = r#"import sys,json
-preset='default';policy='ask';reset=False
+preset='default';policy='ask';reset=False;repairs=0
 for line in sys.stdin:
     m=json.loads(line); method=m.get('method'); p=m.get('params',{}); result={}
     if method=='session/set_config_option':
@@ -2584,13 +2594,17 @@ for line in sys.stdin:
         elif p['configId']=='approval' and preset!='refuse':policy=p['value']
     if method in ('session/new','session/set_config_option'):
         result={'sessionId':'child','configOptions':[{'id':'approval','currentValue':policy,'options':[{'value':v} for v in ['ask','auto-edit','plan','yolo']]},({'id':'reset','currentValue':'idle','options':[{'value':'restore'}]} if preset=='refuse' else {'id':'preset','currentValue':preset,'options':[{'value':v} for v in ['default','refuse']]}),{'id':'model','category':'model','currentValue':'A','options':[{'name':'A','value':'A'}]}]}
+    if p.get('configId')=='approval' and preset=='refuse':
+        repairs+=1
+        assert repairs<=6, 'unbounded approval repair RPCs'
+        print(json.dumps({'method':'session/update','params':{'sessionId':'child','update':{'sessionUpdate':'config_option_update','configOptions':result['configOptions']}}}),flush=True)
     if method=='initialize':result={'protocolVersion':1}
     if method=='session/prompt':
         assert reset and preset=='default' and policy=='ask'
         result={'stopReason':'end_turn'}
     if 'id' in m:print(json.dumps({'id':m['id'],'result':result}),flush=True)
 "#;
-    let (mut w, mut lines, sid, server) = ranked_wrapped_fixture(script).await;
+    let (mut w, mut lines, sid, server) = wrapped_fixture(script, provider).await;
     send_json(&mut w,&json!({"id":2,"method":"session/set_config_option","params":{"sessionId":sid,"configId":"preset","value":"refuse"}})).await;
     let (mut refused, mut recovery) = (false, None);
     while !refused || recovery.is_none() {
