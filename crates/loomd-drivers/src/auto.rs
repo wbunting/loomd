@@ -177,7 +177,7 @@ struct AutoSession {
     prompts: mpsc::UnboundedSender<String>,
     cancel: watch::Sender<u64>,
     close: watch::Sender<bool>,
-    done: watch::Receiver<bool>,
+    done: watch::Receiver<Option<std::result::Result<(), String>>>,
 }
 
 impl AutoSession {
@@ -308,8 +308,15 @@ impl DriverSession for AutoSession {
     }
     async fn close(&self) -> Result<()> {
         self.close.send_replace(true);
-        let _ = self.done.clone().wait_for(|done| *done).await;
-        Ok(())
+        let mut done = self.done.clone();
+        let result = done
+            .wait_for(Option::is_some)
+            .await
+            .map_err(|_| error("ranked worker exited without confirming shutdown"))?
+            .as_ref()
+            .unwrap()
+            .clone();
+        result.map_err(error)
     }
 }
 
@@ -346,7 +353,7 @@ pub(crate) async fn start(
     let (prompts, mut requests) = mpsc::unbounded_channel::<String>();
     let (cancel, mut cancelled) = watch::channel(0);
     let (close, mut closing) = watch::channel(false);
-    let (finished, done) = watch::channel(false);
+    let (finished, done) = watch::channel(None);
     let session = AutoSession {
         active: active.clone(),
         approval_mode,
@@ -372,15 +379,21 @@ pub(crate) async fn start(
                 _ = cancelled.changed() => Ok((StopReason::Cancelled,None)),
                 res = run_turn(&mut chain, &active, &mut child, &history, &prompt, &mut work) => res,
             };
-            let (reason, usage) = outcome.unwrap_or_else(|e| {
+            let (mut reason, usage) = outcome.unwrap_or_else(|e| {
                 let _ = chain.tx.send(RuntimeEvent::Error {
                     message: e.to_string(),
                     fatal: true,
                 });
                 (StopReason::Error, None)
             });
-            if reason == StopReason::Cancelled {
-                retire(&active, &mut child).await;
+            if reason == StopReason::Cancelled
+                && let Err(err) = retire(&active, &mut child).await
+            {
+                let _ = chain.tx.send(RuntimeEvent::Error {
+                    message: err.to_string(),
+                    fatal: true,
+                });
+                reason = StopReason::Error;
             }
             append_tail(&mut history, "\nUser: ");
             append_tail(&mut history, &prompt);
@@ -393,17 +406,21 @@ pub(crate) async fn start(
                 usage,
             });
         }
-        retire(&active, &mut child).await;
-        finished.send_replace(true);
+        let result = retire(&active, &mut child)
+            .await
+            .map_err(|err| err.to_string());
+        finished.send_replace(Some(result));
     });
     Ok((Arc::new(session), rx))
 }
 
-async fn retire(active: &Active, child: &mut Option<(Child, Events)>) {
-    active.replace(None);
-    if let Some((driver, _)) = child.take() {
-        let _ = driver.close().await;
+async fn retire(active: &Active, child: &mut Option<(Child, Events)>) -> Result<()> {
+    if let Some((driver, _)) = child.as_ref() {
+        driver.close().await?;
+        active.replace(None);
+        *child = None;
     }
+    Ok(())
 }
 
 type Outcome = (StopReason, Option<loomd_core::UsageStats>);
@@ -501,7 +518,7 @@ async fn run_turn(
                 let _ = chain.tx.send(event);
             },
         };
-        retire(active, child).await;
+        retire(active, child).await?;
         chain.index += 1;
         if chain.index == chain.config.defaults.ranking.len() {
             return Err(error(format!(

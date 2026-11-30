@@ -863,16 +863,25 @@ impl ServerState {
             if let Some(b) = guard.bridge.take() {
                 b.shutdown().await;
             }
-            self.store
-                .lock()
-                .await
-                .update_session_runtime(
-                    sid,
-                    &resolved.provider,
-                    model.as_deref(),
-                    new_driver.native_session_id().as_deref(),
-                )
-                .map_err(|e| e.to_string())?;
+            let persisted = self.store.lock().await.update_session_runtime(
+                sid,
+                &resolved.provider,
+                model.as_deref(),
+                new_driver.native_session_id().as_deref(),
+            );
+            if let Err(err) = persisted {
+                // The durable row is unchanged, but its driver is stopped. Remove
+                // only this instance so a subsequent load can reopen the record.
+                drop(guard);
+                let mut sessions = self.sessions.lock().await;
+                if sessions
+                    .get(sid)
+                    .is_some_and(|live| Arc::ptr_eq(live, &sess_arc))
+                {
+                    sessions.remove(sid);
+                }
+                return Err(err.to_string());
+            }
             Ok((guard, model, meta))
         }
         .await;

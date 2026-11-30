@@ -21,6 +21,7 @@ struct SlowDiscovery {
     allow_close: tokio::sync::Notify,
 }
 struct MockSession {
+    stopped: AtomicBool,
     discovery: Option<Arc<SlowDiscovery>>,
     provider: String,
     model: Mutex<Option<String>>,
@@ -58,6 +59,9 @@ impl DriverSession for MockSession {
     }
 
     async fn send_prompt(&self, prompt: &str) -> Result<()> {
+        if self.stopped.load(Ordering::SeqCst) {
+            return Err(loomd_core::CoreError::Config("driver stopped".into()));
+        }
         let tx = self.events_tx.clone();
         let provider = self.provider.clone();
         let prompt_owned = prompt.to_owned();
@@ -226,6 +230,10 @@ impl DriverSession for MockSession {
     }
 
     async fn close(&self) -> Result<()> {
+        if self.model.lock().await.as_deref() == Some("cannot-stop") {
+            return Err(loomd_core::CoreError::Config("child cannot stop".into()));
+        }
+        self.stopped.store(true, Ordering::SeqCst);
         if self.provider == "pi"
             && let Some(sync) = &self.discovery
         {
@@ -265,6 +273,7 @@ impl DriverFactory for MockFactory {
             native_session_id: Some(format!("native-{provider_name}")),
         });
         let session = Arc::new(MockSession {
+            stopped: Default::default(),
             discovery: self.discovery.clone(),
             change_on_read: AtomicBool::new(opts.model.as_deref() == Some("change-on-read")),
             provider: provider_name.to_owned(),
@@ -832,6 +841,92 @@ async fn handoff_discovery_allows_cancel_then_publishes_snapshot_before_watch() 
         assert_eq!(states, vec![json!("low"), json!("high")]);
         drop(w);
         server.await.unwrap().unwrap();
+    }
+}
+
+#[tokio::test]
+async fn failed_handoffs_report_ranked_close_errors_and_recover_from_store_errors() {
+    for ranked in [true, false] {
+        let (mut w, sr) = tokio::io::duplex(65536);
+        let (sw, r) = tokio::io::duplex(65536);
+        let mut lines = BufReader::new(r).lines();
+        let db = std::env::temp_dir().join(format!("loomd-switch-{}.db", uuid::Uuid::new_v4()));
+        let mut cfg = Config::default();
+        cfg.pi_compat.enabled = false;
+        cfg.defaults.store = Some(db.clone());
+        cfg.defaults.ranking = vec![loomd_core::config::RankedProvider {
+            provider: "pi".into(),
+            model: Some("cannot-stop".into()),
+            effort: None,
+        }];
+        let server = tokio::spawn(serve_io(
+            sr,
+            sw,
+            cfg,
+            Arc::new(MockFactory::default()),
+            AcpServerOptions {
+                pinned_provider: Some(if ranked { "auto" } else { "pi" }.into()),
+                default_model: None,
+                approval: ApprovalMode::Ask,
+                cwd: std::env::temp_dir(),
+                ephemeral: false,
+            },
+        ));
+        send_json(&mut w, &json!({"id":1,"method":"session/new","params":{}})).await;
+        let sid = read_json(&mut lines).await["result"]["sessionId"].clone();
+        assert!(sid.is_string());
+        if !ranked {
+            rusqlite::Connection::open(&db).unwrap().execute_batch("CREATE TRIGGER reject_switch BEFORE UPDATE OF provider ON sessions BEGIN SELECT RAISE(ABORT,'injected persistence failure'); END;").unwrap();
+        }
+        for (method, params) in [
+            (
+                "session/set_mode",
+                json!({"sessionId":sid,"modeId":"claude"}),
+            ),
+            (
+                "session/set_config_option",
+                json!({"sessionId":sid,"configId":"provider","value":"claude"}),
+            ),
+        ] {
+            send_json(&mut w, &json!({"id":2,"method":method,"params":params})).await;
+            let error = read_json(&mut lines).await;
+            assert_eq!(error["id"], 2);
+            assert!(
+                error["error"]["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains(if ranked {
+                        "child cannot stop"
+                    } else {
+                        "injected persistence failure"
+                    })
+            );
+            if !ranked {
+                send_json(
+                    &mut w,
+                    &json!({"id":3,"method":"session/load","params":{"sessionId":sid}}),
+                )
+                .await;
+                assert_eq!(
+                    read_json(&mut lines).await["result"]["modes"]["currentModeId"],
+                    "pi"
+                );
+                send_json(&mut w,&json!({"id":4,"method":"session/prompt","params":{"sessionId":sid,"prompt":"recovered"}})).await;
+                let mut echoed = false;
+                loop {
+                    let msg = read_json(&mut lines).await;
+                    if msg["id"] == 4 {
+                        assert_eq!(msg["result"]["stopReason"], "end_turn");
+                        break;
+                    }
+                    echoed |= msg["params"]["update"]["content"]["text"] == "[pi] echo: recovered";
+                }
+                assert!(echoed);
+            }
+        }
+        drop(w);
+        server.await.unwrap().unwrap();
+        std::fs::remove_file(db).unwrap();
     }
 }
 
