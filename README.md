@@ -29,32 +29,28 @@
 
 ## Install
 
-**Homebrew (macOS and Linux):**
+**Arch Linux / Arch Linux ARM:** build the `loomd-git` package, which tracks
+`main`. Install `base-devel`, `cargo`, and `git` first, then run as your normal user:
 
 ```bash
-brew install wbunting/loomd/loomd
+git clone https://github.com/wbunting/loomd.git
+cd loomd/packaging/aur/loomd-git
+makepkg -si
 ```
 
-**Arch Linux / Arch Linux ARM (AUR):** `loomd` builds the latest release and
-`loomd-git` tracks `main`.
-
-```bash
-yay -S loomd        # or: yay -S loomd-git
-```
-
-The PKGBUILDs live in [`packaging/aur`](packaging/aur); `makepkg -si` in either
-directory works without an AUR helper.
-
-**Prebuilt binaries** for Linux and macOS (x86_64 and aarch64) are attached to
-each [GitHub release](https://github.com/wbunting/loomd/releases).
-
-**From source:** with Rust and a C compiler, install without sudo:
+**From source (Linux and macOS):** with Rust and a C compiler, install without sudo:
 
 ```bash
 cargo install --locked --git https://github.com/wbunting/loomd.git loomd-cli
 ```
 
+Cargo installs `loomd` in `~/.cargo/bin`; make sure that directory is on your `PATH`.
 Install and sign in to any provider CLI you want to use separately.
+
+**Coming with the first release:** a Homebrew tap (`brew install wbunting/loomd/loomd`),
+AUR packages (`loomd` and `loomd-git`), and prebuilt Linux and macOS binaries on
+[GitHub releases](https://github.com/wbunting/loomd/releases). Maintainers: see
+[Releasing](#releasing).
 
 ## Quick Start
 
@@ -176,6 +172,18 @@ loomd herdr config-snippet
 loomd extensions
 loomd extensions --json
 ```
+
+## Releasing
+
+1. Bump `version` in the workspace `Cargo.toml`, merge to `main`, then tag and push:
+   `git tag v0.1.0 && git push origin v0.1.0`. The release workflow attaches Linux and
+   macOS binaries to the GitHub release.
+2. Render the packages, which pin the tagged tarball's SHA-256:
+   `packaging/render-release.sh 0.1.0 /tmp/loomd-release`.
+3. Copy `homebrew/Formula/loomd.rb` into the `wbunting/homebrew-loomd` tap and push.
+4. Push `aur/loomd/{PKGBUILD,.SRCINFO}` to `ssh://aur@aur.archlinux.org/loomd.git`.
+   `loomd-git` is published once from [`packaging/aur/loomd-git`](packaging/aur/loomd-git)
+   (with its `.SRCINFO`) and only needs pushing again when the recipe changes.
 
 ## License
 

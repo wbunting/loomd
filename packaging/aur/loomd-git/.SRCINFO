@@ -1,0 +1,18 @@
+pkgbase = loomd-git
+	pkgdesc = Rust TUI, headless CLI, and ACP proxy for native AI coding agents
+	pkgver = 0.1.0.r77.g3ffa636e7b34
+	pkgrel = 1
+	url = https://github.com/wbunting/loomd
+	arch = x86_64
+	arch = aarch64
+	license = GPL-3.0-or-later
+	makedepends = cargo
+	makedepends = git
+	depends = glibc
+	depends = libgcc
+	provides = loomd
+	conflicts = loomd
+	source = loomd::git+https://github.com/wbunting/loomd.git#branch=main
+	sha256sums = SKIP
+
+pkgname = loomd-git
