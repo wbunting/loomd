@@ -3693,6 +3693,26 @@ mod pi_fidelity_tests {
     }
 
     #[test]
+    fn startup_banner_shows_loomd_mark_not_pi_logo() {
+        let mut state = AppState::with_cwd(
+            PathBuf::from("/srv/dev/worktrees/loomd"),
+            "pi".to_owned(),
+            None,
+            ApprovalMode::Ask,
+            "12345678-abcd".to_owned(),
+        );
+        let ansi = render_state_to_ansi(&mut state, 100, 12);
+        if let Ok(path) = std::env::var("LOOMD_BANNER_ANSI_OUT") {
+            std::fs::write(path, &ansi).unwrap();
+        }
+        assert!(ansi.contains("▀▀▄▄"));
+        assert!(ansi.contains("▄▄▀▀"));
+        assert!(ansi.contains(&format!("loomd v{}", env!("CARGO_PKG_VERSION"))));
+        assert!(!ansi.contains("▀▀█"));
+        assert!(!ansi.contains("█▀ █"));
+    }
+
+    #[test]
     fn pi_layout_has_no_approval_cruft_and_renders_footer_and_cards() {
         let mut state = AppState::with_cwd(
             PathBuf::from("/srv/dev/worktrees/loomd"),

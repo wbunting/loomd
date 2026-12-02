@@ -1,0 +1,49 @@
+# Maintainer: Will Bunting
+pkgname=loomd-git
+pkgver=0.1.0.r77.g3ffa636e7b34
+pkgrel=1
+pkgdesc='Rust TUI, headless CLI, and ACP proxy for native AI coding agents'
+arch=('x86_64' 'aarch64')
+url='https://github.com/wbunting/loomd'
+license=('GPL-3.0-or-later')
+depends=('glibc' 'libgcc')
+makedepends=('cargo' 'git')
+provides=('loomd')
+conflicts=('loomd')
+source=("loomd::git+${url}.git#branch=main")
+sha256sums=('SKIP')
+
+pkgver() {
+  cd "$srcdir/loomd"
+  local version count commit
+  version=$(awk -F '"' '
+    /^\[workspace\.package\]/ { workspace = 1; next }
+    /^\[/ { workspace = 0 }
+    workspace && /^version[[:space:]]*=/ { print $2; exit }
+  ' Cargo.toml)
+  [[ -n "$version" ]] || return 1
+  count=$(git rev-list --count HEAD) || return 1
+  commit=$(git rev-parse --short=12 HEAD) || return 1
+  printf '%s.r%s.g%s\n' "$version" "$count" "$commit"
+}
+
+prepare() {
+  cd "$srcdir/loomd"
+  cargo fetch --locked
+}
+
+build() {
+  cd "$srcdir/loomd"
+  CARGO_TARGET_DIR="$srcdir/target" cargo build --frozen --release -p loomd-cli --bin loomd
+}
+
+check() {
+  "$srcdir/target/release/loomd" --version
+  "$srcdir/target/release/loomd" init --stdout >/dev/null
+}
+
+package() {
+  install -Dm755 "$srcdir/target/release/loomd" "$pkgdir/usr/bin/loomd"
+  install -Dm644 "$srcdir/loomd/config.example.toml" \
+    "$pkgdir/usr/share/doc/loomd/config.example.toml"
+}

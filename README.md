@@ -27,15 +27,43 @@
 - `crates/loomd-tui` — Ratatui TUI frontend.
 - `crates/loomd-cli` — `loomd` binary entrypoint.
 
+## Install
+
+**Homebrew (macOS and Linux):**
+
+```bash
+brew install wbunting/loomd/loomd
+```
+
+**Arch Linux / Arch Linux ARM (AUR):** `loomd` builds the latest release and
+`loomd-git` tracks `main`.
+
+```bash
+yay -S loomd        # or: yay -S loomd-git
+```
+
+The PKGBUILDs live in [`packaging/aur`](packaging/aur); `makepkg -si` in either
+directory works without an AUR helper.
+
+**Prebuilt binaries** for Linux and macOS (x86_64 and aarch64) are attached to
+each [GitHub release](https://github.com/wbunting/loomd/releases).
+
+**From source:** with Rust and a C compiler, install without sudo:
+
+```bash
+cargo install --locked --git https://github.com/wbunting/loomd.git loomd-cli
+```
+
+Install and sign in to any provider CLI you want to use separately.
+
 ## Quick Start
 
 ```bash
-cargo build --release
-./target/release/loomd providers
-./target/release/loomd run -p "Reply with PONG" --provider pi
-./target/release/loomd run -p "Reply with PONG" --provider codex --format stream-json
-./target/release/loomd acp
-./target/release/loomd
+loomd providers
+loomd run -p "Reply with PONG" --provider pi
+loomd run -p "Reply with PONG" --provider codex --format stream-json
+loomd acp
+loomd
 ```
 
 ## Tool approval / auto-approve

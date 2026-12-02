@@ -428,26 +428,52 @@ fn render_transcript(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
     }
 }
 
-/// Build Pi's exact compact startup banner (with loomd version + Pi shortcuts + loaded resources).
+/// Amber of the shuttle cursor in `assets/logo.svg`.
+const LOGO_AMBER: Color = Color::Rgb(0xF5, 0x9E, 0x0B);
+/// Slate of the warp rails in `assets/logo.svg`.
+const LOGO_RAIL: Color = Color::Rgb(0x64, 0x74, 0x8B);
+
+/// The loomd mark from `assets/logo.svg` in half-block pixels (4 × 7):
+/// a platinum shuttle chevron, one warp rail, and the amber cursor woven over it.
+fn logo_rows(text: Color) -> [Vec<Span<'static>>; 2] {
+    let chevron = Style::default().fg(text);
+    let rail = Style::default().fg(LOGO_RAIL);
+    let amber = Style::default().fg(LOGO_AMBER);
+    [
+        vec![
+            Span::raw(" "),
+            Span::styled("▀▀▄▄", chevron),
+            Span::raw(" "),
+            Span::styled("█", rail),
+            Span::raw(" "),
+        ],
+        vec![
+            Span::raw(" "),
+            Span::styled("▄▄▀▀", chevron),
+            Span::styled("▄", amber),
+            Span::styled("▀", rail.bg(LOGO_AMBER)),
+            Span::styled("▄", amber),
+        ],
+    ]
+}
+
+/// Build the compact startup banner (loomd mark + version + shortcuts + loaded resources).
 fn build_startup_banner(state: &AppState, width: usize) -> Vec<Line<'static>> {
     let t = &state.theme;
     let ver = env!("CARGO_PKG_VERSION");
+    let [mut logo_top, mut logo_bottom] = logo_rows(t.text);
+    logo_top.push(Span::styled(format!("  loomd v{ver}"), Style::default().fg(t.dim)));
+    logo_bottom.push(Span::styled(
+        truncate_chars(
+            "  escape interrupt · ctrl+c/ctrl+d clear/exit · / commands · ! bash · ctrl+o more",
+            width.saturating_sub(8),
+        ),
+        Style::default().fg(t.muted),
+    ));
     let mut lines = vec![
         Line::from(""),
-        Line::from(vec![
-            Span::styled(" ▀▀█ ", Style::default().fg(t.accent).add_modifier(Modifier::BOLD)),
-            Span::styled(format!(" loomd v{ver}"), Style::default().fg(t.dim)),
-        ]),
-        Line::from(vec![
-            Span::styled(" █▀ █", Style::default().fg(t.accent).add_modifier(Modifier::BOLD)),
-            Span::styled(
-                truncate_chars(
-                    " escape interrupt · ctrl+c/ctrl+d clear/exit · / commands · ! bash · ctrl+o more",
-                    width.saturating_sub(6),
-                ),
-                Style::default().fg(t.muted),
-            ),
-        ]),
+        Line::from(logo_top),
+        Line::from(logo_bottom),
         Line::from(Span::styled(
             " Press ctrl+o to show full startup help and loaded resources.",
             Style::default().fg(t.dim),
