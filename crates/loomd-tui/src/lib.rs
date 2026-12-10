@@ -9,6 +9,7 @@ pub mod render;
 pub mod selection;
 pub mod theme;
 
+use std::collections::HashSet;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -49,7 +50,7 @@ use crate::app::{
 };
 use crate::menu::{
     AutocompleteState, AutocompleteTrigger, MenuItem, PickerKind, PickerState, SettingsSnapshot,
-    format_token_count, handoff_items, model_items, session_items, settings_items, theme_items,
+    all_model_items, format_token_count, handoff_items, session_items, settings_items, theme_items,
     thinking_items,
 };
 use crate::render::draw_ui;
@@ -91,6 +92,33 @@ struct ActiveRuntime {
     bridge_rx: Option<mpsc::UnboundedReceiver<BridgeAction>>,
     provider_commands: Vec<SlashCommandInfo>,
     driver_kind: Option<DriverKind>,
+    catalog: CatalogDiscovery,
+}
+
+/// Background model-catalog discovery for providers other than the active one,
+/// so `/model` (`Ctrl+L`) can list every installed provider's models.
+struct CatalogDiscovery {
+    /// Providers whose catalog was requested (or delivered) during this process.
+    requested: HashSet<String>,
+    /// Providers with a discovery task still in flight.
+    pending: HashSet<String>,
+    /// Providers whose most recent discovery failed (shown in the subtitle).
+    failed: std::collections::BTreeSet<String>,
+    tx: mpsc::UnboundedSender<(String, std::result::Result<Vec<ModelInfo>, String>)>,
+    rx: mpsc::UnboundedReceiver<(String, std::result::Result<Vec<ModelInfo>, String>)>,
+}
+
+impl Default for CatalogDiscovery {
+    fn default() -> Self {
+        let (tx, rx) = mpsc::unbounded_channel();
+        Self {
+            requested: HashSet::new(),
+            pending: HashSet::new(),
+            failed: std::collections::BTreeSet::new(),
+            tx,
+            rx,
+        }
+    }
 }
 
 fn resolve_concrete_provider(provider: &str, model: Option<&str>) -> Option<String> {
@@ -101,6 +129,108 @@ fn resolve_concrete_provider(provider: &str, model: Option<&str>) -> Option<Stri
         .and_then(|m| m.split_once(':').map(|(p, _)| p))
         .filter(|p| !p.trim().is_empty() && *p != "auto")
         .map(str::to_owned)
+}
+
+/// Active `(concrete provider, model id)` with any `auto` child prefix stripped.
+fn active_concrete_target(state: &AppState) -> (Option<String>, Option<String>) {
+    let provider = resolve_concrete_provider(&state.provider, state.model.as_deref());
+    let model = state.model.as_deref().map(|m| {
+        if state.provider == "auto" {
+            m.split_once(':').map_or(m, |(_, rest)| rest).to_owned()
+        } else {
+            m.to_owned()
+        }
+    });
+    (provider, model)
+}
+
+fn model_picker_items(state: &AppState) -> Vec<MenuItem> {
+    let (provider, model) = active_concrete_target(state);
+    let mut catalog = state.provider_models.clone();
+    if let Some(ref p) = provider
+        && !state.cached_models.is_empty()
+    {
+        catalog.insert(p.clone(), state.cached_models.clone());
+    }
+    all_model_items(
+        &state.cached_providers,
+        &catalog,
+        provider.as_deref(),
+        model.as_deref(),
+    )
+}
+
+fn model_picker_subtitle(pending: usize, failed: &std::collections::BTreeSet<String>) -> String {
+    let mut out = "All providers \u{b7} other providers hand off with full context".to_owned();
+    if pending > 0 {
+        out = format!("{out} \u{b7} discovering {pending} provider(s)\u{2026}");
+    }
+    if !failed.is_empty() {
+        let names: Vec<&str> = failed.iter().map(String::as_str).collect();
+        out = format!("{out} \u{b7} unavailable: {}", names.join(", "));
+    }
+    out
+}
+
+/// Discover model catalogs of every installed provider (other than the active
+/// one) in the background, once per process. Results arrive on
+/// `runtime.catalog.rx` and are persisted via `cache_discovered_models`.
+fn spawn_catalog_discovery(
+    config: &Config,
+    factory: &Arc<dyn DriverFactory>,
+    cwd: &Path,
+    state: &AppState,
+    runtime: &mut ActiveRuntime,
+) {
+    let (active, _) = active_concrete_target(state);
+    for health in &state.cached_providers {
+        let name = health.name.as_str();
+        if name == "auto"
+            || !health.installed
+            || active.as_deref() == Some(name)
+            || runtime.catalog.requested.contains(name)
+        {
+            continue;
+        }
+        let Ok(cfg) = config.provider(name) else {
+            continue;
+        };
+        runtime.catalog.requested.insert(name.to_owned());
+        runtime.catalog.pending.insert(name.to_owned());
+        runtime.catalog.failed.remove(name);
+        let name = name.to_owned();
+        let cfg = cfg.clone();
+        let factory = Arc::clone(factory);
+        let tx = runtime.catalog.tx.clone();
+        let mut opts = SessionStartOptions::new(
+            name.clone(),
+            cwd.to_path_buf(),
+            ApprovalMode::Plan,
+            cfg.model.clone().or_else(|| config.defaults.model.clone()),
+            None,
+        );
+        opts.require_model = false;
+        tokio::spawn(async move {
+            let result = tokio::time::timeout(Duration::from_secs(45), async {
+                let (driver, _events) = factory
+                    .start(&name, &cfg, opts)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                let models = driver.list_models().await.map_err(|e| e.to_string());
+                let _ = driver.close().await;
+                models
+            })
+            .await
+            .unwrap_or_else(|_| Err("timed out".to_owned()));
+            let _ = tx.send((name, result));
+        });
+    }
+}
+
+/// Split `<provider>:<model>` when `<provider>` is a configured loomd provider.
+fn split_provider_model<'a>(config: &Config, raw: &'a str) -> Option<(&'a str, &'a str)> {
+    let (p, m) = raw.split_once(':')?;
+    (p != "auto" && config.provider(p).is_ok() && !m.trim().is_empty()).then_some((p, m))
 }
 
 fn spawn_model_prefetch(
@@ -181,6 +311,26 @@ fn cache_discovered_models(
             state.thinking_level,
         );
         picker.replace_items(updated, selected_val.as_deref());
+    }
+}
+
+fn refresh_model_picker(
+    state: &mut AppState,
+    status: Option<(usize, &std::collections::BTreeSet<String>)>,
+) {
+    if !matches!(
+        state.picker.as_ref().map(|p| p.kind),
+        Some(PickerKind::Model)
+    ) {
+        return;
+    }
+    let updated = model_picker_items(state);
+    if let Some(picker) = state.picker.as_mut() {
+        let selected_val = picker.selected_item().map(|f| f.item.value.clone());
+        picker.replace_items(updated, selected_val.as_deref());
+        if let Some((pending, failed)) = status {
+            picker.subtitle = Some(model_picker_subtitle(pending, failed));
+        }
     }
 }
 
@@ -451,6 +601,7 @@ pub async fn run_tui(
     let models_rx = Some(spawn_model_prefetch(Arc::clone(&driver)));
     let thinking_levels_rx = Some(spawn_thinking_prefetch(Arc::clone(&driver)));
     let mut runtime = ActiveRuntime {
+        catalog: CatalogDiscovery::default(),
         driver,
         events_rx,
         models_rx,
@@ -566,9 +717,29 @@ async fn tui_event_loop(
                     state.cached_models.clone_from(&models);
                     state.models_loaded = true;
                     cache_discovered_models(concrete_provider.as_deref(), &models, store, state);
+                    refresh_model_picker(state, None);
                     state.sync_context_window_from_models();
                     state.refresh_autocomplete(cwd, store);
                 }
+            }
+            Some((provider, result)) = runtime.catalog.rx.recv() => {
+                runtime.catalog.pending.remove(&provider);
+                match result {
+                    Ok(models) if !models.is_empty() => {
+                        cache_discovered_models(Some(&provider), &models, store, state);
+                    }
+                    Ok(_) => {}
+                    Err(err) => {
+                        // Allow the next `/model` open to retry this provider.
+                        runtime.catalog.requested.remove(&provider);
+                        runtime.catalog.failed.insert(provider.clone());
+                        tracing::debug!(provider = %provider, error = %err, "model catalog discovery failed");
+                    }
+                }
+                refresh_model_picker(
+                    state,
+                    Some((runtime.catalog.pending.len(), &runtime.catalog.failed)),
+                );
             }
             thinking_res = async {
                 match runtime.thinking_levels_rx.as_mut() {
@@ -2315,56 +2486,62 @@ async fn handle_slash_command(
             }
         }
         SlashCommand::Model(None) => {
-            let models = if state.models_loaded && !state.cached_models.is_empty() {
-                state.cached_models.clone()
-            } else {
+            if !state.models_loaded || state.cached_models.is_empty() {
                 let fetched = runtime.driver.list_models().await.unwrap_or_default();
                 state.cached_models.clone_from(&fetched);
                 state.models_loaded = true;
                 let concrete = resolve_concrete_provider(&state.provider, state.model.as_deref());
                 cache_discovered_models(concrete.as_deref(), &fetched, store, state);
                 state.sync_context_window_from_models();
-                fetched
-            };
-            if models.is_empty() {
+            }
+            state.cached_providers = check_providers_health(config);
+            seed_handoff_caches(config, store, state);
+            spawn_catalog_discovery(config, factory, cwd, state, runtime);
+            let items = model_picker_items(state);
+            let pending = runtime.catalog.pending.len();
+            if items.is_empty() && pending == 0 {
                 state.push_notice(
                     format!(
-                        "Active model: {} (provider does not advertise catalog; use /model <id>)",
+                        "Active model: {} (no provider advertises a catalog; use /model <provider>:<id>)",
                         state.model.as_deref().unwrap_or("default")
                     ),
                     NoticeLevel::Muted,
                 );
             } else {
-                let items = model_items(&models, state.model.as_deref());
                 state.picker = Some(PickerState::new(
                     PickerKind::Model,
-                    format!("Models ({})", state.provider),
-                    Some("Only showing models from configured providers".to_owned()),
+                    "Models",
+                    Some(model_picker_subtitle(pending, &runtime.catalog.failed)),
                     items,
                 ));
             }
         }
-        SlashCommand::Model(Some(model_id)) => match runtime.driver.set_model(&model_id).await {
-            Ok(()) => {
-                let effective_model = runtime
-                    .driver
-                    .current_model()
-                    .unwrap_or_else(|| model_id.clone());
-                state.model = Some(effective_model.clone());
-                state.sync_context_window_from_models();
-                let _ = store.update_session_runtime(
-                    session_id,
-                    &state.provider,
-                    Some(&effective_model),
-                    None,
-                );
-                runtime
-                    .herdr
-                    .report_metadata(&state.provider, state.model.as_deref());
-                state.set_notice(format!("Model: {effective_model}"));
+        SlashCommand::Model(Some(raw)) => {
+            let (active_provider, active_model) = active_concrete_target(state);
+            let (target_provider, model_id) = match split_provider_model(config, &raw) {
+                Some((p, m)) => (Some(p.to_owned()), m.to_owned()),
+                None => (active_provider.clone(), raw.clone()),
+            };
+            let same_provider = target_provider == active_provider;
+            if same_provider && active_model.as_deref() == Some(model_id.as_str()) {
+                state.set_notice(format!("Model: {model_id}"));
+            } else if same_provider && state.provider != "auto" {
+                set_model_in_place(&model_id, store, session_id, state, runtime).await;
+            } else if let Some(provider) = target_provider {
+                // Another provider (or leaving `auto` for a concrete model): hand off with context.
+                let target = format!("{provider}:{model_id}");
+                if let Err(err) = switch_provider(
+                    config, factory, store, cwd, session_id, state, runtime, &target, true,
+                    "handoff",
+                )
+                .await
+                {
+                    state.push_notice(format!("Model switch failed: {err}"), NoticeLevel::Error);
+                }
+            } else {
+                set_model_in_place(&model_id, store, session_id, state, runtime).await;
             }
-            Err(err) => state.push_notice(format!("Model switch failed: {err}"), NoticeLevel::Error),
-        },
+        }
         SlashCommand::Thinking(None) => {
             let items = thinking_items(&state.available_thinking_levels, state.thinking_level);
             state.picker = Some(PickerState::new(
@@ -2816,6 +2993,36 @@ async fn handle_slash_command(
     Ok(false)
 }
 
+async fn set_model_in_place(
+    model_id: &str,
+    store: &SessionStore,
+    session_id: &str,
+    state: &mut AppState,
+    runtime: &ActiveRuntime,
+) {
+    match runtime.driver.set_model(model_id).await {
+        Ok(()) => {
+            let effective_model = runtime
+                .driver
+                .current_model()
+                .unwrap_or_else(|| model_id.to_owned());
+            state.model = Some(effective_model.clone());
+            state.sync_context_window_from_models();
+            let _ = store.update_session_runtime(
+                session_id,
+                &state.provider,
+                Some(&effective_model),
+                None,
+            );
+            runtime
+                .herdr
+                .report_metadata(&state.provider, state.model.as_deref());
+            state.set_notice(format!("Model: {effective_model}"));
+        }
+        Err(err) => state.push_notice(format!("Model switch failed: {err}"), NoticeLevel::Error),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn switch_provider(
     config: &Config,
@@ -3196,6 +3403,7 @@ mod herdr_tui_tests {
             session_id.clone(),
         );
         let mut runtime = ActiveRuntime {
+            catalog: CatalogDiscovery::default(),
             driver: Arc::new(StubSession {
                 provider: "pi".to_owned(),
                 model: Some("stub-model".to_owned()),
@@ -3343,6 +3551,7 @@ mod herdr_tui_tests {
         let (_tx, rx) = mpsc::unbounded_channel();
         let mut state = AppState::new("claude".to_owned(), None, ApprovalMode::Ask, rec.id.clone());
         let mut runtime = ActiveRuntime {
+            catalog: CatalogDiscovery::default(),
             driver: Arc::new(StubSession {
                 provider: "claude".to_owned(),
                 model: None,
@@ -3590,6 +3799,7 @@ mod pi_fidelity_tests {
         state.models_loaded = true;
 
         let mut runtime = ActiveRuntime {
+            catalog: CatalogDiscovery::default(),
             driver: driver.clone(),
             events_rx: rx,
             models_rx: None,
@@ -3887,6 +4097,7 @@ mod pi_fidelity_tests {
         });
 
         let mut runtime = ActiveRuntime {
+            catalog: CatalogDiscovery::default(),
             driver,
             events_rx: rx,
             models_rx: None,
@@ -4260,6 +4471,7 @@ mod pi_fidelity_tests {
             sid.clone(),
         );
         let mut runtime = ActiveRuntime {
+            catalog: CatalogDiscovery::default(),
             driver: initial_driver,
             events_rx: rx,
             models_rx: None,
@@ -4392,6 +4604,109 @@ mod pi_fidelity_tests {
         assert!(state.picker.is_none());
         assert_eq!(state.provider, "claude");
         assert_eq!(state.model.as_deref(), Some("claude-opus-4-6"));
-        assert!(runtime.pending_handoff.as_deref().unwrap().contains("ORBIT-77"));
+        assert!(
+            runtime
+                .pending_handoff
+                .as_deref()
+                .unwrap()
+                .contains("ORBIT-77")
+        );
+
+        // 3. `/model <provider>:<model>` from the unified catalog hands off across providers.
+        runtime.pending_handoff = None;
+        let starts_before = starts.lock().unwrap().len();
+        handle_slash_command(
+            SlashCommand::Model(Some("codex:gpt-5.4".to_owned())),
+            "/model codex:gpt-5.4",
+            &config,
+            &factory,
+            &store,
+            Path::new("/tmp"),
+            &mut sid,
+            &mut state,
+            &mut runtime,
+        )
+        .await
+        .unwrap();
+        assert_eq!(sid, rec.id);
+        assert_eq!(state.provider, "codex");
+        assert_eq!(state.model.as_deref(), Some("gpt-5.4"));
+        assert!(
+            runtime
+                .pending_handoff
+                .as_deref()
+                .unwrap()
+                .contains("ORBIT-77")
+        );
+        let recorded = starts.lock().unwrap();
+        assert!(
+            recorded[starts_before..]
+                .iter()
+                .any(|(p, m, _, require)| p == "codex"
+                    && m.as_deref() == Some("gpt-5.4")
+                    && *require)
+        );
+    }
+
+    #[test]
+    fn model_picker_subtitle_reports_pending_and_failed_providers() {
+        let mut failed = std::collections::BTreeSet::new();
+        assert!(!model_picker_subtitle(0, &failed).contains("unavailable"));
+        assert!(model_picker_subtitle(2, &failed).contains("discovering 2 provider(s)"));
+        failed.insert("gemini".to_owned());
+        assert!(model_picker_subtitle(0, &failed).ends_with("unavailable: gemini"));
+    }
+
+    #[test]
+    fn split_provider_model_only_splits_configured_providers() {
+        let config = Config::default();
+        assert_eq!(
+            split_provider_model(&config, "claude:opus"),
+            Some(("claude", "opus"))
+        );
+        assert_eq!(split_provider_model(&config, "ai-router/gpt-6.1-sol"), None);
+        assert_eq!(split_provider_model(&config, "qwen:7b"), None);
+        assert_eq!(split_provider_model(&config, "auto:x"), None);
+    }
+
+    #[test]
+    fn model_picker_items_strip_auto_prefix_and_mark_child_model_active() {
+        let mut state = AppState::with_cwd(
+            PathBuf::from("/tmp"),
+            "auto".to_owned(),
+            Some("pi:ai-router/gpt-6.1-sol".to_owned()),
+            ApprovalMode::Ask,
+            "sid".to_owned(),
+        );
+        state.cached_models = vec![ModelInfo {
+            id: "ai-router/gpt-6.1-sol".to_owned(),
+            name: "GPT-6.1 Sol".to_owned(),
+            provider: Some("ai-router".to_owned()),
+            context_window: None,
+            supports_reasoning: None,
+        }];
+        state.provider_models.insert(
+            "claude".to_owned(),
+            vec![ModelInfo {
+                id: "opus".to_owned(),
+                name: "Opus".to_owned(),
+                provider: None,
+                context_window: None,
+                supports_reasoning: None,
+            }],
+        );
+        let health = |name: &str| loomd_core::ProviderHealth {
+            name: name.to_owned(),
+            driver: "x".to_owned(),
+            binary: name.to_owned(),
+            installed: true,
+            resolved_path: None,
+            description: None,
+        };
+        state.cached_providers = vec![health("pi"), health("claude"), health("auto")];
+        let items = model_picker_items(&state);
+        assert_eq!(items[0].value, "pi:ai-router/gpt-6.1-sol");
+        assert!(items[0].is_active);
+        assert!(items.iter().any(|i| i.value == "claude:opus"));
     }
 }
