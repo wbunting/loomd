@@ -102,6 +102,8 @@ struct CatalogDiscovery {
     requested: HashSet<String>,
     /// Providers with a discovery task still in flight.
     pending: HashSet<String>,
+    /// Providers whose most recent discovery failed (shown in the subtitle).
+    failed: std::collections::BTreeSet<String>,
     tx: mpsc::UnboundedSender<(String, std::result::Result<Vec<ModelInfo>, String>)>,
     rx: mpsc::UnboundedReceiver<(String, std::result::Result<Vec<ModelInfo>, String>)>,
 }
@@ -112,6 +114,7 @@ impl Default for CatalogDiscovery {
         Self {
             requested: HashSet::new(),
             pending: HashSet::new(),
+            failed: std::collections::BTreeSet::new(),
             tx,
             rx,
         }
@@ -157,13 +160,16 @@ fn model_picker_items(state: &AppState) -> Vec<MenuItem> {
     )
 }
 
-fn model_picker_subtitle(pending: usize) -> String {
-    let base = "All providers \u{b7} other providers hand off with full context";
-    if pending == 0 {
-        base.to_owned()
-    } else {
-        format!("{base} \u{b7} discovering {pending} provider(s)\u{2026}")
+fn model_picker_subtitle(pending: usize, failed: &std::collections::BTreeSet<String>) -> String {
+    let mut out = "All providers \u{b7} other providers hand off with full context".to_owned();
+    if pending > 0 {
+        out = format!("{out} \u{b7} discovering {pending} provider(s)\u{2026}");
     }
+    if !failed.is_empty() {
+        let names: Vec<&str> = failed.iter().map(String::as_str).collect();
+        out = format!("{out} \u{b7} unavailable: {}", names.join(", "));
+    }
+    out
 }
 
 /// Discover model catalogs of every installed provider (other than the active
@@ -191,6 +197,7 @@ fn spawn_catalog_discovery(
         };
         runtime.catalog.requested.insert(name.to_owned());
         runtime.catalog.pending.insert(name.to_owned());
+        runtime.catalog.failed.remove(name);
         let name = name.to_owned();
         let cfg = cfg.clone();
         let factory = Arc::clone(factory);
@@ -223,7 +230,7 @@ fn spawn_catalog_discovery(
 /// Split `<provider>:<model>` when `<provider>` is a configured loomd provider.
 fn split_provider_model<'a>(config: &Config, raw: &'a str) -> Option<(&'a str, &'a str)> {
     let (p, m) = raw.split_once(':')?;
-    (p != "auto" && config.providers.contains_key(p) && !m.trim().is_empty()).then_some((p, m))
+    (p != "auto" && config.provider(p).is_ok() && !m.trim().is_empty()).then_some((p, m))
 }
 
 fn spawn_model_prefetch(
@@ -305,10 +312,12 @@ fn cache_discovered_models(
         );
         picker.replace_items(updated, selected_val.as_deref());
     }
-    refresh_model_picker(state, None);
 }
 
-fn refresh_model_picker(state: &mut AppState, pending: Option<usize>) {
+fn refresh_model_picker(
+    state: &mut AppState,
+    status: Option<(usize, &std::collections::BTreeSet<String>)>,
+) {
     if !matches!(
         state.picker.as_ref().map(|p| p.kind),
         Some(PickerKind::Model)
@@ -319,8 +328,8 @@ fn refresh_model_picker(state: &mut AppState, pending: Option<usize>) {
     if let Some(picker) = state.picker.as_mut() {
         let selected_val = picker.selected_item().map(|f| f.item.value.clone());
         picker.replace_items(updated, selected_val.as_deref());
-        if let Some(n) = pending {
-            picker.subtitle = Some(model_picker_subtitle(n));
+        if let Some((pending, failed)) = status {
+            picker.subtitle = Some(model_picker_subtitle(pending, failed));
         }
     }
 }
@@ -720,10 +729,16 @@ async fn tui_event_loop(
                     }
                     Ok(_) => {}
                     Err(err) => {
+                        // Allow the next `/model` open to retry this provider.
+                        runtime.catalog.requested.remove(&provider);
+                        runtime.catalog.failed.insert(provider.clone());
                         tracing::debug!(provider = %provider, error = %err, "model catalog discovery failed");
                     }
                 }
-                refresh_model_picker(state, Some(runtime.catalog.pending.len()));
+                refresh_model_picker(
+                    state,
+                    Some((runtime.catalog.pending.len(), &runtime.catalog.failed)),
+                );
             }
             thinking_res = async {
                 match runtime.thinking_levels_rx.as_mut() {
@@ -2495,7 +2510,7 @@ async fn handle_slash_command(
                 state.picker = Some(PickerState::new(
                     PickerKind::Model,
                     "Models",
-                    Some(model_picker_subtitle(pending)),
+                    Some(model_picker_subtitle(pending, &runtime.catalog.failed)),
                     items,
                 ));
             }
@@ -2977,7 +2992,6 @@ async fn handle_slash_command(
     Ok(false)
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn set_model_in_place(
     model_id: &str,
     store: &SessionStore,
@@ -4631,6 +4645,15 @@ mod pi_fidelity_tests {
                     && m.as_deref() == Some("gpt-5.4")
                     && *require)
         );
+    }
+
+    #[test]
+    fn model_picker_subtitle_reports_pending_and_failed_providers() {
+        let mut failed = std::collections::BTreeSet::new();
+        assert!(!model_picker_subtitle(0, &failed).contains("unavailable"));
+        assert!(model_picker_subtitle(2, &failed).contains("discovering 2 provider(s)"));
+        failed.insert("gemini".to_owned());
+        assert!(model_picker_subtitle(0, &failed).ends_with("unavailable: gemini"));
     }
 
     #[test]
