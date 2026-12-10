@@ -1040,6 +1040,107 @@ pub fn model_items(models: &[ModelInfo], active_model: Option<&str>) -> Vec<Menu
     items
 }
 
+struct ProviderLabel<'a> {
+    name: &'a str,
+    driver: &'a str,
+}
+
+/// Build the unified `/model` (`Ctrl+L`) catalog across every installed provider.
+///
+/// Each item's value is `<loomd-provider>:<model-id>`. Models of the active
+/// concrete provider come first (the active model at the very top); models of
+/// other providers follow, grouped by provider name. Selecting a model on a
+/// different provider performs a context-preserving handoff.
+#[must_use]
+pub fn all_model_items(
+    health: &[ProviderHealth],
+    provider_models: &BTreeMap<String, Vec<ModelInfo>>,
+    active_provider: Option<&str>,
+    active_model: Option<&str>,
+) -> Vec<MenuItem> {
+    // (provider name, driver label) for every installed provider, plus the
+    // active provider even if health checks could not resolve its binary.
+    let mut providers: Vec<(&str, &str)> = health
+        .iter()
+        .filter(|h| h.name != "auto" && (h.installed || active_provider == Some(&h.name)))
+        .map(|h| (h.name.as_str(), h.driver.as_str()))
+        .collect();
+    if let Some(active) = active_provider
+        && active != "auto"
+        && !providers.iter().any(|(n, _)| *n == active)
+    {
+        providers.push((active, ""));
+    }
+    providers.sort_by(|a, b| {
+        let a_active = active_provider == Some(a.0);
+        let b_active = active_provider == Some(b.0);
+        b_active.cmp(&a_active).then_with(|| a.0.cmp(b.0))
+    });
+
+    let mut items = Vec::new();
+    let mut active_idx = None;
+    for (name, driver) in providers {
+        let Some(models) = provider_models.get(name) else {
+            continue;
+        };
+        let h = ProviderLabel { name, driver };
+        for m in models {
+            let (short_id, nested) = match &m.provider {
+                Some(p) => (
+                    m.id.strip_prefix(&format!("{p}/"))
+                        .unwrap_or(&m.id)
+                        .to_owned(),
+                    Some(p.clone()),
+                ),
+                None => match m.id.split_once('/') {
+                    Some((p, rest)) => (rest.to_owned(), Some(p.to_owned())),
+                    None => (m.id.clone(), None),
+                },
+            };
+            let badge = match nested.as_deref() {
+                Some(n) if n != h.name => format!("[{} · {n}]", h.name),
+                _ => format!("[{}]", h.name),
+            };
+            let is_active = active_provider == Some(h.name)
+                && active_model.is_some_and(|cur| cur == m.id || cur == short_id);
+            if is_active && active_idx.is_none() {
+                active_idx = Some(items.len());
+            }
+            let mut detail = if h.driver.is_empty() {
+                format!("Model Name: {}", m.name)
+            } else {
+                format!("{} · Model Name: {}", h.driver, m.name)
+            };
+            if let Some(cw) = m.context_window {
+                detail = format!("{detail}  ({})", format_token_count(cw));
+            }
+            items.push(MenuItem {
+                value: format!("{}:{}", h.name, m.id),
+                label: short_id,
+                badge: Some(badge),
+                description: (m.name != m.id).then(|| m.name.clone()),
+                detail: Some(detail),
+                is_active,
+                extra_search: format!(
+                    "{}:{} {} {} {} {}",
+                    h.name,
+                    m.id,
+                    h.name,
+                    m.name,
+                    nested.as_deref().unwrap_or(""),
+                    h.driver
+                ),
+                accepts_arg: false,
+            });
+        }
+    }
+    if let Some(pos) = active_idx {
+        let active = items.remove(pos);
+        items.insert(0, active);
+    }
+    items
+}
+
 /// Build `MenuItem`s for Pi's `/thinking` selector.
 #[must_use]
 pub fn thinking_items(levels: &[ThinkingLevel], active: ThinkingLevel) -> Vec<MenuItem> {
@@ -1559,5 +1660,75 @@ mod tests {
 
         let filtered = filter_menu_items(&items, "codex 5.3");
         assert_eq!(filtered[0].item.value, "codex:gpt-5.3-codex");
+    }
+
+    #[test]
+    fn all_model_items_spans_every_installed_provider_with_active_first() {
+        let hp = |name: &str, driver: &str, installed: bool| ProviderHealth {
+            name: name.to_owned(),
+            driver: driver.to_owned(),
+            binary: name.to_owned(),
+            installed,
+            resolved_path: None,
+            description: None,
+        };
+        let health = vec![
+            hp("agy", "acp", true),
+            hp("claude", "claude-stream-json", true),
+            hp("gemini", "acp", false),
+            hp("pi", "pi-rpc", true),
+            hp("auto", "ranked", true),
+        ];
+        let model = |id: &str, name: &str, provider: Option<&str>| ModelInfo {
+            id: id.to_owned(),
+            name: name.to_owned(),
+            provider: provider.map(str::to_owned),
+            context_window: None,
+            supports_reasoning: None,
+        };
+        let mut catalog = BTreeMap::new();
+        catalog.insert(
+            "pi".to_owned(),
+            vec![
+                model("ai-router/gpt-6.1-sol", "GPT-6.1 Sol", Some("ai-router")),
+                model(
+                    "ai-router/claude-opus-5-5",
+                    "Claude Opus 5.5",
+                    Some("ai-router"),
+                ),
+            ],
+        );
+        catalog.insert("claude".to_owned(), vec![model("opus", "Opus", None)]);
+        catalog.insert(
+            "agy".to_owned(),
+            vec![model("gemini-3-pro", "Gemini 3 Pro", None)],
+        );
+        catalog.insert("gemini".to_owned(), vec![model("missing", "Missing", None)]);
+
+        let items = all_model_items(
+            &health,
+            &catalog,
+            Some("pi"),
+            Some("ai-router/claude-opus-5-5"),
+        );
+        let values: Vec<&str> = items.iter().map(|i| i.value.as_str()).collect();
+        assert_eq!(
+            values,
+            vec![
+                "pi:ai-router/claude-opus-5-5",
+                "pi:ai-router/gpt-6.1-sol",
+                "agy:gemini-3-pro",
+                "claude:opus",
+            ]
+        );
+        assert!(items[0].is_active);
+        assert_eq!(items[0].badge.as_deref(), Some("[pi · ai-router]"));
+        assert_eq!(items[0].label, "claude-opus-5-5");
+        assert_eq!(items[3].badge.as_deref(), Some("[claude]"));
+
+        let filtered = filter_menu_items(&items, "claude opus");
+        assert!(filtered.iter().any(|f| f.item.value == "claude:opus"));
+        let exact = filter_menu_items(&items, "claude:opus");
+        assert_eq!(exact[0].item.value, "claude:opus");
     }
 }
