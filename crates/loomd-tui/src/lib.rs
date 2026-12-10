@@ -717,6 +717,7 @@ async fn tui_event_loop(
                     state.cached_models.clone_from(&models);
                     state.models_loaded = true;
                     cache_discovered_models(concrete_provider.as_deref(), &models, store, state);
+                    refresh_model_picker(state, None);
                     state.sync_context_window_from_models();
                     state.refresh_autocomplete(cwd, store);
                 }
