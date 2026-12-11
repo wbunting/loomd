@@ -734,6 +734,10 @@ impl DriverSession for AcpSession {
     fn prompt_epoch(&self) -> Option<tokio::sync::watch::Receiver<u64>> {
         Some(self.prompt_epoch.subscribe())
     }
+    fn cancel_pending_prompt(&self) {
+        self.prompt_epoch
+            .send_modify(|epoch| *epoch = epoch.wrapping_add(1));
+    }
     async fn dispatch_registered(
         &self,
         prompt: &str,

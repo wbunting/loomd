@@ -83,6 +83,7 @@ struct ActiveRuntime {
     thinking_levels_rx: Option<oneshot::Receiver<Vec<ThinkingLevel>>>,
     bash_rx: Option<oneshot::Receiver<BashRunResult>>,
     bash_abort_tx: Option<oneshot::Sender<()>>,
+    prompt_rx: Option<oneshot::Receiver<Result<loomd_core::driver::PromptDispatch>>>,
     pending_handoff: Option<String>,
     assistant_buf: String,
     herdr: HerdrReporter,
@@ -522,6 +523,7 @@ pub async fn run_tui(
         resume_native_id,
     );
     start_opts.thinking_level = initial_thinking;
+    start_opts.emit_unsolicited_events = true;
 
     let StartedSession {
         driver,
@@ -608,6 +610,7 @@ pub async fn run_tui(
         thinking_levels_rx,
         bash_rx: None,
         bash_abort_tx: None,
+        prompt_rx: None,
         pending_handoff: if resumed_existing && initial_provider == "auto" {
             Some(store.build_handoff_context(&session_record.id, 16_000)?)
         } else {
@@ -752,6 +755,24 @@ async fn tui_event_loop(
                     && !levels.is_empty()
                 {
                     state.available_thinking_levels = levels;
+                }
+            }
+            prompt_res = async {
+                match runtime.prompt_rx.as_mut() {
+                    Some(rx) => rx.await.ok(),
+                    None => std::future::pending().await,
+                }
+            } => {
+                runtime.prompt_rx = None;
+                match prompt_res {
+                    Some(Ok(loomd_core::driver::PromptDispatch::CancelledBeforeSend)) => {
+                        state.streaming = false;
+                        runtime.herdr.report_state(HerdrAgentState::Idle, Some(session_id), None);
+                    }
+                    Some(Err(err)) => {
+                        handle_prompt_send_error(&err, session_id, state, runtime);
+                    }
+                    _ => {}
                 }
             }
             bash_res = async {
@@ -1405,8 +1426,14 @@ async fn handle_key_event(
             return Ok(false);
         }
         if state.streaming {
+            runtime.driver.cancel_pending_prompt();
+            let native_cleared = runtime
+                .driver
+                .clear_queued_messages()
+                .await
+                .unwrap_or_default();
             let _ = runtime.driver.interrupt().await;
-            restore_queued_to_editor(state);
+            restore_queued_to_editor(state, native_cleared);
             state.set_notice("Aborting...");
             return Ok(false);
         }
@@ -1510,7 +1537,12 @@ async fn handle_key_event(
 
     // Alt+Up: Restore queued steering/follow-up messages back to editor!
     if alt && key.code == KeyCode::Up {
-        if restore_queued_to_editor(state) {
+        let native_cleared = runtime
+            .driver
+            .clear_queued_messages()
+            .await
+            .unwrap_or_default();
+        if restore_queued_to_editor(state, native_cleared) {
             state.refresh_autocomplete(cwd, store);
         }
         return Ok(false);
@@ -2240,12 +2272,21 @@ async fn queue_follow_up_message(msg: &str, state: &mut AppState, runtime: &Acti
     }
 }
 
-fn restore_queued_to_editor(state: &mut AppState) -> bool {
-    if state.queued_steering.is_empty() && state.queued_followups.is_empty() {
+fn restore_queued_to_editor(state: &mut AppState, mut native_cleared: Vec<String>) -> bool {
+    if native_cleared.is_empty()
+        && state.queued_steering.is_empty()
+        && state.queued_followups.is_empty()
+    {
         return false;
     }
     let mut restored = Vec::new();
-    restored.append(&mut state.queued_steering);
+    if native_cleared.is_empty() {
+        restored.append(&mut state.queued_steering);
+    } else {
+        // Provider-returned clear_queue is authoritative for native steering + follow-up items.
+        state.queued_steering.clear();
+        restored.append(&mut native_cleared);
+    }
     restored.append(&mut state.queued_followups);
     if !state.editor.is_empty() {
         restored.push(state.editor.text.clone());
@@ -2342,6 +2383,16 @@ async fn submit_prompt_text(
     sections.push(prompt_body);
     let effective = sections.join("\n\n");
 
+    let driver = Arc::clone(&runtime.driver);
+    let registration = driver.prompt_epoch();
+    // Synchronously register the pending dispatch before draining pre-existing events
+    // so any prior background completion is processed before `state.streaming = true`
+    // and no subsequent background completion can clear this requested turn's state.
+    let dispatch_fut = driver.start_registered_prompt(effective, registration);
+    while let Ok(evt) = runtime.events_rx.try_recv() {
+        handle_runtime_event(evt, DialogOrigin::Driver, state, runtime, store, session_id);
+    }
+
     state.items.push(TranscriptItem::User {
         text: display_text.to_owned(),
     });
@@ -2364,16 +2415,43 @@ async fn submit_prompt_text(
         b.notify_event("agent_start", serde_json::json!({})).await;
     }
 
-    if let Err(err) = runtime.driver.send_prompt(&effective).await {
-        state.streaming = false;
-        let err_msg = format!("Failed to send prompt: {err}");
-        runtime.herdr.report_state(
-            HerdrAgentState::Blocked,
-            Some(session_id),
-            Some(&format_error_message(&err_msg)),
-        );
-        state.push_notice(err_msg, NoticeLevel::Error);
+    let (tx, mut rx) = oneshot::channel();
+    tokio::spawn(async move {
+        let _ = tx.send(dispatch_fut.await);
+    });
+    tokio::task::yield_now().await;
+    match rx.try_recv() {
+        Ok(Ok(loomd_core::driver::PromptDispatch::Sent)) => {}
+        Ok(Ok(loomd_core::driver::PromptDispatch::CancelledBeforeSend)) => {
+            state.streaming = false;
+            runtime
+                .herdr
+                .report_state(HerdrAgentState::Idle, Some(session_id), None);
+        }
+        Ok(Err(err)) => {
+            handle_prompt_send_error(&err, session_id, state, runtime);
+        }
+        Err(oneshot::error::TryRecvError::Empty) => {
+            runtime.prompt_rx = Some(rx);
+        }
+        Err(oneshot::error::TryRecvError::Closed) => {}
     }
+}
+
+fn handle_prompt_send_error(
+    err: &loomd_core::CoreError,
+    session_id: &str,
+    state: &mut AppState,
+    runtime: &mut ActiveRuntime,
+) {
+    state.streaming = false;
+    let err_msg = format!("Failed to send prompt: {err}");
+    runtime.herdr.report_state(
+        HerdrAgentState::Blocked,
+        Some(session_id),
+        Some(&format_error_message(&err_msg)),
+    );
+    state.push_notice(err_msg, NoticeLevel::Error);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2671,6 +2749,7 @@ async fn handle_slash_command(
                     rec.native_session_id.clone(),
                 );
                 start_opts.thinking_level = Some(state.thinking_level);
+                start_opts.emit_unsolicited_events = true;
                 let StartedSession {
                     driver: new_driver,
                     events: new_rx,
@@ -2717,6 +2796,7 @@ async fn handle_slash_command(
                 state.models_loaded = false;
                 runtime.models_rx = Some(spawn_model_prefetch(Arc::clone(&new_driver)));
                 runtime.thinking_levels_rx = Some(spawn_thinking_prefetch(Arc::clone(&new_driver)));
+                runtime.prompt_rx = None;
                 runtime.driver = new_driver;
                 runtime.events_rx = new_rx;
                 runtime.bridge = new_bridge;
@@ -3054,6 +3134,7 @@ async fn switch_provider(
     );
     start_opts.thinking_level = requested_thinking.or(Some(state.thinking_level));
     start_opts.require_model = resolved.model.is_some();
+    start_opts.emit_unsolicited_events = true;
     let StartedSession {
         driver: new_driver,
         events: new_rx,
@@ -3109,6 +3190,7 @@ async fn switch_provider(
     state.below_widgets.clear();
     runtime.models_rx = Some(spawn_model_prefetch(Arc::clone(&new_driver)));
     runtime.thinking_levels_rx = Some(spawn_thinking_prefetch(Arc::clone(&new_driver)));
+    runtime.prompt_rx = None;
     runtime.driver = new_driver;
     runtime.events_rx = new_rx;
     runtime.bridge = new_bridge;
@@ -3413,6 +3495,7 @@ mod herdr_tui_tests {
             thinking_levels_rx: None,
             bash_rx: None,
             bash_abort_tx: None,
+            prompt_rx: None,
             pending_handoff: None,
             assistant_buf: String::new(),
             herdr: HerdrReporter::from_config(HerdrConfig::new(&sock_path, "w1:p9")),
@@ -3561,6 +3644,7 @@ mod herdr_tui_tests {
             thinking_levels_rx: None,
             bash_rx: None,
             bash_abort_tx: None,
+            prompt_rx: None,
             pending_handoff: None,
             assistant_buf: String::new(),
             herdr: HerdrReporter::from_config(HerdrConfig::new(&sock_path, "w1:p2")),
@@ -3806,6 +3890,7 @@ mod pi_fidelity_tests {
             thinking_levels_rx: None,
             bash_rx: None,
             bash_abort_tx: None,
+            prompt_rx: None,
             pending_handoff: None,
             assistant_buf: String::new(),
             herdr: HerdrReporter::noop(),
@@ -4104,6 +4189,7 @@ mod pi_fidelity_tests {
             thinking_levels_rx: None,
             bash_rx: None,
             bash_abort_tx: None,
+            prompt_rx: None,
             pending_handoff: None,
             assistant_buf: String::new(),
             herdr: HerdrReporter::noop(),
@@ -4478,6 +4564,7 @@ mod pi_fidelity_tests {
             thinking_levels_rx: None,
             bash_rx: None,
             bash_abort_tx: None,
+            prompt_rx: None,
             pending_handoff: None,
             assistant_buf: String::new(),
             herdr: HerdrReporter::noop(),
@@ -4708,5 +4795,709 @@ mod pi_fidelity_tests {
         assert_eq!(items[0].value, "pi:ai-router/gpt-6.1-sol");
         assert!(items[0].is_active);
         assert!(items.iter().any(|i| i.value == "claude:opus"));
+    }
+
+    #[tokio::test]
+    async fn pi_native_followup_is_restored_to_editor_on_escape() {
+        let script = r#"
+import json, sys
+
+model = {'id': 'opus', 'provider': 'ai-router'}
+followups = []
+steering = []
+order = []
+
+def emit(x):
+    print(json.dumps(x), flush=True)
+
+for line in sys.stdin:
+    m = json.loads(line)
+    cmd = m['type']
+    if cmd == 'get_state':
+        emit({'type': 'response', 'id': m['id'], 'command': cmd, 'success': True,
+              'data': {'model': model, 'sessionId': 'tui-esc', 'thinkingLevel': 'medium'}})
+    elif cmd == 'follow_up':
+        followups.append(m['message'])
+        emit({'type': 'response', 'id': m['id'], 'command': cmd, 'success': True, 'data': {'disposition': 'queued'}})
+    elif cmd == 'clear_queue':
+        order.append('clear_queue')
+        data = {'steering': list(steering), 'followUp': list(followups)}
+        steering.clear()
+        followups.clear()
+        emit({'type': 'response', 'id': m['id'], 'command': cmd, 'success': True, 'data': data})
+    elif cmd == 'abort':
+        order.append('abort')
+        assert order == ['clear_queue', 'abort'], order
+        emit({'type': 'response', 'id': m['id'], 'command': cmd, 'success': True, 'data': {}})
+        emit({'type': 'agent_settled', 'aborted': True})
+    else:
+        emit({'type': 'response', 'id': m['id'], 'command': cmd, 'success': True, 'data': {}})
+"#;
+        let mut config = Config::default();
+        config.pi_compat.enabled = false;
+        config.providers.get_mut("pi").unwrap().command =
+            vec!["python3".into(), "-u".into(), "-c".into(), script.into()];
+        let factory: Arc<dyn DriverFactory> = Arc::new(loomd_drivers::DefaultDriverFactory::default());
+        let mut start_opts = SessionStartOptions::new(
+            "pi".to_owned(),
+            PathBuf::from("/tmp"),
+            ApprovalMode::Yolo,
+            None,
+            None,
+        );
+        start_opts.emit_unsolicited_events = true;
+        let pi_compat = PiCompatRegistry::load(&config.pi_compat, Path::new("/tmp"));
+        let StartedSession {
+            driver,
+            events: events_rx,
+            bridge,
+            bridge_events: bridge_rx,
+            kind,
+        } = start_selected(&config, &factory, &pi_compat, start_opts)
+            .await
+            .unwrap();
+        let store = SessionStore::open_in_memory().unwrap();
+        let rec = store
+            .create_session("test", "pi", Some("ai-router/opus"), "/tmp", None)
+            .unwrap();
+        let mut sid = rec.id.clone();
+        let mut state = AppState::with_cwd(
+            PathBuf::from("/tmp"),
+            "pi".to_owned(),
+            Some("ai-router/opus".to_owned()),
+            ApprovalMode::Yolo,
+            sid.clone(),
+        );
+        state.streaming = true;
+        let mut runtime = ActiveRuntime {
+            driver,
+            driver_kind: kind,
+            events_rx,
+            models_rx: None,
+            thinking_levels_rx: None,
+            bash_rx: None,
+            assistant_buf: String::new(),
+            pending_handoff: None,
+            pi_compat,
+            bridge,
+            bridge_rx,
+            provider_commands: Vec::new(),
+            bash_abort_tx: None,
+            prompt_rx: None,
+            herdr: HerdrReporter::noop(),
+            turn_blocked_by_error: false,
+            catalog: CatalogDiscovery::default(),
+        };
+
+        // Queue a follow-up natively via Alt+Enter while streaming.
+        state.editor.set_text("preserve my follow-up".to_owned());
+        handle_key_event(
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::ALT),
+            &config,
+            &factory,
+            &store,
+            Path::new("/tmp"),
+            &mut sid,
+            &mut state,
+            &mut runtime,
+        )
+        .await
+        .unwrap();
+        assert!(state.editor.is_empty());
+        assert!(
+            state.queued_followups.is_empty(),
+            "native follow_up should not duplicate locally"
+        );
+
+        // Press Escape to abort streaming: Pi's clear_queue must return the follow-up into the editor.
+        handle_key_event(
+            KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+            &config,
+            &factory,
+            &store,
+            Path::new("/tmp"),
+            &mut sid,
+            &mut state,
+            &mut runtime,
+        )
+        .await
+        .unwrap();
+        assert_eq!(state.editor.text, "preserve my follow-up");
+        let _ = runtime.driver.close().await;
+    }
+
+    #[tokio::test]
+    async fn pi_tui_split_response_between_agent_end_and_settled_stays_streaming_until_settled() {
+        let script = r#"
+import json, sys
+
+model = {'id': 'opus', 'provider': 'ai-router'}
+
+def emit(x):
+    print(json.dumps(x), flush=True)
+
+for line in sys.stdin:
+    m = json.loads(line)
+    cmd = m['type']
+    if cmd == 'get_state':
+        emit({'type': 'response', 'id': m['id'], 'command': cmd, 'success': True,
+              'data': {'model': model, 'sessionId': 'tui-split', 'thinkingLevel': 'medium'}})
+    elif cmd == 'prompt':
+        if m['message'] == 'first':
+            # Emit provisional agent_end BEFORE the disposition response, and hold
+            # agent_settled until a steer arrives (proving the TUI stayed streaming).
+            emit({'type': 'agent_start'})
+            emit({'type': 'message_update', 'assistantMessageEvent': {'type': 'text_delta', 'delta': 'PART1'}})
+            emit({'type': 'agent_end', 'messages': [{'role': 'assistant', 'stopReason': 'stop'}], 'willRetry': False})
+            emit({'type': 'response', 'id': m['id'], 'command': 'prompt', 'success': True, 'data': {'disposition': 'started'}})
+        else:
+            emit({'type': 'response', 'id': m['id'], 'command': 'prompt', 'success': True, 'data': {'disposition': 'started'}})
+            emit({'type': 'agent_start'})
+            emit({'type': 'message_update', 'assistantMessageEvent': {'type': 'text_delta', 'delta': f"NEXT:{m['message']}"}})
+            emit({'type': 'agent_end', 'messages': [{'role': 'assistant', 'stopReason': 'stop'}], 'willRetry': False})
+            emit({'type': 'agent_settled', 'aborted': False})
+    elif cmd == 'steer':
+        emit({'type': 'response', 'id': m['id'], 'command': 'steer', 'success': True, 'data': {'disposition': 'queued'}})
+        emit({'type': 'message_update', 'assistantMessageEvent': {'type': 'text_delta', 'delta': f"+STEER:{m['message']}"}})
+        emit({'type': 'agent_settled', 'aborted': False})
+    else:
+        emit({'type': 'response', 'id': m['id'], 'command': cmd, 'success': True, 'data': {}})
+"#;
+        let mut config = Config::default();
+        config.pi_compat.enabled = false;
+        config.providers.get_mut("pi").unwrap().command =
+            vec!["python3".into(), "-u".into(), "-c".into(), script.into()];
+        let factory: Arc<dyn DriverFactory> =
+            Arc::new(loomd_drivers::DefaultDriverFactory::default());
+        let mut start_opts = SessionStartOptions::new(
+            "pi".to_owned(),
+            PathBuf::from("/tmp"),
+            ApprovalMode::Yolo,
+            None,
+            None,
+        );
+        start_opts.emit_unsolicited_events = true;
+        let pi_compat = PiCompatRegistry::load(&config.pi_compat, Path::new("/tmp"));
+        let StartedSession {
+            driver,
+            events: events_rx,
+            bridge,
+            bridge_events: bridge_rx,
+            kind,
+        } = start_selected(&config, &factory, &pi_compat, start_opts)
+            .await
+            .unwrap();
+        let store = SessionStore::open_in_memory().unwrap();
+        let rec = store
+            .create_session("test", "pi", Some("ai-router/opus"), "/tmp", None)
+            .unwrap();
+        let mut sid = rec.id.clone();
+        let mut state = AppState::with_cwd(
+            PathBuf::from("/tmp"),
+            "pi".to_owned(),
+            Some("ai-router/opus".to_owned()),
+            ApprovalMode::Yolo,
+            sid.clone(),
+        );
+        let mut runtime = ActiveRuntime {
+            driver,
+            driver_kind: kind,
+            events_rx,
+            models_rx: None,
+            thinking_levels_rx: None,
+            bash_rx: None,
+            assistant_buf: String::new(),
+            pending_handoff: None,
+            pi_compat,
+            bridge,
+            bridge_rx,
+            provider_commands: Vec::new(),
+            bash_abort_tx: None,
+            prompt_rx: None,
+            herdr: HerdrReporter::noop(),
+            turn_blocked_by_error: false,
+            catalog: CatalogDiscovery::default(),
+        };
+
+        submit_prompt_text(
+            "first",
+            "first",
+            Path::new("/tmp"),
+            &store,
+            &sid,
+            &mut state,
+            &mut runtime,
+        )
+        .await;
+        if let Some(rx) = runtime.prompt_rx.take() {
+            assert_eq!(
+                tokio::time::timeout(Duration::from_secs(5), rx)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .unwrap(),
+                loomd_core::driver::PromptDispatch::Sent
+            );
+        }
+        // Drain all events emitted up to the disposition response.
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        while let Ok(evt) = runtime.events_rx.try_recv() {
+            handle_runtime_event(
+                evt,
+                DialogOrigin::Driver,
+                &mut state,
+                &mut runtime,
+                &store,
+                &sid,
+            );
+        }
+        assert!(
+            state.streaming,
+            "provisional agent_end before disposition response must not mark TUI idle"
+        );
+        assert_eq!(runtime.assistant_buf, "PART1");
+
+        // Follow-up input before agent_settled must steer the active run rather than starting a new prompt.
+        state.editor.set_text("finish-up".to_owned());
+        handle_key_event(
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            &config,
+            &factory,
+            &store,
+            Path::new("/tmp"),
+            &mut sid,
+            &mut state,
+            &mut runtime,
+        )
+        .await
+        .unwrap();
+
+        let mut saw_completed = false;
+        while !saw_completed {
+            let evt = tokio::time::timeout(Duration::from_secs(5), runtime.events_rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            saw_completed = matches!(evt, RuntimeEvent::TurnCompleted { .. });
+            handle_runtime_event(
+                evt,
+                DialogOrigin::Driver,
+                &mut state,
+                &mut runtime,
+                &store,
+                &sid,
+            );
+        }
+        assert!(!state.streaming);
+        assert_eq!(
+            state.last_assistant_text(),
+            Some("PART1+STEER:finish-up")
+        );
+
+        // Next turn after settlement runs normally.
+        submit_prompt_text(
+            "second",
+            "second",
+            Path::new("/tmp"),
+            &store,
+            &sid,
+            &mut state,
+            &mut runtime,
+        )
+        .await;
+        if let Some(rx) = runtime.prompt_rx.take() {
+            assert_eq!(
+                tokio::time::timeout(Duration::from_secs(5), rx)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .unwrap(),
+                loomd_core::driver::PromptDispatch::Sent
+            );
+        }
+        let mut saw_second = false;
+        while !saw_second {
+            let evt = tokio::time::timeout(Duration::from_secs(5), runtime.events_rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            saw_second = matches!(evt, RuntimeEvent::TurnCompleted { .. });
+            handle_runtime_event(
+                evt,
+                DialogOrigin::Driver,
+                &mut state,
+                &mut runtime,
+                &store,
+                &sid,
+            );
+        }
+        assert_eq!(state.last_assistant_text(), Some("NEXT:second"));
+        let _ = runtime.driver.close().await;
+    }
+
+    #[tokio::test]
+    async fn pi_tui_escape_cancels_pending_dispatch_before_send() {
+        let bg_started = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let script = r#"
+import json, socket, sys, threading, time
+
+model = {'id': 'opus', 'provider': 'ai-router'}
+bg_port = PORT
+
+def emit(x):
+    print(json.dumps(x), flush=True)
+
+def start_bg():
+    time.sleep(0.02)
+    emit({'type': 'agent_start'})
+    s = socket.create_connection(('127.0.0.1', bg_port))
+    s.close()
+
+for line in sys.stdin:
+    m = json.loads(line)
+    cmd = m['type']
+    if cmd == 'get_state':
+        emit({'type': 'response', 'id': m['id'], 'command': cmd, 'success': True,
+              'data': {'model': model, 'sessionId': 'tui-cancel-pending', 'thinkingLevel': 'medium'}})
+        threading.Thread(target=start_bg, daemon=True).start()
+    elif cmd == 'clear_queue':
+        emit({'type': 'response', 'id': m['id'], 'command': cmd, 'success': True, 'data': {'steering': [], 'followUp': []}})
+    elif cmd == 'abort':
+        emit({'type': 'response', 'id': m['id'], 'command': cmd, 'success': True, 'data': {}})
+        emit({'type': 'agent_end', 'messages': [{'role': 'assistant', 'stopReason': 'aborted'}]})
+    elif cmd == 'prompt':
+        raise AssertionError(f"cancelled prompt must never be sent: {m}")
+    else:
+        emit({'type': 'response', 'id': m['id'], 'command': cmd, 'success': True, 'data': {}})
+"#
+        .replace("PORT", &bg_started.local_addr().unwrap().port().to_string());
+
+        let mut config = Config::default();
+        config.pi_compat.enabled = false;
+        config.providers.get_mut("pi").unwrap().command =
+            vec!["python3".into(), "-u".into(), "-c".into(), script];
+        let factory: Arc<dyn DriverFactory> =
+            Arc::new(loomd_drivers::DefaultDriverFactory::default());
+        let mut start_opts = SessionStartOptions::new(
+            "pi".to_owned(),
+            PathBuf::from("/tmp"),
+            ApprovalMode::Yolo,
+            None,
+            None,
+        );
+        start_opts.emit_unsolicited_events = true;
+        let pi_compat = PiCompatRegistry::load(&config.pi_compat, Path::new("/tmp"));
+        let StartedSession {
+            driver,
+            events: events_rx,
+            bridge,
+            bridge_events: bridge_rx,
+            kind,
+        } = start_selected(&config, &factory, &pi_compat, start_opts)
+            .await
+            .unwrap();
+        let store = SessionStore::open_in_memory().unwrap();
+        let rec = store
+            .create_session("test", "pi", Some("ai-router/opus"), "/tmp", None)
+            .unwrap();
+        let mut sid = rec.id.clone();
+        let mut state = AppState::with_cwd(
+            PathBuf::from("/tmp"),
+            "pi".to_owned(),
+            Some("ai-router/opus".to_owned()),
+            ApprovalMode::Yolo,
+            sid.clone(),
+        );
+        let mut runtime = ActiveRuntime {
+            driver,
+            driver_kind: kind,
+            events_rx,
+            models_rx: None,
+            thinking_levels_rx: None,
+            bash_rx: None,
+            assistant_buf: String::new(),
+            pending_handoff: None,
+            pi_compat,
+            bridge,
+            bridge_rx,
+            provider_commands: Vec::new(),
+            bash_abort_tx: None,
+            prompt_rx: None,
+            herdr: HerdrReporter::noop(),
+            turn_blocked_by_error: false,
+            catalog: CatalogDiscovery::default(),
+        };
+
+        // Wait for the legacy background run to start.
+        let (_conn, _) = tokio::time::timeout(Duration::from_secs(5), bg_started.accept())
+            .await
+            .unwrap()
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        // Submit a prompt while the legacy background run is active; dispatch must pause waiting for idle.
+        submit_prompt_text(
+            "must-not-run",
+            "must-not-run",
+            Path::new("/tmp"),
+            &store,
+            &sid,
+            &mut state,
+            &mut runtime,
+        )
+        .await;
+        assert!(
+            runtime.prompt_rx.is_some(),
+            "dispatch must wait asynchronously while legacy background work is running"
+        );
+
+        // Press Escape to cancel before the background run finishes.
+        handle_key_event(
+            KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+            &config,
+            &factory,
+            &store,
+            Path::new("/tmp"),
+            &mut sid,
+            &mut state,
+            &mut runtime,
+        )
+        .await
+        .unwrap();
+
+        let dispatch = tokio::time::timeout(Duration::from_secs(5), runtime.prompt_rx.take().unwrap())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(dispatch, loomd_core::driver::PromptDispatch::CancelledBeforeSend);
+
+        // Give Pi a moment to verify the cancelled prompt was never written to stdin.
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        let _ = runtime.driver.close().await;
+    }
+
+    #[tokio::test]
+    async fn pi_tui_pending_prompt_stays_streaming_after_legacy_background_completes() {
+        let bg_started = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let release_bg = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let steer_seen = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let script = r#"
+import json, socket, sys, threading
+
+model = {'id': 'opus', 'provider': 'ai-router'}
+bg_port = BG_PORT
+release_port = RELEASE_PORT
+steer_port = STEER_PORT
+prompt_count = 0
+
+def emit(x):
+    print(json.dumps(x), flush=True)
+
+def run_bg():
+    emit({'type': 'agent_start'})
+    emit({'type': 'message_update', 'assistantMessageEvent': {'type': 'text_delta', 'delta': 'BG_OUTPUT'}})
+    s = socket.create_connection(('127.0.0.1', bg_port))
+    s.close()
+    # Block until test releases the background run.
+    s2 = socket.create_connection(('127.0.0.1', release_port))
+    s2.recv(1)
+    s2.close()
+    emit({'type': 'agent_end', 'messages': [{'role': 'assistant', 'stopReason': 'stop'}]})
+
+for line in sys.stdin:
+    m = json.loads(line)
+    cmd = m['type']
+    if cmd == 'get_state':
+        emit({'type': 'response', 'id': m['id'], 'command': cmd, 'success': True,
+              'data': {'model': model, 'sessionId': 'tui-bg-keep-streaming', 'thinkingLevel': 'medium'}})
+        threading.Thread(target=run_bg, daemon=True).start()
+    elif cmd == 'prompt':
+        prompt_count += 1
+        assert prompt_count == 1, f"unexpected second prompt while streaming: {m}"
+        assert 'streamingBehavior' not in m, f"legacy prompt must wait for idle: {m}"
+        emit({'type': 'response', 'id': m['id'], 'command': cmd, 'success': True, 'data': {}})
+        emit({'type': 'agent_start'})
+        emit({'type': 'message_update', 'assistantMessageEvent': {'type': 'text_delta', 'delta': 'REQ_OPEN'}})
+    elif cmd == 'steer':
+        assert m.get('message') == 'steer-now', f"unexpected steer payload: {m}"
+        emit({'type': 'response', 'id': m['id'], 'command': cmd, 'success': True, 'data': {}})
+        s = socket.create_connection(('127.0.0.1', steer_port))
+        s.close()
+    elif cmd == 'clear_queue':
+        emit({'type': 'response', 'id': m['id'], 'command': cmd, 'success': True, 'data': {'steering': [], 'followUp': []}})
+    elif cmd == 'abort':
+        emit({'type': 'response', 'id': m['id'], 'command': cmd, 'success': True, 'data': {}})
+        emit({'type': 'agent_end', 'messages': [{'role': 'assistant', 'stopReason': 'aborted'}]})
+    else:
+        emit({'type': 'response', 'id': m['id'], 'command': cmd, 'success': True, 'data': {}})
+"#
+        .replace("BG_PORT", &bg_started.local_addr().unwrap().port().to_string())
+        .replace(
+            "RELEASE_PORT",
+            &release_bg.local_addr().unwrap().port().to_string(),
+        )
+        .replace(
+            "STEER_PORT",
+            &steer_seen.local_addr().unwrap().port().to_string(),
+        );
+
+        let mut config = Config::default();
+        config.pi_compat.enabled = false;
+        config.providers.get_mut("pi").unwrap().command =
+            vec!["python3".into(), "-u".into(), "-c".into(), script];
+        let factory: Arc<dyn DriverFactory> =
+            Arc::new(loomd_drivers::DefaultDriverFactory::default());
+        let mut start_opts = SessionStartOptions::new(
+            "pi".to_owned(),
+            PathBuf::from("/tmp"),
+            ApprovalMode::Yolo,
+            None,
+            None,
+        );
+        start_opts.emit_unsolicited_events = true;
+        let pi_compat = PiCompatRegistry::load(&config.pi_compat, Path::new("/tmp"));
+        let StartedSession {
+            driver,
+            events: events_rx,
+            bridge,
+            bridge_events: bridge_rx,
+            kind,
+        } = start_selected(&config, &factory, &pi_compat, start_opts)
+            .await
+            .unwrap();
+        let store = SessionStore::open_in_memory().unwrap();
+        let rec = store
+            .create_session("test", "pi", Some("ai-router/opus"), "/tmp", None)
+            .unwrap();
+        let mut sid = rec.id.clone();
+        let mut state = AppState::with_cwd(
+            PathBuf::from("/tmp"),
+            "pi".to_owned(),
+            Some("ai-router/opus".to_owned()),
+            ApprovalMode::Yolo,
+            sid.clone(),
+        );
+        let mut runtime = ActiveRuntime {
+            driver,
+            driver_kind: kind,
+            events_rx,
+            models_rx: None,
+            thinking_levels_rx: None,
+            bash_rx: None,
+            assistant_buf: String::new(),
+            pending_handoff: None,
+            pi_compat,
+            bridge,
+            bridge_rx,
+            provider_commands: Vec::new(),
+            bash_abort_tx: None,
+            prompt_rx: None,
+            herdr: HerdrReporter::noop(),
+            turn_blocked_by_error: false,
+            catalog: CatalogDiscovery::default(),
+        };
+
+        // Wait for the legacy background run to start and hold it open.
+        let (_conn, _) = tokio::time::timeout(Duration::from_secs(5), bg_started.accept())
+            .await
+            .unwrap()
+            .unwrap();
+        let (release_conn, _) = tokio::time::timeout(Duration::from_secs(5), release_bg.accept())
+            .await
+            .unwrap()
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        // Submit the user prompt while the legacy background run is active.
+        submit_prompt_text(
+            "user-request",
+            "user-request",
+            Path::new("/tmp"),
+            &store,
+            &sid,
+            &mut state,
+            &mut runtime,
+        )
+        .await;
+        assert!(state.streaming);
+        assert!(runtime.prompt_rx.is_some());
+
+        // Let the legacy background run finish without pressing Escape.
+        drop(release_conn);
+
+        // Wait for the user prompt to be delivered once the background run finishes.
+        let dispatch = tokio::time::timeout(Duration::from_secs(5), runtime.prompt_rx.take().unwrap())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(dispatch, loomd_core::driver::PromptDispatch::Sent);
+
+        // Drain runtime events until the requested run's REQ_OPEN chunk arrives;
+        // the preceding background run's completion must NOT have cleared `state.streaming`.
+        let mut saw_req_open = false;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while !saw_req_open {
+            let evt = tokio::time::timeout_at(deadline, runtime.events_rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            if let RuntimeEvent::TextDelta { text: ref d } = evt
+                && d.contains("REQ_OPEN")
+            {
+                saw_req_open = true;
+            }
+            handle_runtime_event(evt, DialogOrigin::Driver, &mut state, &mut runtime, &store, &sid);
+            assert!(
+                state.streaming,
+                "preceding background completion must not clear streaming for the requested run"
+            );
+        }
+
+        // Pressing Enter must steer the open requested run rather than submitting a second prompt.
+        state.editor.set_text("steer-now".to_owned());
+        handle_key_event(
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            &config,
+            &factory,
+            &store,
+            Path::new("/tmp"),
+            &mut sid,
+            &mut state,
+            &mut runtime,
+        )
+        .await
+        .unwrap();
+        let (_steer_conn, _) = tokio::time::timeout(Duration::from_secs(5), steer_seen.accept())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(state.queued_steering, vec!["steer-now".to_owned()]);
+        assert!(state.streaming);
+
+        // Pressing Escape must abort the open requested run and transition to idle.
+        handle_key_event(
+            KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+            &config,
+            &factory,
+            &store,
+            Path::new("/tmp"),
+            &mut sid,
+            &mut state,
+            &mut runtime,
+        )
+        .await
+        .unwrap();
+        let abort_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while state.streaming {
+            let evt = tokio::time::timeout_at(abort_deadline, runtime.events_rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            handle_runtime_event(evt, DialogOrigin::Driver, &mut state, &mut runtime, &store, &sid);
+        }
+        assert!(!state.streaming);
+        let _ = runtime.driver.close().await;
     }
 }

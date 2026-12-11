@@ -62,6 +62,10 @@ pub struct SessionStartOptions {
     pub extra_pi_prompts: Vec<PathBuf>,
     /// Extra extension paths configured solely in `loomd` (forwarded to `pi --extension`).
     pub extra_pi_extensions: Vec<PathBuf>,
+    /// Whether the caller continuously drains `events_rx` while idle (e.g. interactive TUI).
+    /// Request/response callers (ACP server, `auto`, CLI) keep this `false` so unsolicited
+    /// background runs (such as Pi monitors) do not buffer stale `TurnCompleted` events.
+    pub emit_unsolicited_events: bool,
 }
 
 impl SessionStartOptions {
@@ -88,6 +92,7 @@ impl SessionStartOptions {
             extra_pi_skills: Vec::new(),
             extra_pi_prompts: Vec::new(),
             extra_pi_extensions: Vec::new(),
+            emit_unsolicited_events: false,
         }
     }
 }
@@ -127,6 +132,18 @@ pub trait DriverSession: Send + Sync + 'static {
     /// Wrapped drivers can register their enqueue/cancel ordering before outer hooks run.
     fn prompt_epoch(&self) -> Option<tokio::sync::watch::Receiver<u64>> {
         None
+    }
+    /// Synchronously invalidate any registered prompt dispatch that has not yet been sent.
+    fn cancel_pending_prompt(&self) {}
+    /// Register an asynchronous prompt dispatch synchronously before spawning it so
+    /// the driver knows a requested turn is pending even before the future is polled.
+    fn start_registered_prompt(
+        self: Arc<Self>,
+        prompt: String,
+        registration: Option<tokio::sync::watch::Receiver<u64>>,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<PromptDispatch>> + Send + 'static>>
+    {
+        Box::pin(async move { self.dispatch_registered(&prompt, registration).await })
     }
     async fn dispatch_registered(
         &self,
@@ -257,6 +274,12 @@ pub trait DriverSession: Send + Sync + 'static {
             provider: self.provider_name().to_owned(),
             operation: "follow_up".to_owned(),
         })
+    }
+
+    /// Clear provider-managed queued steering/follow-up messages and return them
+    /// so an interactive frontend can restore them to the editor.
+    async fn clear_queued_messages(&self) -> Result<Vec<String>> {
+        Ok(Vec::new())
     }
 
     /// Compact conversation context with optional custom instructions.

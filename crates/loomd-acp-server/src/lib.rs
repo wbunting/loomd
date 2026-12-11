@@ -68,6 +68,7 @@ struct LiveAcpSession {
     driver: Arc<dyn DriverSession>,
     events_rx: Arc<Mutex<mpsc::UnboundedReceiver<RuntimeEvent>>>,
     pending_handoff: Option<String>,
+    turn_gate: Arc<Mutex<()>>,
     dispatch_gate: Arc<Mutex<()>>,
     cancel_preparation: tokio::sync::watch::Sender<u64>,
     // Only explicit Stop requests, scoped to this driver (not handoff/close).
@@ -643,6 +644,7 @@ impl ServerState {
             pending_handoff: None,
             stop_requests: Default::default(),
             cancel_preparation: tokio::sync::watch::channel(0).0,
+            turn_gate: Default::default(),
             dispatch_gate: Default::default(),
             bridge,
             config_watcher: None,
@@ -833,6 +835,7 @@ impl ServerState {
             pending_handoff,
             stop_requests: Default::default(),
             cancel_preparation: tokio::sync::watch::channel(0).0,
+            turn_gate: Default::default(),
             dispatch_gate: Default::default(),
             bridge,
             config_watcher: None,
@@ -1244,6 +1247,7 @@ impl ServerState {
         guard
             .cancel_preparation
             .send_modify(|n| *n = n.wrapping_add(1));
+        guard.turn_gate = Default::default();
         guard.dispatch_gate = Default::default();
         guard.stop_requests = Default::default();
         // Publish A before allowing the watcher to forward a newer buffered B.
@@ -1277,9 +1281,10 @@ impl ServerState {
             None => prompt_text.clone(),
         };
 
-        let (dispatch_gate, mut cancel, registration, stop_requests, initial_stop) = {
+        let (turn_gate, dispatch_gate, mut cancel, registration, stop_requests, initial_stop) = {
             let live = sess_arc.lock().await;
             (
+                live.turn_gate.clone(),
                 live.dispatch_gate.clone(),
                 live.cancel_preparation.subscribe(),
                 live.driver.prompt_epoch(),
@@ -1288,10 +1293,13 @@ impl ServerState {
             )
         };
         let stopped = || self.send_result(id, &json!({"stopReason":"cancelled"}));
+        let _turn = tokio::select! {biased;_=cancel.changed()=>{stopped();return;},gate=turn_gate.lock()=>gate};
         let dispatch = tokio::select! {biased;_=cancel.changed()=>{stopped();return;},gate=dispatch_gate.lock()=>gate};
         let (driver, events_rx, provider_name, model, pending_handoff, bridge) = {
             let guard = sess_arc.lock().await;
-            if !Arc::ptr_eq(&guard.dispatch_gate, &dispatch_gate) {
+            if !Arc::ptr_eq(&guard.turn_gate, &turn_gate)
+                || !Arc::ptr_eq(&guard.dispatch_gate, &dispatch_gate)
+            {
                 self.send_error(id, -32000, "session changed before dispatch");
                 return;
             }
@@ -1335,10 +1343,33 @@ impl ServerState {
             stopped();
             return;
         }
-        match driver
-            .dispatch_registered(&effective_prompt, registration)
-            .await
-        {
+        let mut rx = events_rx.lock().await;
+        let mut pre_events = std::collections::VecDeque::new();
+        let dispatch_result = {
+            let dispatch_fut = driver.dispatch_registered(&effective_prompt, registration);
+            tokio::pin!(dispatch_fut);
+            let mut rx_open = true;
+            loop {
+                tokio::select! {
+                    biased;
+                    res = &mut dispatch_fut => break res,
+                    maybe_evt = rx.recv(), if rx_open => match maybe_evt {
+                        Some(RuntimeEvent::ApprovalRequested(req)) => {
+                            let decision = self.forward_permission_to_client(sid, &req).await;
+                            let _ = driver.respond_approval(&req.request_id, decision).await;
+                        }
+                        Some(RuntimeEvent::UiDialogRequested(dlg)) => {
+                            let _ = driver
+                                .respond_ui_dialog(&dlg.request_id, UiDialogResponse::Cancelled)
+                                .await;
+                        }
+                        Some(evt) => pre_events.push_back(evt),
+                        None => rx_open = false,
+                    }
+                }
+            }
+        };
+        match dispatch_result {
             Ok(loomd_core::driver::PromptDispatch::Sent) => {
                 let mut guard = sess_arc.lock().await;
                 if Arc::ptr_eq(&guard.driver, &driver) {
@@ -1365,9 +1396,11 @@ impl ServerState {
 
         let mut assistant_buf = String::new();
         let mut terminal = None;
-        let mut rx = events_rx.lock().await;
 
-        while let Some(event) = rx.recv().await {
+        while let Some(event) = match pre_events.pop_front() {
+            Some(evt) => Some(evt),
+            None => rx.recv().await,
+        } {
             match event {
                 RuntimeEvent::SessionStarted {
                     native_session_id,
