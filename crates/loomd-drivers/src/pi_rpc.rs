@@ -245,17 +245,8 @@ impl PiRpcSession {
                 continue;
             }
 
-            let had_active_run = active && settled_supported;
             let id = format!("pi-{}", self.next_id.fetch_add(1, Ordering::Relaxed));
-            let mut cmd = json!({
-                "id": id,
-                "type": "prompt",
-                "message": prompt
-            });
-            if force_follow_up || had_active_run {
-                cmd["streamingBehavior"] = Value::String("followUp".to_owned());
-            }
-
+            let mut need_idle_wait = false;
             let (tx, rx) = oneshot::channel();
             {
                 let mut table = tokio::select! {
@@ -263,43 +254,62 @@ impl PiRpcSession {
                     _ = cancelled.changed() => return Ok(PromptDispatch::CancelledBeforeSend),
                     guard = self.pending_rpc.lock() => guard,
                 };
-                // Hold the epoch read guard across final validation, phase/RPC
-                // registration, and stdin enqueue so cancellation/interrupt cannot
-                // interleave with sending the prompt.
+                // Hold the epoch read guard and `prompt_phase` mutex across final
+                // busy/epoch validation, phase/RPC registration, and stdin enqueue so
+                // cancellation/interrupt and reader completion/idle transitions are
+                // strictly ordered with prompt registration.
                 let generation = self.prompt_epoch.borrow();
                 if *generation != epoch {
                     return Ok(PromptDispatch::CancelledBeforeSend);
                 }
-                let pending = table.as_mut().ok_or_else(|| CoreError::ProcessExited {
-                    provider: self.provider_name.clone(),
-                    detail: "stdout closed".into(),
-                })?;
-                *self.prompt_phase.lock().unwrap() = PromptPhase::Pending {
-                    had_active_run,
-                    saw_agent_start: false,
-                    queued_buffered_events: Vec::new(),
-                    prior_run_settled: None,
-                    buffered_events: Vec::new(),
-                    completed_before_response: None,
-                };
-                pending.insert(
-                    id.clone(),
-                    PendingPiRpc {
-                        kind: PiRpcKind::Prompt,
-                        reply: tx,
-                    },
-                );
-                if self.stdin_tx.send(cmd.to_string()).is_err() {
-                    pending.remove(&id);
-                    let mut phase = self.prompt_phase.lock().unwrap();
-                    if matches!(*phase, PromptPhase::Pending { .. }) {
-                        *phase = PromptPhase::Idle;
-                    }
-                    return Err(CoreError::ProcessExited {
+                let mut phase = self.prompt_phase.lock().unwrap();
+                let currently_active = self.run_active.load(Ordering::Acquire);
+                let currently_settled = self.uses_agent_settled.load(Ordering::Acquire);
+                if currently_active && !currently_settled {
+                    need_idle_wait = true;
+                } else {
+                    let pending = table.as_mut().ok_or_else(|| CoreError::ProcessExited {
                         provider: self.provider_name.clone(),
-                        detail: "stdin channel closed".to_owned(),
+                        detail: "stdout closed".into(),
+                    })?;
+                    let had_active_run = currently_active && currently_settled;
+                    let mut cmd = json!({
+                        "id": id,
+                        "type": "prompt",
+                        "message": prompt
                     });
+                    if force_follow_up || had_active_run {
+                        cmd["streamingBehavior"] = Value::String("followUp".to_owned());
+                    }
+                    *phase = PromptPhase::Pending {
+                        had_active_run,
+                        saw_agent_start: false,
+                        queued_buffered_events: Vec::new(),
+                        prior_run_settled: None,
+                        buffered_events: Vec::new(),
+                        completed_before_response: None,
+                    };
+                    pending.insert(
+                        id.clone(),
+                        PendingPiRpc {
+                            kind: PiRpcKind::Prompt,
+                            reply: tx,
+                        },
+                    );
+                    if self.stdin_tx.send(cmd.to_string()).is_err() {
+                        pending.remove(&id);
+                        if matches!(*phase, PromptPhase::Pending { .. }) {
+                            *phase = PromptPhase::Idle;
+                        }
+                        return Err(CoreError::ProcessExited {
+                            provider: self.provider_name.clone(),
+                            detail: "stdin channel closed".to_owned(),
+                        });
+                    }
                 }
+            }
+            if need_idle_wait {
+                continue;
             }
 
             let rpc_res = rx
@@ -457,12 +467,12 @@ impl ProviderDriver for PiRpcDriver {
                 let _ = reader_run_state_tx.send_replace(active);
             };
 
-            let record_completion = |stop_reason: StopReason,
-                                     error_message: Option<String>,
-                                     usage: Option<UsageStats>,
-                                     from_settled: bool| {
-                let mut phase = reader_prompt_phase.lock().unwrap();
-                match &mut *phase {
+            let record_completion_locked = |phase: &mut PromptPhase,
+                                            stop_reason: StopReason,
+                                            error_message: Option<String>,
+                                            usage: Option<UsageStats>,
+                                            from_settled: bool| {
+                match phase {
                     PromptPhase::Active => {
                         if stop_reason == StopReason::Error
                             && let Some(message) = error_message
@@ -582,6 +592,7 @@ impl ProviderDriver for PiRpcDriver {
                                             || data.get("isCompacting").and_then(Value::as_bool)
                                                 == Some(true)
                                         {
+                                            let _phase = reader_prompt_phase.lock().unwrap();
                                             set_run_active(true);
                                         }
                                     }
@@ -655,14 +666,16 @@ impl ProviderDriver for PiRpcDriver {
                                                 pending_error_message = done.error_message;
                                                 last_usage = done.usage;
                                                 emitted_for_last_agent_end = done.already_emitted;
+                                                let mut phase = reader_prompt_phase.lock().unwrap();
+                                                *phase = PromptPhase::Active;
                                                 set_run_active(true);
-                                                *reader_prompt_phase.lock().unwrap() =
-                                                    PromptPhase::Active;
                                             }
                                         } else {
-                                            set_run_active(true);
-                                            *reader_prompt_phase.lock().unwrap() =
-                                                PromptPhase::Active;
+                                            {
+                                                let mut phase = reader_prompt_phase.lock().unwrap();
+                                                *phase = PromptPhase::Active;
+                                                set_run_active(true);
+                                            }
                                             emitted_for_last_agent_end = false;
                                             if !saw_agent_start && disposition != Some("queued") {
                                                 pending_stop_reason = None;
@@ -702,11 +715,11 @@ impl ProviderDriver for PiRpcDriver {
                         }
                     }
                     "agent_start" => {
+                        let mut phase = reader_prompt_phase.lock().unwrap();
                         set_run_active(true);
                         emitted_for_last_agent_end = false;
                         pending_stop_reason = None;
                         pending_error_message = None;
-                        let mut phase = reader_prompt_phase.lock().unwrap();
                         if let PromptPhase::Pending {
                             had_active_run,
                             saw_agent_start,
@@ -718,6 +731,7 @@ impl ProviderDriver for PiRpcDriver {
                         }
                     }
                     "compaction_start" => {
+                        let _phase = reader_prompt_phase.lock().unwrap();
                         set_run_active(true);
                     }
                     "auto_retry_end" => match msg.get("success").and_then(Value::as_bool) {
@@ -901,16 +915,27 @@ impl ProviderDriver for PiRpcDriver {
                             pending_stop_reason = Some(stop_reason);
                             pending_error_message = error_message;
                         } else {
-                            set_run_active(false);
-                            emitted_for_last_agent_end = true;
-                            let usage = last_usage.take();
-                            record_completion(stop_reason, error_message, usage, false);
+                            {
+                                let mut phase = reader_prompt_phase.lock().unwrap();
+                                emitted_for_last_agent_end = true;
+                                let usage = last_usage.take();
+                                record_completion_locked(
+                                    &mut phase,
+                                    stop_reason,
+                                    error_message,
+                                    usage,
+                                    false,
+                                );
+                                set_run_active(false);
+                            }
+                            #[cfg(test)]
+                            tests::pause_after_legacy_idle_publish(&reader_provider).await;
                         }
                     }
                     "agent_settled" => {
+                        let mut phase = reader_prompt_phase.lock().unwrap();
                         uses_agent_settled = true;
                         reader_uses_agent_settled.store(true, Ordering::Release);
-                        set_run_active(false);
                         let aborted = msg
                             .get("aborted")
                             .and_then(Value::as_bool)
@@ -923,23 +948,27 @@ impl ProviderDriver for PiRpcDriver {
                         let error_message = pending_error_message.take();
                         let usage = last_usage.take();
                         if !emitted_for_last_agent_end {
-                            record_completion(stop_reason, error_message, usage, true);
-                        } else {
-                            let mut phase = reader_prompt_phase.lock().unwrap();
-                            if let PromptPhase::Pending {
-                                completed_before_response: Some(done),
-                                ..
-                            } = &mut *phase
-                                && !done.from_settled
-                            {
-                                done.from_settled = true;
-                                if aborted {
-                                    done.stop_reason = StopReason::Cancelled;
-                                    done.error_message = None;
-                                }
+                            record_completion_locked(
+                                &mut phase,
+                                stop_reason,
+                                error_message,
+                                usage,
+                                true,
+                            );
+                        } else if let PromptPhase::Pending {
+                            completed_before_response: Some(done),
+                            ..
+                        } = &mut *phase
+                            && !done.from_settled
+                        {
+                            done.from_settled = true;
+                            if aborted {
+                                done.stop_reason = StopReason::Cancelled;
+                                done.error_message = None;
                             }
                         }
                         emitted_for_last_agent_end = false;
+                        set_run_active(false);
                     }
                     _ => {
                         tracing::trace!(provider = %reader_provider, %msg_type, "pi event");
@@ -948,8 +977,11 @@ impl ProviderDriver for PiRpcDriver {
             }
 
             // Atomically close the table: fail pending requests and reject new ones after EOF.
-            set_run_active(false);
-            *reader_prompt_phase.lock().unwrap() = PromptPhase::Idle;
+            {
+                let mut phase = reader_prompt_phase.lock().unwrap();
+                *phase = PromptPhase::Idle;
+                set_run_active(false);
+            }
             reader_rpc.lock().await.take();
             reader_events_slot.lock().unwrap().take();
         });
@@ -1751,6 +1783,22 @@ fn handle_pi_extension_ui(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::PathBuf;
+    use std::sync::OnceLock;
+
+    fn legacy_idle_pause_map()
+    -> &'static std::sync::Mutex<HashMap<String, oneshot::Receiver<()>>> {
+        static MAP: OnceLock<std::sync::Mutex<HashMap<String, oneshot::Receiver<()>>>> =
+            OnceLock::new();
+        MAP.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+    }
+
+    pub(super) async fn pause_after_legacy_idle_publish(provider: &str) {
+        let rx = legacy_idle_pause_map().lock().unwrap().remove(provider);
+        if let Some(rx) = rx {
+            let _ = rx.await;
+        }
+    }
 
     fn test_session_with_stdin() -> (Arc<PiRpcSession>, mpsc::UnboundedReceiver<String>) {
         let (events_tx, _events_rx) = mpsc::unbounded_channel();
@@ -1877,6 +1925,190 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn multithreaded_legacy_agent_end_retires_background_before_waking_dispatcher() {
+        for emit_unsolicited in [false, true] {
+            let provider_name = format!("pi-mt-idle-race-{emit_unsolicited}");
+            let bg_started = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let release_bg = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let prompt_seen = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let finish_req = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let script = r#"
+import json, socket, sys, threading
+
+model = {'id': 'opus', 'provider': 'ai-router'}
+
+def emit(x):
+    print(json.dumps(x), flush=True)
+
+def run_bg():
+    emit({'type': 'agent_start'})
+    emit({'type': 'message_update', 'assistantMessageEvent': {'type': 'text_delta', 'delta': 'BG_RUN'}})
+    s = socket.create_connection(('127.0.0.1', BG_START_PORT))
+    s.close()
+    s2 = socket.create_connection(('127.0.0.1', RELEASE_BG_PORT))
+    s2.recv(1)
+    s2.close()
+    emit({'type': 'agent_end', 'messages': [{'role': 'assistant', 'stopReason': 'stop'}]})
+
+def finish_requested():
+    s = socket.create_connection(('127.0.0.1', FINISH_REQ_PORT))
+    s.recv(1)
+    s.close()
+    emit({'type': 'agent_end', 'messages': [{'role': 'assistant', 'stopReason': 'stop'}]})
+
+for line in sys.stdin:
+    m = json.loads(line)
+    cmd = m['type']
+    if cmd == 'get_state':
+        emit({'type': 'response', 'id': m['id'], 'command': cmd, 'success': True,
+              'data': {'model': model, 'sessionId': 'mt-race', 'thinkingLevel': 'medium'}})
+        threading.Thread(target=run_bg, daemon=True).start()
+    elif cmd == 'prompt':
+        assert 'streamingBehavior' not in m, f"legacy prompt must wait for idle: {m}"
+        s = socket.create_connection(('127.0.0.1', PROMPT_SEEN_PORT))
+        s.close()
+        emit({'type': 'response', 'id': m['id'], 'command': cmd, 'success': True, 'data': {}})
+        emit({'type': 'agent_start'})
+        emit({'type': 'message_update', 'assistantMessageEvent': {'type': 'text_delta', 'delta': 'REQ_OPEN'}})
+        threading.Thread(target=finish_requested, daemon=True).start()
+    else:
+        emit({'type': 'response', 'id': m['id'], 'command': cmd, 'success': True, 'data': {}})
+"#
+            .replace("BG_START_PORT", &bg_started.local_addr().unwrap().port().to_string())
+            .replace(
+                "RELEASE_BG_PORT",
+                &release_bg.local_addr().unwrap().port().to_string(),
+            )
+            .replace(
+                "PROMPT_SEEN_PORT",
+                &prompt_seen.local_addr().unwrap().port().to_string(),
+            )
+            .replace(
+                "FINISH_REQ_PORT",
+                &finish_req.local_addr().unwrap().port().to_string(),
+            );
+
+            let cfg = ProviderConfig {
+                enabled: Some(true),
+                driver: loomd_core::DriverKind::PiRpc,
+                command: vec!["python3".into(), "-u".into(), "-c".into(), script],
+                env: Default::default(),
+                model: None,
+                description: None,
+            };
+            let mut opts = SessionStartOptions::new(
+                provider_name.clone(),
+                PathBuf::from("/tmp"),
+                ApprovalMode::Yolo,
+                None,
+                None,
+            );
+            opts.emit_unsolicited_events = emit_unsolicited;
+
+            let (session, mut events_rx) =
+                PiRpcDriver::default().start_session(&cfg, opts).await.unwrap();
+
+            // Wait for legacy background run to become active and pause before ending.
+            let (_bg_conn, _) =
+                tokio::time::timeout(std::time::Duration::from_secs(5), bg_started.accept())
+                    .await
+                    .unwrap()
+                    .unwrap();
+            let (release_bg_conn, _) =
+                tokio::time::timeout(std::time::Duration::from_secs(5), release_bg.accept())
+                    .await
+                    .unwrap()
+                    .unwrap();
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+
+            // Pause the reader immediately after `set_run_active(false)` so the waiting
+            // dispatcher on another worker thread is guaranteed to wake, install Pending,
+            // and enqueue `prompt` before the reader resumes.
+            let (unpause_reader_tx, unpause_reader_rx) = oneshot::channel::<()>();
+            legacy_idle_pause_map()
+                .lock()
+                .unwrap()
+                .insert(provider_name.clone(), unpause_reader_rx);
+
+            let reg = session.prompt_epoch();
+            let dispatch_fut = Arc::clone(&session)
+                .start_registered_prompt("user-req".to_owned(), reg);
+            let dispatch_task = tokio::spawn(dispatch_fut);
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+
+            // Release the background run so its `agent_end` publishes idle and pauses the reader.
+            drop(release_bg_conn);
+
+            // Confirm the awakened dispatcher installed Pending and wrote `prompt` to Pi
+            // while the reader was paused at the post-idle-publish boundary.
+            let (_prompt_conn, _) =
+                tokio::time::timeout(std::time::Duration::from_secs(5), prompt_seen.accept())
+                    .await
+                    .unwrap()
+                    .unwrap();
+            let (finish_req_conn, _) =
+                tokio::time::timeout(std::time::Duration::from_secs(5), finish_req.accept())
+                    .await
+                    .unwrap()
+                    .unwrap();
+
+            // Resume the reader to process the prompt response and REQ_OPEN output.
+            let _ = unpause_reader_tx.send(());
+
+            let dispatch = tokio::time::timeout(std::time::Duration::from_secs(5), dispatch_task)
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            assert_eq!(dispatch, PromptDispatch::Sent);
+
+            // Confirm REQ_OPEN arrives and NO TurnCompleted is emitted while the requested
+            // run is still open.
+            let mut saw_req_open = false;
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+            while !saw_req_open {
+                let evt = tokio::time::timeout_at(deadline, events_rx.recv())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                match evt {
+                    RuntimeEvent::TextDelta { ref text } if text.contains("REQ_OPEN") => {
+                        saw_req_open = true;
+                    }
+                    RuntimeEvent::TurnCompleted { .. } => {
+                        panic!("premature TurnCompleted before requested run finished (emit_unsolicited={emit_unsolicited})");
+                    }
+                    _ => {}
+                }
+            }
+
+            let premature =
+                tokio::time::timeout(std::time::Duration::from_millis(100), events_rx.recv()).await;
+            assert!(
+                premature.is_err(),
+                "requested run must remain open until its own agent_end: {premature:?}"
+            );
+
+            // Release the requested run's agent_end and verify completion arrives now.
+            drop(finish_req_conn);
+            let done = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                loop {
+                    if let Some(RuntimeEvent::TurnCompleted { stop_reason, .. }) =
+                        events_rx.recv().await
+                    {
+                        break stop_reason;
+                    }
+                }
+            })
+            .await
+            .unwrap();
+            assert_eq!(done, StopReason::EndTurn);
+
+            let _ = session.close().await;
         }
     }
 }
