@@ -244,3 +244,83 @@ printf '%s\n' '{"type":"result","is_error":false}'
     assert!(handoff.contains("<loomd_handoff"), "missing handoff header: {handoff}");
     assert!(handoff.contains("NEBULA-9"), "missing prior transcript: {handoff}");
 }
+
+#[test]
+fn cli_headless_pi_denies_pre_response_confirmation_without_deadlocking() {
+    let project = Project::new();
+    let store_path = project.0.join("sessions.db");
+    let conf = project.0.join("conf.toml");
+    let script = project.0.join("pi_pre_ui.py");
+    fs::write(
+        &script,
+        r#"
+import json, sys
+
+pending_prompt = None
+saw_confirm_deny = False
+saw_select_cancel = False
+
+def emit(x):
+    print(json.dumps(x), flush=True)
+
+for line in sys.stdin:
+    m = json.loads(line)
+    cmd = m['type']
+    if cmd == 'get_state':
+        emit({'type': 'response', 'id': m['id'], 'command': cmd, 'success': True,
+              'data': {'model': {'id': 'opus', 'provider': 'ai-router'}, 'sessionId': 'cli-pre-ui', 'thinkingLevel': 'medium'}})
+    elif cmd == 'prompt':
+        pending_prompt = m['id']
+        emit({'type': 'extension_ui_request', 'id': 'cli-confirm', 'method': 'confirm', 'title': 'Run hook?'})
+    elif cmd == 'extension_ui_response':
+        if m['id'] == 'cli-confirm':
+            assert m.get('confirmed') is False, m
+            saw_confirm_deny = True
+            emit({'type': 'extension_ui_request', 'id': 'cli-select', 'method': 'select', 'title': 'Pick one', 'options': ['a', 'b']})
+        elif m['id'] == 'cli-select':
+            assert m.get('cancelled') is True, m
+            saw_select_cancel = True
+            assert saw_confirm_deny and saw_select_cancel
+            emit({'type': 'response', 'id': pending_prompt, 'command': 'prompt', 'success': True, 'data': {'disposition': 'started'}})
+            emit({'type': 'agent_start'})
+            emit({'type': 'message_update', 'assistantMessageEvent': {'type': 'text_delta', 'delta': 'CLI_PRE_UI_OK'}})
+            emit({'type': 'agent_end', 'messages': [{'role': 'assistant', 'stopReason': 'stop'}], 'willRetry': False})
+            emit({'type': 'agent_settled', 'aborted': False})
+            pending_prompt = None
+    else:
+        emit({'type': 'response', 'id': m['id'], 'command': cmd, 'success': True, 'data': {}})
+"#,
+    )
+    .unwrap();
+    let cfg_text = format!(
+        "[defaults]\nprovider = 'pi'\nstore = '{}'\n[pi_compat]\nenabled = false\n\
+         [providers.pi]\ndriver = 'pi-rpc'\ncommand = ['python3', '-u', '{}']\n",
+        store_path.display(),
+        script.display()
+    );
+    fs::write(&conf, cfg_text).unwrap();
+
+    let out = Command::new(env!("CARGO_BIN_EXE_loomd"))
+        .current_dir(&project.0)
+        .args([
+            "--config",
+            "conf.toml",
+            "run",
+            "--provider",
+            "pi",
+            "-p",
+            "trigger-pre-ui",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&out.stdout).contains("CLI_PRE_UI_OK"),
+        "stdout: {}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+}

@@ -17,8 +17,15 @@ use tokio::sync::{Mutex, RwLock, mpsc, oneshot, watch};
 
 use crate::process::{shutdown_child, spawn_line_process};
 
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum PiRpcKind {
+    Other,
+    Prompt,
+    GetState,
+}
+
 struct PendingPiRpc {
-    is_prompt: bool,
+    kind: PiRpcKind,
     reply: oneshot::Sender<std::result::Result<Value, String>>,
 }
 
@@ -29,6 +36,7 @@ struct PreResponseCompletion {
     error_message: Option<String>,
     usage: Option<UsageStats>,
     already_emitted: bool,
+    from_settled: bool,
 }
 
 enum PromptPhase {
@@ -36,7 +44,15 @@ enum PromptPhase {
     Pending {
         had_active_run: bool,
         saw_agent_start: bool,
+        /// Events observed while a prior run was active before acceptance resolved.
+        /// Flushed if the prompt was accepted with `disposition == "queued"`, dropped otherwise.
+        queued_buffered_events: Vec<RuntimeEvent>,
+        /// Settlement observed while `had_active_run` was still true. If the prompt is
+        /// accepted with `disposition == "queued"`, this settlement spans the queued prompt too.
+        prior_run_settled: Option<PreResponseCompletion>,
+        /// Events observed after Pi was idle (or after `saw_agent_start`) before the prompt response.
         buffered_events: Vec<RuntimeEvent>,
+        /// Completion observed for the newly started prompt before its response arrived.
         completed_before_response: Option<PreResponseCompletion>,
     },
     Active,
@@ -54,12 +70,16 @@ fn emit_or_buffer(
     } else if let PromptPhase::Pending {
         had_active_run,
         saw_agent_start,
+        queued_buffered_events,
         buffered_events,
         ..
     } = &mut *phase
-        && (!*had_active_run || *saw_agent_start)
     {
-        buffered_events.push(evt);
+        if !*had_active_run || *saw_agent_start {
+            buffered_events.push(evt);
+        } else {
+            queued_buffered_events.push(evt);
+        }
     }
 }
 
@@ -115,7 +135,11 @@ pub struct PiRpcSession {
 
 impl PiRpcSession {
     async fn rpc_command(&self, mut cmd: Value) -> Result<Value> {
-        let is_prompt = cmd.get("type").and_then(Value::as_str) == Some("prompt");
+        let kind = match cmd.get("type").and_then(Value::as_str) {
+            Some("prompt") => PiRpcKind::Prompt,
+            Some("get_state") => PiRpcKind::GetState,
+            _ => PiRpcKind::Other,
+        };
         let id = format!("pi-{}", self.next_id.fetch_add(1, Ordering::Relaxed));
         if let Some(obj) = cmd.as_object_mut() {
             obj.insert("id".to_owned(), Value::String(id.clone()));
@@ -129,13 +153,7 @@ impl PiRpcSession {
                 provider: self.provider_name.clone(),
                 detail: "stdout closed".into(),
             })?
-            .insert(
-                id,
-                PendingPiRpc {
-                    is_prompt,
-                    reply: tx,
-                },
-            );
+            .insert(id, PendingPiRpc { kind, reply: tx });
 
         self.stdin_tx
             .send(cmd.to_string())
@@ -154,7 +172,7 @@ impl PiRpcSession {
         })
     }
 
-    async fn is_provider_busy(&self) -> bool {
+    async fn query_provider_busy(&self) -> bool {
         let Ok(state) = self.rpc_command(json!({ "type": "get_state" })).await else {
             return false;
         };
@@ -256,7 +274,8 @@ impl ProviderDriver for PiRpcDriver {
 
             let record_completion = |stop_reason: StopReason,
                                      error_message: Option<String>,
-                                     usage: Option<UsageStats>| {
+                                     usage: Option<UsageStats>,
+                                     from_settled: bool| {
                 let mut phase = reader_prompt_phase.lock().unwrap();
                 match &mut *phase {
                     PromptPhase::Active => {
@@ -277,12 +296,13 @@ impl ProviderDriver for PiRpcDriver {
                     PromptPhase::Pending {
                         had_active_run,
                         saw_agent_start,
+                        prior_run_settled,
                         completed_before_response,
                         ..
                     } => {
                         if *had_active_run && !*saw_agent_start {
-                            // This completion closes the prior unsolicited run, not the
-                            // newly requested prompt.
+                            // Closes the prior active run; if our prompt is later accepted as
+                            // `disposition == "queued"`, this settlement spans our prompt too.
                             *had_active_run = false;
                             if emit_unsolicited {
                                 if stop_reason == StopReason::Error
@@ -294,8 +314,25 @@ impl ProviderDriver for PiRpcDriver {
                                     });
                                 }
                                 let _ = reader_events.send(RuntimeEvent::TurnCompleted {
+                                    stop_reason: stop_reason.clone(),
+                                    usage: usage.clone(),
+                                });
+                                if from_settled {
+                                    *prior_run_settled = Some(PreResponseCompletion {
+                                        stop_reason,
+                                        error_message: None,
+                                        usage: None,
+                                        already_emitted: true,
+                                        from_settled: true,
+                                    });
+                                }
+                            } else if from_settled {
+                                *prior_run_settled = Some(PreResponseCompletion {
                                     stop_reason,
+                                    error_message,
                                     usage,
+                                    already_emitted: false,
+                                    from_settled: true,
                                 });
                             }
                         } else if emit_unsolicited {
@@ -316,6 +353,7 @@ impl ProviderDriver for PiRpcDriver {
                                 error_message: None,
                                 usage: None,
                                 already_emitted: true,
+                                from_settled,
                             });
                         } else {
                             *completed_before_response = Some(PreResponseCompletion {
@@ -323,6 +361,7 @@ impl ProviderDriver for PiRpcDriver {
                                 error_message,
                                 usage,
                                 already_emitted: false,
+                                from_settled,
                             });
                         }
                     }
@@ -342,6 +381,23 @@ impl ProviderDriver for PiRpcDriver {
                             });
                         }
                     }
+                }
+            };
+
+            let emit_completion = |done: PreResponseCompletion| {
+                if !done.already_emitted {
+                    if done.stop_reason == StopReason::Error
+                        && let Some(message) = done.error_message
+                    {
+                        let _ = reader_events.send(RuntimeEvent::Error {
+                            message,
+                            fatal: false,
+                        });
+                    }
+                    let _ = reader_events.send(RuntimeEvent::TurnCompleted {
+                        stop_reason: done.stop_reason,
+                        usage: done.usage,
+                    });
                 }
             };
 
@@ -368,86 +424,102 @@ impl ProviderDriver for PiRpcDriver {
                                 msg.get("success").and_then(Value::as_bool).unwrap_or(false);
                             if success {
                                 let data = msg.get("data").cloned().unwrap_or(Value::Null);
-                                if pending.is_prompt {
-                                    let disposition =
-                                        data.get("disposition").and_then(Value::as_str);
-                                    if disposition.is_some() {
-                                        uses_agent_settled = true;
-                                        reader_uses_agent_settled
-                                            .store(true, Ordering::Release);
+                                match pending.kind {
+                                    PiRpcKind::GetState => {
+                                        if data.get("isStreaming").and_then(Value::as_bool)
+                                            == Some(true)
+                                            || data.get("isCompacting").and_then(Value::as_bool)
+                                                == Some(true)
+                                        {
+                                            set_run_active(true);
+                                        }
                                     }
-                                    let prev = std::mem::replace(
-                                        &mut *reader_prompt_phase.lock().unwrap(),
-                                        PromptPhase::Idle,
-                                    );
-                                    let (buffered, completed) = match prev {
-                                        PromptPhase::Pending {
-                                            buffered_events,
-                                            completed_before_response,
-                                            ..
-                                        } => (buffered_events, completed_before_response),
-                                        _ => (Vec::new(), None),
-                                    };
-                                    for evt in buffered {
-                                        let _ = reader_events.send(evt);
-                                    }
-                                    if disposition == Some("handled") {
-                                        if let Some(done) = completed {
-                                            if !done.already_emitted {
-                                                if done.stop_reason == StopReason::Error
-                                                    && let Some(message) = done.error_message
-                                                {
-                                                    let _ = reader_events.send(
-                                                        RuntimeEvent::Error {
-                                                            message,
-                                                            fatal: false,
-                                                        },
-                                                    );
-                                                }
+                                    PiRpcKind::Prompt => {
+                                        let disposition =
+                                            data.get("disposition").and_then(Value::as_str);
+                                        if disposition.is_some() {
+                                            uses_agent_settled = true;
+                                            reader_uses_agent_settled
+                                                .store(true, Ordering::Release);
+                                        }
+                                        let prev = std::mem::replace(
+                                            &mut *reader_prompt_phase.lock().unwrap(),
+                                            PromptPhase::Idle,
+                                        );
+                                        let (
+                                            queued_buffered,
+                                            prior_settled,
+                                            buffered,
+                                            completed,
+                                        ) = match prev {
+                                            PromptPhase::Pending {
+                                                queued_buffered_events,
+                                                prior_run_settled,
+                                                buffered_events,
+                                                completed_before_response,
+                                                ..
+                                            } => (
+                                                queued_buffered_events,
+                                                prior_run_settled,
+                                                buffered_events,
+                                                completed_before_response,
+                                            ),
+                                            _ => (Vec::new(), None, Vec::new(), None),
+                                        };
+                                        if disposition == Some("queued") {
+                                            for evt in queued_buffered {
+                                                let _ = reader_events.send(evt);
+                                            }
+                                        }
+                                        for evt in buffered {
+                                            let _ = reader_events.send(evt);
+                                        }
+                                        let effective_done = if disposition == Some("queued") {
+                                            completed.or(prior_settled)
+                                        } else {
+                                            completed
+                                        };
+                                        if disposition == Some("handled") {
+                                            if let Some(done) = effective_done {
+                                                emit_completion(done);
+                                            } else {
                                                 let _ = reader_events.send(
                                                     RuntimeEvent::TurnCompleted {
-                                                        stop_reason: done.stop_reason,
-                                                        usage: done.usage,
+                                                        stop_reason: StopReason::EndTurn,
+                                                        usage: None,
                                                     },
                                                 );
                                             }
-                                        } else {
-                                            let _ = reader_events.send(
-                                                RuntimeEvent::TurnCompleted {
-                                                    stop_reason: StopReason::EndTurn,
-                                                    usage: None,
-                                                },
-                                            );
-                                        }
-                                    } else if let Some(done) = completed {
-                                        if !done.already_emitted {
-                                            if done.stop_reason == StopReason::Error
-                                                && let Some(message) = done.error_message
-                                            {
-                                                let _ = reader_events.send(RuntimeEvent::Error {
-                                                    message,
-                                                    fatal: false,
-                                                });
+                                        } else if let Some(done) = effective_done {
+                                            if !uses_agent_settled || done.from_settled {
+                                                emit_completion(done);
+                                            } else {
+                                                // Provisional legacy `agent_end` arrived before
+                                                // this response established `agent_settled` support.
+                                                // Keep the turn active until `agent_settled`.
+                                                pending_stop_reason = Some(done.stop_reason);
+                                                pending_error_message = done.error_message;
+                                                last_usage = done.usage;
+                                                emitted_for_last_agent_end = done.already_emitted;
+                                                set_run_active(true);
+                                                *reader_prompt_phase.lock().unwrap() =
+                                                    PromptPhase::Active;
                                             }
-                                            let _ = reader_events.send(
-                                                RuntimeEvent::TurnCompleted {
-                                                    stop_reason: done.stop_reason,
-                                                    usage: done.usage,
-                                                },
-                                            );
+                                        } else {
+                                            set_run_active(true);
+                                            *reader_prompt_phase.lock().unwrap() =
+                                                PromptPhase::Active;
+                                            emitted_for_last_agent_end = false;
+                                            pending_stop_reason = None;
+                                            pending_error_message = None;
+                                            last_usage = None;
                                         }
-                                    } else {
-                                        set_run_active(true);
-                                        *reader_prompt_phase.lock().unwrap() = PromptPhase::Active;
-                                        emitted_for_last_agent_end = false;
-                                        pending_stop_reason = None;
-                                        pending_error_message = None;
-                                        last_usage = None;
                                     }
+                                    PiRpcKind::Other => {}
                                 }
                                 let _ = pending.reply.send(Ok(data));
                             } else {
-                                if pending.is_prompt {
+                                if pending.kind == PiRpcKind::Prompt {
                                     let mut phase = reader_prompt_phase.lock().unwrap();
                                     if matches!(*phase, PromptPhase::Pending { .. }) {
                                         *phase = PromptPhase::Idle;
@@ -665,7 +737,7 @@ impl ProviderDriver for PiRpcDriver {
                             set_run_active(false);
                             emitted_for_last_agent_end = true;
                             let usage = last_usage.take();
-                            record_completion(stop_reason, error_message, usage);
+                            record_completion(stop_reason, error_message, usage, false);
                         }
                     }
                     "agent_settled" => {
@@ -684,7 +756,21 @@ impl ProviderDriver for PiRpcDriver {
                         let error_message = pending_error_message.take();
                         let usage = last_usage.take();
                         if !emitted_for_last_agent_end {
-                            record_completion(stop_reason, error_message, usage);
+                            record_completion(stop_reason, error_message, usage, true);
+                        } else {
+                            let mut phase = reader_prompt_phase.lock().unwrap();
+                            if let PromptPhase::Pending {
+                                completed_before_response: Some(done),
+                                ..
+                            } = &mut *phase
+                                && !done.from_settled
+                            {
+                                done.from_settled = true;
+                                if aborted {
+                                    done.stop_reason = StopReason::Cancelled;
+                                    done.error_message = None;
+                                }
+                            }
                         }
                         emitted_for_last_agent_end = false;
                     }
@@ -771,12 +857,6 @@ impl ProviderDriver for PiRpcDriver {
                 .and_then(Value::as_str)
             {
                 *session.session_id.write().await = Some(sid.to_owned());
-            }
-            if state.get("isStreaming").and_then(Value::as_bool) == Some(true)
-                || state.get("isCompacting").and_then(Value::as_bool) == Some(true)
-            {
-                session.run_active.store(true, Ordering::Release);
-                let _ = session.run_state_tx.send_replace(true);
             }
         }
 
@@ -882,6 +962,8 @@ impl DriverSession for PiRpcSession {
             *self.prompt_phase.lock().unwrap() = PromptPhase::Pending {
                 had_active_run,
                 saw_agent_start: false,
+                queued_buffered_events: Vec::new(),
+                prior_run_settled: None,
                 buffered_events: Vec::new(),
                 completed_before_response: None,
             };
@@ -898,9 +980,10 @@ impl DriverSession for PiRpcSession {
                     if self.run_active.load(Ordering::Acquire) {
                         continue;
                     }
-                    if self.is_provider_busy().await {
-                        self.run_active.store(true, Ordering::Release);
-                        let _ = self.run_state_tx.send_replace(true);
+                    // `get_state` applies `isStreaming`/`isCompacting` inside the stdout
+                    // reader in exact stream order, so a newer `agent_end`/`agent_settled`
+                    // cannot be overwritten by a stale busy snapshot.
+                    if self.query_provider_busy().await {
                         continue;
                     }
                     force_follow_up = true;

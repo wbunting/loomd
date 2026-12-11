@@ -489,7 +489,40 @@ async fn run_headless(
         &target_provider,
         model.as_deref(),
     )?;
-    driver.send_prompt(&effective_prompt).await?;
+    let mut pre_events = std::collections::VecDeque::new();
+    {
+        let send_fut = driver.send_prompt(&effective_prompt);
+        tokio::pin!(send_fut);
+        let mut rx_open = true;
+        loop {
+            tokio::select! {
+                biased;
+                res = &mut send_fut => {
+                    res?;
+                    break;
+                }
+                maybe_evt = events_rx.recv(), if rx_open => match maybe_evt {
+                    Some(RuntimeEvent::ApprovalRequested(req)) => {
+                        let decision = match approval {
+                            ApprovalMode::Yolo => ApprovalDecision::AllowOnce { option_id: None },
+                            _ => ApprovalDecision::Deny {
+                                option_id: None,
+                                reason: Some("headless non-interactive run without --yolo".to_owned()),
+                            },
+                        };
+                        let _ = driver.respond_approval(&req.request_id, decision).await;
+                    }
+                    Some(RuntimeEvent::UiDialogRequested(dlg)) => {
+                        let _ = driver
+                            .respond_ui_dialog(&dlg.request_id, UiDialogResponse::Cancelled)
+                            .await;
+                    }
+                    Some(evt) => pre_events.push_back(evt),
+                    None => rx_open = false,
+                }
+            }
+        }
+    }
 
     let mut full_text = String::new();
     let mut thinking_text = String::new();
@@ -501,7 +534,10 @@ async fn run_headless(
 
     let mut stdout = std::io::stdout();
 
-    while let Some(event) = events_rx.recv().await {
+    while let Some(event) = match pre_events.pop_front() {
+        Some(evt) => Some(evt),
+        None => events_rx.recv().await,
+    } {
         if matches!(args.format, OutputFormat::StreamJson) {
             writeln!(stdout, "{}", serde_json::to_string(&event)?)?;
             stdout.flush()?;

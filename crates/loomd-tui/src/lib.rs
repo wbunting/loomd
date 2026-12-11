@@ -83,6 +83,7 @@ struct ActiveRuntime {
     thinking_levels_rx: Option<oneshot::Receiver<Vec<ThinkingLevel>>>,
     bash_rx: Option<oneshot::Receiver<BashRunResult>>,
     bash_abort_tx: Option<oneshot::Sender<()>>,
+    prompt_rx: Option<oneshot::Receiver<Result<()>>>,
     pending_handoff: Option<String>,
     assistant_buf: String,
     herdr: HerdrReporter,
@@ -609,6 +610,7 @@ pub async fn run_tui(
         thinking_levels_rx,
         bash_rx: None,
         bash_abort_tx: None,
+        prompt_rx: None,
         pending_handoff: if resumed_existing && initial_provider == "auto" {
             Some(store.build_handoff_context(&session_record.id, 16_000)?)
         } else {
@@ -753,6 +755,17 @@ async fn tui_event_loop(
                     && !levels.is_empty()
                 {
                     state.available_thinking_levels = levels;
+                }
+            }
+            prompt_res = async {
+                match runtime.prompt_rx.as_mut() {
+                    Some(rx) => rx.await.ok(),
+                    None => std::future::pending().await,
+                }
+            } => {
+                runtime.prompt_rx = None;
+                if let Some(Err(err)) = prompt_res {
+                    handle_prompt_send_error(&err, session_id, state, runtime);
                 }
             }
             bash_res = async {
@@ -2384,16 +2397,38 @@ async fn submit_prompt_text(
         b.notify_event("agent_start", serde_json::json!({})).await;
     }
 
-    if let Err(err) = runtime.driver.send_prompt(&effective).await {
-        state.streaming = false;
-        let err_msg = format!("Failed to send prompt: {err}");
-        runtime.herdr.report_state(
-            HerdrAgentState::Blocked,
-            Some(session_id),
-            Some(&format_error_message(&err_msg)),
-        );
-        state.push_notice(err_msg, NoticeLevel::Error);
+    let (tx, mut rx) = oneshot::channel();
+    let driver = Arc::clone(&runtime.driver);
+    tokio::spawn(async move {
+        let _ = tx.send(driver.send_prompt(&effective).await);
+    });
+    tokio::task::yield_now().await;
+    match rx.try_recv() {
+        Ok(Ok(())) => {}
+        Ok(Err(err)) => {
+            handle_prompt_send_error(&err, session_id, state, runtime);
+        }
+        Err(oneshot::error::TryRecvError::Empty) => {
+            runtime.prompt_rx = Some(rx);
+        }
+        Err(oneshot::error::TryRecvError::Closed) => {}
     }
+}
+
+fn handle_prompt_send_error(
+    err: &loomd_core::CoreError,
+    session_id: &str,
+    state: &mut AppState,
+    runtime: &mut ActiveRuntime,
+) {
+    state.streaming = false;
+    let err_msg = format!("Failed to send prompt: {err}");
+    runtime.herdr.report_state(
+        HerdrAgentState::Blocked,
+        Some(session_id),
+        Some(&format_error_message(&err_msg)),
+    );
+    state.push_notice(err_msg, NoticeLevel::Error);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2738,6 +2773,7 @@ async fn handle_slash_command(
                 state.models_loaded = false;
                 runtime.models_rx = Some(spawn_model_prefetch(Arc::clone(&new_driver)));
                 runtime.thinking_levels_rx = Some(spawn_thinking_prefetch(Arc::clone(&new_driver)));
+                runtime.prompt_rx = None;
                 runtime.driver = new_driver;
                 runtime.events_rx = new_rx;
                 runtime.bridge = new_bridge;
@@ -3131,6 +3167,7 @@ async fn switch_provider(
     state.below_widgets.clear();
     runtime.models_rx = Some(spawn_model_prefetch(Arc::clone(&new_driver)));
     runtime.thinking_levels_rx = Some(spawn_thinking_prefetch(Arc::clone(&new_driver)));
+    runtime.prompt_rx = None;
     runtime.driver = new_driver;
     runtime.events_rx = new_rx;
     runtime.bridge = new_bridge;
@@ -3435,6 +3472,7 @@ mod herdr_tui_tests {
             thinking_levels_rx: None,
             bash_rx: None,
             bash_abort_tx: None,
+            prompt_rx: None,
             pending_handoff: None,
             assistant_buf: String::new(),
             herdr: HerdrReporter::from_config(HerdrConfig::new(&sock_path, "w1:p9")),
@@ -3583,6 +3621,7 @@ mod herdr_tui_tests {
             thinking_levels_rx: None,
             bash_rx: None,
             bash_abort_tx: None,
+            prompt_rx: None,
             pending_handoff: None,
             assistant_buf: String::new(),
             herdr: HerdrReporter::from_config(HerdrConfig::new(&sock_path, "w1:p2")),
@@ -3828,6 +3867,7 @@ mod pi_fidelity_tests {
             thinking_levels_rx: None,
             bash_rx: None,
             bash_abort_tx: None,
+            prompt_rx: None,
             pending_handoff: None,
             assistant_buf: String::new(),
             herdr: HerdrReporter::noop(),
@@ -4126,6 +4166,7 @@ mod pi_fidelity_tests {
             thinking_levels_rx: None,
             bash_rx: None,
             bash_abort_tx: None,
+            prompt_rx: None,
             pending_handoff: None,
             assistant_buf: String::new(),
             herdr: HerdrReporter::noop(),
@@ -4500,6 +4541,7 @@ mod pi_fidelity_tests {
             thinking_levels_rx: None,
             bash_rx: None,
             bash_abort_tx: None,
+            prompt_rx: None,
             pending_handoff: None,
             assistant_buf: String::new(),
             herdr: HerdrReporter::noop(),
@@ -4818,6 +4860,7 @@ for line in sys.stdin:
             bridge_rx,
             provider_commands: Vec::new(),
             bash_abort_tx: None,
+            prompt_rx: None,
             herdr: HerdrReporter::noop(),
             turn_blocked_by_error: false,
             catalog: CatalogDiscovery::default(),

@@ -581,7 +581,26 @@ async fn run_turn(
         // Match only the standalone vendor banner at the end of the stream,
         // never arbitrary assistant prose mentioning quota.
         let mut text_tail = String::new();
-        let failure = match driver.send_prompt(&body).await {
+        let mut pre_events = std::collections::VecDeque::new();
+        let send_result = {
+            let send_fut = driver.send_prompt(&body);
+            tokio::pin!(send_fut);
+            let mut events_open = true;
+            loop {
+                tokio::select! {
+                    biased;
+                    res = &mut send_fut => break res,
+                    maybe_evt = events.recv(), if events_open => match maybe_evt {
+                        Some(evt @ (RuntimeEvent::ApprovalRequested(_) | RuntimeEvent::UiDialogRequested(_))) => {
+                            let _ = chain.tx.send(evt);
+                        }
+                        Some(evt) => pre_events.push_back(evt),
+                        None => events_open = false,
+                    }
+                }
+            }
+        };
+        let failure = match send_result {
             Err(e)
                 if matches!(e, CoreError::ProcessExited { .. }) || unavailable(&e.to_string()) =>
             {
@@ -589,7 +608,11 @@ async fn run_turn(
             }
             Err(e) => return Err(e),
             Ok(()) => loop {
-                let Some(event) = events.recv().await else {
+                let next_event = match pre_events.pop_front() {
+                    Some(evt) => Some(evt),
+                    None => events.recv().await,
+                };
+                let Some(event) = next_event else {
                     break "provider closed its event stream".into();
                 };
                 match &event {
