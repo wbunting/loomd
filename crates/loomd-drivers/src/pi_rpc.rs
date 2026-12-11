@@ -121,7 +121,8 @@ struct PendingDispatchGuard {
 }
 
 impl PendingDispatchGuard {
-    fn new(counter: Arc<AtomicUsize>) -> Self {
+    fn new(prompt_phase: &std::sync::Mutex<PromptPhase>, counter: Arc<AtomicUsize>) -> Self {
+        let _phase = prompt_phase.lock().unwrap();
         counter.fetch_add(1, Ordering::AcqRel);
         Self { counter }
     }
@@ -528,6 +529,8 @@ impl ProviderDriver for PiRpcDriver {
                         if emit_unsolicited
                             && reader_pending_dispatches.load(Ordering::Acquire) == 0
                         {
+                            #[cfg(test)]
+                            tests::pause_before_idle_completion_publish(&reader_provider);
                             if stop_reason == StopReason::Error
                                 && let Some(message) = error_message
                             {
@@ -1127,7 +1130,8 @@ impl DriverSession for PiRpcSession {
         prompt: String,
         registration: Option<watch::Receiver<u64>>,
     ) -> Pin<Box<dyn Future<Output = Result<PromptDispatch>> + Send + 'static>> {
-        let guard = PendingDispatchGuard::new(Arc::clone(&self.pending_dispatches));
+        let guard =
+            PendingDispatchGuard::new(&self.prompt_phase, Arc::clone(&self.pending_dispatches));
         Box::pin(async move {
             self.dispatch_registered_with_guard(&prompt, registration, guard)
                 .await
@@ -1139,7 +1143,8 @@ impl DriverSession for PiRpcSession {
         prompt: &str,
         registration: Option<watch::Receiver<u64>>,
     ) -> Result<PromptDispatch> {
-        let guard = PendingDispatchGuard::new(Arc::clone(&self.pending_dispatches));
+        let guard =
+            PendingDispatchGuard::new(&self.prompt_phase, Arc::clone(&self.pending_dispatches));
         self.dispatch_registered_with_guard(prompt, registration, guard)
             .await
     }
@@ -1800,6 +1805,25 @@ mod tests {
         }
     }
 
+    type IdlePublishHook = (std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>);
+
+    fn idle_completion_publish_hook_map() -> &'static std::sync::Mutex<HashMap<String, IdlePublishHook>>
+    {
+        static MAP: OnceLock<std::sync::Mutex<HashMap<String, IdlePublishHook>>> = OnceLock::new();
+        MAP.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+    }
+
+    pub(super) fn pause_before_idle_completion_publish(provider: &str) {
+        let hook = idle_completion_publish_hook_map()
+            .lock()
+            .unwrap()
+            .remove(provider);
+        if let Some((entered_tx, release_rx)) = hook {
+            let _ = entered_tx.send(());
+            let _ = release_rx.recv();
+        }
+    }
+
     fn test_session_with_stdin() -> (Arc<PiRpcSession>, mpsc::UnboundedReceiver<String>) {
         let (events_tx, _events_rx) = mpsc::unbounded_channel();
         let (stdin_tx, stdin_rx) = mpsc::unbounded_channel();
@@ -2110,5 +2134,207 @@ for line in sys.stdin:
 
             let _ = session.close().await;
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn multithreaded_sync_pending_registration_serializes_with_idle_completion_publish() {
+        let provider_name = "pi-mt-reg-publish-race".to_owned();
+        let bg_started = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let release_bg = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let finish_req = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let script = r#"
+import json, socket, sys, threading
+
+model = {'id': 'opus', 'provider': 'ai-router'}
+
+def emit(x):
+    print(json.dumps(x), flush=True)
+
+def run_bg():
+    emit({'type': 'agent_start'})
+    emit({'type': 'message_update', 'assistantMessageEvent': {'type': 'text_delta', 'delta': 'BG_RUN'}})
+    s = socket.create_connection(('127.0.0.1', BG_START_PORT))
+    s.close()
+    s2 = socket.create_connection(('127.0.0.1', RELEASE_BG_PORT))
+    s2.recv(1)
+    s2.close()
+    emit({'type': 'agent_end', 'messages': [{'role': 'assistant', 'stopReason': 'stop'}]})
+
+def finish_requested():
+    s = socket.create_connection(('127.0.0.1', FINISH_REQ_PORT))
+    s.recv(1)
+    s.close()
+    emit({'type': 'agent_end', 'messages': [{'role': 'assistant', 'stopReason': 'stop'}]})
+
+for line in sys.stdin:
+    m = json.loads(line)
+    cmd = m['type']
+    if cmd == 'get_state':
+        emit({'type': 'response', 'id': m['id'], 'command': cmd, 'success': True,
+              'data': {'model': model, 'sessionId': 'mt-reg-race', 'thinkingLevel': 'medium'}})
+        threading.Thread(target=run_bg, daemon=True).start()
+    elif cmd == 'prompt':
+        emit({'type': 'response', 'id': m['id'], 'command': cmd, 'success': True, 'data': {}})
+        emit({'type': 'agent_start'})
+        emit({'type': 'message_update', 'assistantMessageEvent': {'type': 'text_delta', 'delta': 'REQ_OPEN'}})
+        threading.Thread(target=finish_requested, daemon=True).start()
+    else:
+        emit({'type': 'response', 'id': m['id'], 'command': cmd, 'success': True, 'data': {}})
+"#
+        .replace(
+            "BG_START_PORT",
+            &bg_started.local_addr().unwrap().port().to_string(),
+        )
+        .replace(
+            "RELEASE_BG_PORT",
+            &release_bg.local_addr().unwrap().port().to_string(),
+        )
+        .replace(
+            "FINISH_REQ_PORT",
+            &finish_req.local_addr().unwrap().port().to_string(),
+        );
+
+        let cfg = ProviderConfig {
+            enabled: Some(true),
+            driver: loomd_core::DriverKind::PiRpc,
+            command: vec!["python3".into(), "-u".into(), "-c".into(), script],
+            env: Default::default(),
+            model: None,
+            description: None,
+        };
+        let mut opts = SessionStartOptions::new(
+            provider_name.clone(),
+            PathBuf::from("/tmp"),
+            ApprovalMode::Yolo,
+            None,
+            None,
+        );
+        opts.emit_unsolicited_events = true;
+
+        let (session, mut events_rx) =
+            PiRpcDriver::default().start_session(&cfg, opts).await.unwrap();
+
+        let (_bg_conn, _) =
+            tokio::time::timeout(std::time::Duration::from_secs(5), bg_started.accept())
+                .await
+                .unwrap()
+                .unwrap();
+        let (release_bg_conn, _) =
+            tokio::time::timeout(std::time::Duration::from_secs(5), release_bg.accept())
+                .await
+                .unwrap()
+                .unwrap();
+
+        // Arm the hook so the reader pauses after observing `pending_dispatches == 0`
+        // and immediately BEFORE sending the background `TurnCompleted`.
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        idle_completion_publish_hook_map()
+            .lock()
+            .unwrap()
+            .insert(provider_name.clone(), (entered_tx, release_rx));
+
+        // Let the background run finish; wait until the reader is paused at the exact boundary.
+        drop(release_bg_conn);
+        tokio::task::spawn_blocking(move || {
+            entered_rx
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .expect("reader did not pause before idle completion publish");
+        })
+        .await
+        .unwrap();
+
+        // Spawn the TUI's exact submit sequence on another worker thread while the reader
+        // is paused between its zero-counter check and `reader_events.send(TurnCompleted)`.
+        let submit_session = Arc::clone(&session);
+        let registered = Arc::new(AtomicBool::new(false));
+        let registered_flag = Arc::clone(&registered);
+        let submit_task = tokio::spawn(async move {
+            let reg = submit_session.prompt_epoch();
+            let fut = submit_session.start_registered_prompt("user-req".to_owned(), reg);
+            registered_flag.store(true, Ordering::Release);
+            let mut drained_bg_completion = false;
+            while let Ok(evt) = events_rx.try_recv() {
+                if matches!(evt, RuntimeEvent::TurnCompleted { .. }) {
+                    drained_bg_completion = true;
+                }
+            }
+            (fut, events_rx, drained_bg_completion)
+        });
+
+        // Synchronous registration must wait on `prompt_phase` until the reader finishes
+        // publishing the already-authorized background completion.
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        assert!(
+            !registered.load(Ordering::Acquire),
+            "start_registered_prompt must serialize with an in-flight idle completion publish"
+        );
+
+        // Release the reader to finish publishing the background completion and unlock.
+        let _ = release_tx.send(());
+
+        let (dispatch_fut, mut events_rx, drained_bg_completion) =
+            tokio::time::timeout(std::time::Duration::from_secs(5), submit_task)
+                .await
+                .unwrap()
+                .unwrap();
+        assert!(
+            drained_bg_completion,
+            "the authorized background TurnCompleted must be drained before streaming starts"
+        );
+
+        let dispatch_task = tokio::spawn(dispatch_fut);
+        let (finish_req_conn, _) =
+            tokio::time::timeout(std::time::Duration::from_secs(5), finish_req.accept())
+                .await
+                .unwrap()
+                .unwrap();
+        let dispatch = tokio::time::timeout(std::time::Duration::from_secs(5), dispatch_task)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(dispatch, PromptDispatch::Sent);
+
+        // Confirm REQ_OPEN arrives and NO stray TurnCompleted arrives while the requested run is open.
+        let mut saw_req_open = false;
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !saw_req_open {
+            let evt = tokio::time::timeout_at(deadline, events_rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            match evt {
+                RuntimeEvent::TextDelta { ref text } if text.contains("REQ_OPEN") => {
+                    saw_req_open = true;
+                }
+                RuntimeEvent::TurnCompleted { .. } => {
+                    panic!("stray background TurnCompleted arrived after submission");
+                }
+                _ => {}
+            }
+        }
+        let premature =
+            tokio::time::timeout(std::time::Duration::from_millis(100), events_rx.recv()).await;
+        assert!(
+            premature.is_err(),
+            "requested run must remain open until its own agent_end: {premature:?}"
+        );
+
+        drop(finish_req_conn);
+        let done = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                if let Some(RuntimeEvent::TurnCompleted { stop_reason, .. }) =
+                    events_rx.recv().await
+                {
+                    break stop_reason;
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(done, StopReason::EndTurn);
+
+        let _ = session.close().await;
     }
 }
