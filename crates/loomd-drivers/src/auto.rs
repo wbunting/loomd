@@ -387,6 +387,9 @@ impl DriverSession for AutoSession {
     async fn follow_up(&self, prompt: &str) -> Result<()> {
         self.child()?.follow_up(prompt).await
     }
+    async fn clear_queued_messages(&self) -> Result<Vec<String>> {
+        self.child()?.clear_queued_messages().await
+    }
     async fn compact(&self, instructions: Option<&str>) -> Result<Option<String>> {
         self.child()?.compact(instructions).await
     }

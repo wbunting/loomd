@@ -264,6 +264,12 @@ pub trait DriverSession: Send + Sync + 'static {
         })
     }
 
+    /// Clear provider-managed queued steering/follow-up messages and return them
+    /// so an interactive frontend can restore them to the editor.
+    async fn clear_queued_messages(&self) -> Result<Vec<String>> {
+        Ok(Vec::new())
+    }
+
     /// Compact conversation context with optional custom instructions.
     /// Returns an optional human-readable compaction summary.
     async fn compact(&self, _instructions: Option<&str>) -> Result<Option<String>> {

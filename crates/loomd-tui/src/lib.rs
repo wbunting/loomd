@@ -1406,8 +1406,13 @@ async fn handle_key_event(
             return Ok(false);
         }
         if state.streaming {
+            let native_cleared = runtime
+                .driver
+                .clear_queued_messages()
+                .await
+                .unwrap_or_default();
             let _ = runtime.driver.interrupt().await;
-            restore_queued_to_editor(state);
+            restore_queued_to_editor(state, native_cleared);
             state.set_notice("Aborting...");
             return Ok(false);
         }
@@ -1511,7 +1516,12 @@ async fn handle_key_event(
 
     // Alt+Up: Restore queued steering/follow-up messages back to editor!
     if alt && key.code == KeyCode::Up {
-        if restore_queued_to_editor(state) {
+        let native_cleared = runtime
+            .driver
+            .clear_queued_messages()
+            .await
+            .unwrap_or_default();
+        if restore_queued_to_editor(state, native_cleared) {
             state.refresh_autocomplete(cwd, store);
         }
         return Ok(false);
@@ -2241,12 +2251,21 @@ async fn queue_follow_up_message(msg: &str, state: &mut AppState, runtime: &Acti
     }
 }
 
-fn restore_queued_to_editor(state: &mut AppState) -> bool {
-    if state.queued_steering.is_empty() && state.queued_followups.is_empty() {
+fn restore_queued_to_editor(state: &mut AppState, mut native_cleared: Vec<String>) -> bool {
+    if native_cleared.is_empty()
+        && state.queued_steering.is_empty()
+        && state.queued_followups.is_empty()
+    {
         return false;
     }
     let mut restored = Vec::new();
-    restored.append(&mut state.queued_steering);
+    if native_cleared.is_empty() {
+        restored.append(&mut state.queued_steering);
+    } else {
+        // Provider-returned clear_queue is authoritative for native steering + follow-up items.
+        state.queued_steering.clear();
+        restored.append(&mut native_cleared);
+    }
     restored.append(&mut state.queued_followups);
     if !state.editor.is_empty() {
         restored.push(state.editor.text.clone());
@@ -4711,5 +4730,133 @@ mod pi_fidelity_tests {
         assert_eq!(items[0].value, "pi:ai-router/gpt-6.1-sol");
         assert!(items[0].is_active);
         assert!(items.iter().any(|i| i.value == "claude:opus"));
+    }
+
+    #[tokio::test]
+    async fn pi_native_followup_is_restored_to_editor_on_escape() {
+        let script = r#"
+import json, sys
+
+model = {'id': 'opus', 'provider': 'ai-router'}
+followups = []
+steering = []
+order = []
+
+def emit(x):
+    print(json.dumps(x), flush=True)
+
+for line in sys.stdin:
+    m = json.loads(line)
+    cmd = m['type']
+    if cmd == 'get_state':
+        emit({'type': 'response', 'id': m['id'], 'command': cmd, 'success': True,
+              'data': {'model': model, 'sessionId': 'tui-esc', 'thinkingLevel': 'medium'}})
+    elif cmd == 'follow_up':
+        followups.append(m['message'])
+        emit({'type': 'response', 'id': m['id'], 'command': cmd, 'success': True, 'data': {'disposition': 'queued'}})
+    elif cmd == 'clear_queue':
+        order.append('clear_queue')
+        data = {'steering': list(steering), 'followUp': list(followups)}
+        steering.clear()
+        followups.clear()
+        emit({'type': 'response', 'id': m['id'], 'command': cmd, 'success': True, 'data': data})
+    elif cmd == 'abort':
+        order.append('abort')
+        assert order == ['clear_queue', 'abort'], order
+        emit({'type': 'response', 'id': m['id'], 'command': cmd, 'success': True, 'data': {}})
+        emit({'type': 'agent_settled', 'aborted': True})
+    else:
+        emit({'type': 'response', 'id': m['id'], 'command': cmd, 'success': True, 'data': {}})
+"#;
+        let mut config = Config::default();
+        config.pi_compat.enabled = false;
+        config.providers.get_mut("pi").unwrap().command =
+            vec!["python3".into(), "-u".into(), "-c".into(), script.into()];
+        let factory: Arc<dyn DriverFactory> = Arc::new(loomd_drivers::DefaultDriverFactory::default());
+        let mut start_opts = SessionStartOptions::new(
+            "pi".to_owned(),
+            PathBuf::from("/tmp"),
+            ApprovalMode::Yolo,
+            None,
+            None,
+        );
+        start_opts.emit_unsolicited_events = true;
+        let pi_compat = PiCompatRegistry::load(&config.pi_compat, Path::new("/tmp"));
+        let StartedSession {
+            driver,
+            events: events_rx,
+            bridge,
+            bridge_events: bridge_rx,
+            kind,
+        } = start_selected(&config, &factory, &pi_compat, start_opts)
+            .await
+            .unwrap();
+        let store = SessionStore::open_in_memory().unwrap();
+        let rec = store
+            .create_session("test", "pi", Some("ai-router/opus"), "/tmp", None)
+            .unwrap();
+        let mut sid = rec.id.clone();
+        let mut state = AppState::with_cwd(
+            PathBuf::from("/tmp"),
+            "pi".to_owned(),
+            Some("ai-router/opus".to_owned()),
+            ApprovalMode::Yolo,
+            sid.clone(),
+        );
+        state.streaming = true;
+        let mut runtime = ActiveRuntime {
+            driver,
+            driver_kind: kind,
+            events_rx,
+            models_rx: None,
+            thinking_levels_rx: None,
+            bash_rx: None,
+            assistant_buf: String::new(),
+            pending_handoff: None,
+            pi_compat,
+            bridge,
+            bridge_rx,
+            provider_commands: Vec::new(),
+            bash_abort_tx: None,
+            herdr: HerdrReporter::noop(),
+            turn_blocked_by_error: false,
+            catalog: CatalogDiscovery::default(),
+        };
+
+        // Queue a follow-up natively via Alt+Enter while streaming.
+        state.editor.set_text("preserve my follow-up".to_owned());
+        handle_key_event(
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::ALT),
+            &config,
+            &factory,
+            &store,
+            Path::new("/tmp"),
+            &mut sid,
+            &mut state,
+            &mut runtime,
+        )
+        .await
+        .unwrap();
+        assert!(state.editor.is_empty());
+        assert!(
+            state.queued_followups.is_empty(),
+            "native follow_up should not duplicate locally"
+        );
+
+        // Press Escape to abort streaming: Pi's clear_queue must return the follow-up into the editor.
+        handle_key_event(
+            KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+            &config,
+            &factory,
+            &store,
+            Path::new("/tmp"),
+            &mut sid,
+            &mut state,
+            &mut runtime,
+        )
+        .await
+        .unwrap();
+        assert_eq!(state.editor.text, "preserve my follow-up");
+        let _ = runtime.driver.close().await;
     }
 }

@@ -3734,3 +3734,250 @@ for line in sys.stdin:
     drop(w);
     server.await.unwrap().unwrap();
 }
+
+#[tokio::test]
+async fn pi_pre_response_confirmation_and_fast_settlement_do_not_drop_or_hang() {
+    let script = r#"
+import json, sys
+
+model = {'id': 'opus', 'provider': 'ai-router'}
+pending_prompt = None
+
+def emit(x):
+    print(json.dumps(x), flush=True)
+
+for line in sys.stdin:
+    m = json.loads(line)
+    cmd = m['type']
+    if cmd == 'get_state':
+        emit({'type': 'response', 'id': m['id'], 'command': cmd, 'success': True,
+              'data': {'model': model, 'sessionId': 'pi-pre-resp', 'thinkingLevel': 'medium'}})
+    elif cmd == 'get_available_models':
+        emit({'type': 'response', 'id': m['id'], 'command': cmd, 'success': True, 'data': {'models': [model]}})
+    elif cmd == 'get_available_thinking_levels':
+        emit({'type': 'response', 'id': m['id'], 'command': cmd, 'success': True, 'data': {'levels': ['medium']}})
+    elif cmd == 'prompt':
+        if m['message'] == 'fast-confirm':
+            # Emit an extension UI confirmation BEFORE sending the prompt response.
+            pending_prompt = m['id']
+            emit({'type': 'extension_ui_request', 'id': 'pre-confirm-1', 'method': 'confirm', 'title': 'Approve hook?'})
+        else:
+            emit({'type': 'response', 'id': m['id'], 'command': 'prompt', 'success': True, 'data': {'disposition': 'started'}})
+            emit({'type': 'agent_start'})
+            emit({'type': 'message_update', 'assistantMessageEvent': {'type': 'text_delta', 'delta': f"AFTER:{m['message']}"}})
+            emit({'type': 'agent_end', 'messages': [{'role': 'assistant', 'stopReason': 'stop'}], 'willRetry': False})
+            emit({'type': 'agent_settled', 'aborted': False})
+    elif cmd == 'extension_ui_response':
+        assert m['id'] == 'pre-confirm-1' and m.get('confirmed') is True, m
+        assert pending_prompt is not None
+        # Emit the entire fast turn AND agent_settled BEFORE acknowledging the prompt RPC.
+        emit({'type': 'agent_start'})
+        emit({'type': 'message_update', 'assistantMessageEvent': {'type': 'text_delta', 'delta': 'PRE_RESPONSE_OK'}})
+        emit({'type': 'agent_end', 'messages': [{'role': 'assistant', 'stopReason': 'stop'}], 'willRetry': False})
+        emit({'type': 'agent_settled', 'aborted': False})
+        emit({'type': 'response', 'id': pending_prompt, 'command': 'prompt', 'success': True, 'data': {'disposition': 'started'}})
+        pending_prompt = None
+    else:
+        emit({'type': 'response', 'id': m['id'], 'command': cmd, 'success': True, 'data': {}})
+"#;
+
+    let mut cfg = Config::default();
+    cfg.pi_compat.enabled = false;
+    cfg.providers.get_mut("pi").unwrap().command =
+        vec!["python3".into(), "-u".into(), "-c".into(), script.into()];
+    let (mut w, sr) = tokio::io::duplex(65536);
+    let (sw, r) = tokio::io::duplex(65536);
+    let mut lines = BufReader::new(r).lines();
+    let server = tokio::spawn(serve_io(
+        sr,
+        sw,
+        cfg,
+        Arc::new(loomd_drivers::DefaultDriverFactory::default()),
+        AcpServerOptions {
+            pinned_provider: Some("pi".into()),
+            default_model: None,
+            approval: ApprovalMode::Ask,
+            cwd: std::env::temp_dir(),
+            ephemeral: true,
+        },
+    ));
+
+    send_json(&mut w, &json!({"id": 1, "method": "session/new", "params": {}})).await;
+    let sid = read_json(&mut lines).await["result"]["sessionId"].clone();
+
+    // Prompt 1 triggers a pre-response confirmation AND completes before the prompt RPC response.
+    send_json(
+        &mut w,
+        &json!({"id": 2, "method": "session/prompt", "params": {"sessionId": sid, "prompt": "fast-confirm"}}),
+    )
+    .await;
+    let mut saw_permission = false;
+    let mut turn1_text = String::new();
+    loop {
+        let msg = tokio::time::timeout(std::time::Duration::from_secs(5), read_json(&mut lines))
+            .await
+            .unwrap();
+        if msg["method"] == "session/request_permission" {
+            saw_permission = true;
+            send_json(
+                &mut w,
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": msg["id"],
+                    "result": { "outcome": { "outcome": "selected", "optionId": "allow" } }
+                }),
+            )
+            .await;
+            continue;
+        }
+        if msg["method"] == "session/update"
+            && msg["params"]["update"]["sessionUpdate"] == "agent_message_chunk"
+        {
+            turn1_text.push_str(msg["params"]["update"]["content"]["text"].as_str().unwrap_or(""));
+        }
+        if msg["id"] == 2 {
+            assert_eq!(msg["result"]["stopReason"], "end_turn");
+            break;
+        }
+    }
+    assert!(saw_permission, "pre-response confirmation must be forwarded to client");
+    assert_eq!(turn1_text, "PRE_RESPONSE_OK");
+
+    // Prompt 2 immediately after confirms the session did not stay stuck in Active/Pending.
+    send_json(
+        &mut w,
+        &json!({"id": 3, "method": "session/prompt", "params": {"sessionId": sid, "prompt": "follow"}}),
+    )
+    .await;
+    let mut turn2_text = String::new();
+    loop {
+        let msg = tokio::time::timeout(std::time::Duration::from_secs(5), read_json(&mut lines))
+            .await
+            .unwrap();
+        if msg["method"] == "session/update"
+            && msg["params"]["update"]["sessionUpdate"] == "agent_message_chunk"
+        {
+            turn2_text.push_str(msg["params"]["update"]["content"]["text"].as_str().unwrap_or(""));
+        }
+        if msg["id"] == 3 {
+            assert_eq!(msg["result"]["stopReason"], "end_turn");
+            break;
+        }
+    }
+    assert_eq!(turn2_text, "AFTER:follow");
+
+    drop(w);
+    server.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn pi_legacy_busy_first_run_waits_for_background_agent_end_before_prompt() {
+    let bg_started = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let script = r#"
+import json, socket, sys, threading, time
+
+model = {'id': 'opus', 'provider': 'ai-router'}
+busy = False
+lock = threading.Lock()
+bg_port = PORT
+
+def emit(x):
+    print(json.dumps(x), flush=True)
+
+def run_legacy_bg():
+    global busy
+    time.sleep(0.03)
+    with lock:
+        busy = True
+        emit({'type': 'agent_start'})
+        emit({'type': 'message_update', 'assistantMessageEvent': {'type': 'text_delta', 'delta': 'LEGACY_BG'}})
+    s = socket.create_connection(('127.0.0.1', bg_port))
+    s.close()
+    time.sleep(0.1)
+    with lock:
+        emit({'type': 'agent_end', 'messages': [{'role': 'assistant', 'stopReason': 'stop'}]})
+        busy = False
+
+for line in sys.stdin:
+    m = json.loads(line)
+    cmd = m['type']
+    if cmd == 'get_state':
+        with lock:
+            is_streaming = busy
+        emit({'type': 'response', 'id': m['id'], 'command': cmd, 'success': True,
+              'data': {'model': model, 'sessionId': 'pi-legacy-busy', 'thinkingLevel': 'medium', 'isStreaming': is_streaming}})
+        threading.Thread(target=run_legacy_bg, daemon=True).start()
+    elif cmd == 'get_available_models':
+        emit({'type': 'response', 'id': m['id'], 'command': cmd, 'success': True, 'data': {'models': [model]}})
+    elif cmd == 'get_available_thinking_levels':
+        emit({'type': 'response', 'id': m['id'], 'command': cmd, 'success': True, 'data': {'levels': ['medium']}})
+    elif cmd == 'prompt':
+        with lock:
+            # Legacy Pi: no data.disposition, no agent_settled. Must NOT be dispatched while busy.
+            assert not busy, f"legacy prompt dispatched while background run was still active: {m}"
+            emit({'type': 'response', 'id': m['id'], 'command': 'prompt', 'success': True, 'data': {}})
+            emit({'type': 'agent_start'})
+            emit({'type': 'message_update', 'assistantMessageEvent': {'type': 'text_delta', 'delta': f"LEGACY_USER:{m['message']}"}})
+            emit({'type': 'agent_end', 'messages': [{'role': 'assistant', 'stopReason': 'stop'}]})
+    else:
+        emit({'type': 'response', 'id': m['id'], 'command': cmd, 'success': True, 'data': {}})
+"#
+    .replace("PORT", &bg_started.local_addr().unwrap().port().to_string());
+
+    let mut cfg = Config::default();
+    cfg.pi_compat.enabled = false;
+    cfg.providers.get_mut("pi").unwrap().command =
+        vec!["python3".into(), "-u".into(), "-c".into(), script];
+    let (mut w, sr) = tokio::io::duplex(65536);
+    let (sw, r) = tokio::io::duplex(65536);
+    let mut lines = BufReader::new(r).lines();
+    let server = tokio::spawn(serve_io(
+        sr,
+        sw,
+        cfg,
+        Arc::new(loomd_drivers::DefaultDriverFactory::default()),
+        AcpServerOptions {
+            pinned_provider: Some("pi".into()),
+            default_model: None,
+            approval: ApprovalMode::Yolo,
+            cwd: std::env::temp_dir(),
+            ephemeral: true,
+        },
+    ));
+
+    send_json(&mut w, &json!({"id": 1, "method": "session/new", "params": {}})).await;
+    let sid = read_json(&mut lines).await["result"]["sessionId"].clone();
+
+    // Wait for the legacy background run to start before submitting the first user prompt.
+    let (_conn, _) = tokio::time::timeout(std::time::Duration::from_secs(5), bg_started.accept())
+        .await
+        .unwrap()
+        .unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+
+    send_json(
+        &mut w,
+        &json!({"id": 2, "method": "session/prompt", "params": {"sessionId": sid, "prompt": "hello-legacy"}}),
+    )
+    .await;
+    let mut text = String::new();
+    loop {
+        let msg = tokio::time::timeout(std::time::Duration::from_secs(5), read_json(&mut lines))
+            .await
+            .unwrap();
+        if msg["method"] == "session/update"
+            && msg["params"]["update"]["sessionUpdate"] == "agent_message_chunk"
+        {
+            text.push_str(msg["params"]["update"]["content"]["text"].as_str().unwrap_or(""));
+        }
+        if msg["id"] == 2 {
+            assert!(msg.get("error").is_none(), "unexpected error: {msg}");
+            assert_eq!(msg["result"]["stopReason"], "end_turn");
+            break;
+        }
+    }
+    assert_eq!(text, "LEGACY_USER:hello-legacy");
+
+    drop(w);
+    server.await.unwrap().unwrap();
+}

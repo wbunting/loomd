@@ -1343,10 +1343,33 @@ impl ServerState {
             stopped();
             return;
         }
-        match driver
-            .dispatch_registered(&effective_prompt, registration)
-            .await
-        {
+        let mut rx = events_rx.lock().await;
+        let mut pre_events = std::collections::VecDeque::new();
+        let dispatch_result = {
+            let dispatch_fut = driver.dispatch_registered(&effective_prompt, registration);
+            tokio::pin!(dispatch_fut);
+            let mut rx_open = true;
+            loop {
+                tokio::select! {
+                    biased;
+                    res = &mut dispatch_fut => break res,
+                    maybe_evt = rx.recv(), if rx_open => match maybe_evt {
+                        Some(RuntimeEvent::ApprovalRequested(req)) => {
+                            let decision = self.forward_permission_to_client(sid, &req).await;
+                            let _ = driver.respond_approval(&req.request_id, decision).await;
+                        }
+                        Some(RuntimeEvent::UiDialogRequested(dlg)) => {
+                            let _ = driver
+                                .respond_ui_dialog(&dlg.request_id, UiDialogResponse::Cancelled)
+                                .await;
+                        }
+                        Some(evt) => pre_events.push_back(evt),
+                        None => rx_open = false,
+                    }
+                }
+            }
+        };
+        match dispatch_result {
             Ok(loomd_core::driver::PromptDispatch::Sent) => {
                 let mut guard = sess_arc.lock().await;
                 if Arc::ptr_eq(&guard.driver, &driver) {
@@ -1373,9 +1396,11 @@ impl ServerState {
 
         let mut assistant_buf = String::new();
         let mut terminal = None;
-        let mut rx = events_rx.lock().await;
 
-        while let Some(event) = rx.recv().await {
+        while let Some(event) = match pre_events.pop_front() {
+            Some(evt) => Some(evt),
+            None => rx.recv().await,
+        } {
             match event {
                 RuntimeEvent::SessionStarted {
                     native_session_id,
