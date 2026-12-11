@@ -3352,7 +3352,7 @@ model = {'id': 'opus', 'provider': 'ai-router'}
 busy = False
 queued = []
 lock = threading.Lock()
-race_once = True
+race_messages = {'race-prompt', 'race-modern'}
 bg_port = PORT
 
 def emit(x):
@@ -3397,8 +3397,8 @@ for line in sys.stdin:
     elif cmd == 'prompt':
         with lock:
             # First prompt simulates a race where Pi became busy before agent_start reached loomd.
-            if race_once and 'streamingBehavior' not in m:
-                race_once = False
+            if m['message'] in race_messages and 'streamingBehavior' not in m:
+                race_messages.remove(m['message'])
                 emit({
                     'type': 'response',
                     'id': m['id'],
@@ -3424,14 +3424,15 @@ for line in sys.stdin:
             busy = True
             res['data'] = {'disposition': 'started'}
             emit(res)
-        if m['message'] == 'race-prompt':
+        if m['message'] in ('race-prompt', 'race-modern'):
             with lock:
                 emit({'type': 'agent_start'})
                 emit({'type': 'message_update', 'assistantMessageEvent': {'type': 'text_delta', 'delta': f"RETRIED:{m.get('streamingBehavior')}"}})
                 emit({'type': 'agent_end', 'messages': [{'role': 'assistant', 'stopReason': 'stop'}], 'willRetry': False})
                 emit({'type': 'agent_settled', 'aborted': False})
                 busy = False
-            threading.Thread(target=start_background_run, daemon=True).start()
+            if m['message'] == 'race-prompt':
+                threading.Thread(target=start_background_run, daemon=True).start()
     else:
         res['data'] = {}
         emit(res)
@@ -3462,7 +3463,8 @@ for line in sys.stdin:
     send_json(&mut w, &json!({"id": 1, "method": "session/new", "params": {}})).await;
     let sid = read_json(&mut lines).await["result"]["sessionId"].clone();
 
-    // Prompt 1 hits the same-tick race error and must retry with streamingBehavior="followUp".
+    // Prompt 1 hits the same-tick race error before settlement support is confirmed;
+    // `get_state` shows Pi is already idle, so it retries a plain prompt without queueing.
     send_json(
         &mut w,
         &json!({"id": 2, "method": "session/prompt", "params": {"sessionId": sid, "prompt": "race-prompt"}}),
@@ -3481,7 +3483,7 @@ for line in sys.stdin:
             break;
         }
     }
-    assert_eq!(text1, "RETRIED:followUp");
+    assert_eq!(text1, "RETRIED:None");
 
     // Wait for the background run to start (still active when Prompt 2 arrives).
     let (_conn, _) = tokio::time::timeout(std::time::Duration::from_secs(5), bg_started.accept())
@@ -3512,6 +3514,29 @@ for line in sys.stdin:
         }
     }
     assert_eq!(text2, "FOLLOWUP:queued-user-prompt");
+
+    // Prompt 3 hits a same-tick busy race after settlement support is confirmed;
+    // it must immediately retry with streamingBehavior="followUp".
+    send_json(
+        &mut w,
+        &json!({"id": 4, "method": "session/prompt", "params": {"sessionId": sid, "prompt": "race-modern"}}),
+    )
+    .await;
+    let mut text3 = String::new();
+    loop {
+        let msg = read_json(&mut lines).await;
+        if msg["method"] == "session/update"
+            && msg["params"]["update"]["sessionUpdate"] == "agent_message_chunk"
+        {
+            text3.push_str(msg["params"]["update"]["content"]["text"].as_str().unwrap_or(""));
+        }
+        if msg["id"] == 4 {
+            assert!(msg.get("error").is_none(), "unexpected error: {msg}");
+            assert_eq!(msg["result"]["stopReason"], "end_turn");
+            break;
+        }
+    }
+    assert_eq!(text3, "RETRIED:followUp");
 
     drop(w);
     server.await.unwrap().unwrap();
@@ -4428,6 +4453,117 @@ for line in sys.stdin:
         }
     }
     assert_eq!(text, "AFTER_STALE_STATE");
+
+    drop(w);
+    server.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn pi_legacy_background_start_racing_idle_decision_waits_instead_of_queueing() {
+    let script = r#"
+import json, sys, threading, time
+
+model = {'id': 'opus', 'provider': 'ai-router'}
+busy = False
+raced = False
+lock = threading.Lock()
+
+def emit(x):
+    print(json.dumps(x), flush=True)
+
+def finish_racing_bg():
+    global busy
+    time.sleep(0.08)
+    with lock:
+        emit({'type': 'agent_end', 'messages': [{'role': 'assistant', 'stopReason': 'stop'}]})
+        busy = False
+
+for line in sys.stdin:
+    m = json.loads(line)
+    cmd = m['type']
+    if cmd == 'get_state':
+        with lock:
+            is_streaming = busy
+        emit({'type': 'response', 'id': m['id'], 'command': cmd, 'success': True,
+              'data': {'model': model, 'sessionId': 'pi-legacy-race', 'thinkingLevel': 'medium', 'isStreaming': is_streaming}})
+    elif cmd == 'get_available_models':
+        emit({'type': 'response', 'id': m['id'], 'command': cmd, 'success': True, 'data': {'models': [model]}})
+    elif cmd == 'get_available_thinking_levels':
+        emit({'type': 'response', 'id': m['id'], 'command': cmd, 'success': True, 'data': {'levels': ['medium']}})
+    elif cmd == 'prompt':
+        with lock:
+            if not raced:
+                # Background run starts right as the plain prompt arrives on an unconfirmed session.
+                raced = True
+                busy = True
+                assert 'streamingBehavior' not in m, f"unconfirmed session must not proactively queue: {m}"
+                emit({'type': 'agent_start'})
+                emit({'type': 'message_update', 'assistantMessageEvent': {'type': 'text_delta', 'delta': 'BG_RACE'}})
+                emit({
+                    'type': 'response',
+                    'id': m['id'],
+                    'command': 'prompt',
+                    'success': False,
+                    'error': "Agent is already processing. Specify streamingBehavior ('steer' or 'followUp') to queue the message."
+                })
+                threading.Thread(target=finish_racing_bg, daemon=True).start()
+                continue
+            assert not busy, f"legacy prompt must wait for idle rather than queueing onto busy run: {m}"
+            assert 'streamingBehavior' not in m, f"idle legacy dispatch should send plain prompt: {m}"
+            emit({'type': 'response', 'id': m['id'], 'command': 'prompt', 'success': True, 'data': {}})
+            emit({'type': 'agent_start'})
+            emit({'type': 'message_update', 'assistantMessageEvent': {'type': 'text_delta', 'delta': 'USER_AFTER_BG_RACE'}})
+            emit({'type': 'agent_end', 'messages': [{'role': 'assistant', 'stopReason': 'stop'}]})
+    else:
+        emit({'type': 'response', 'id': m['id'], 'command': cmd, 'success': True, 'data': {}})
+"#;
+
+    let mut cfg = Config::default();
+    cfg.pi_compat.enabled = false;
+    cfg.providers.get_mut("pi").unwrap().command =
+        vec!["python3".into(), "-u".into(), "-c".into(), script.into()];
+    let (mut w, sr) = tokio::io::duplex(65536);
+    let (sw, r) = tokio::io::duplex(65536);
+    let mut lines = BufReader::new(r).lines();
+    let server = tokio::spawn(serve_io(
+        sr,
+        sw,
+        cfg,
+        Arc::new(loomd_drivers::DefaultDriverFactory::default()),
+        AcpServerOptions {
+            pinned_provider: Some("pi".into()),
+            default_model: None,
+            approval: ApprovalMode::Yolo,
+            cwd: std::env::temp_dir(),
+            ephemeral: true,
+        },
+    ));
+
+    send_json(&mut w, &json!({"id": 1, "method": "session/new", "params": {}})).await;
+    let sid = read_json(&mut lines).await["result"]["sessionId"].clone();
+
+    send_json(
+        &mut w,
+        &json!({"id": 2, "method": "session/prompt", "params": {"sessionId": sid, "prompt": "race-legacy"}}),
+    )
+    .await;
+    let mut text = String::new();
+    loop {
+        let msg = tokio::time::timeout(std::time::Duration::from_secs(5), read_json(&mut lines))
+            .await
+            .unwrap();
+        if msg["method"] == "session/update"
+            && msg["params"]["update"]["sessionUpdate"] == "agent_message_chunk"
+        {
+            text.push_str(msg["params"]["update"]["content"]["text"].as_str().unwrap_or(""));
+        }
+        if msg["id"] == 2 {
+            assert!(msg.get("error").is_none(), "unexpected error: {msg}");
+            assert_eq!(msg["result"]["stopReason"], "end_turn");
+            break;
+        }
+    }
+    assert_eq!(text, "USER_AFTER_BG_RACE");
 
     drop(w);
     server.await.unwrap().unwrap();

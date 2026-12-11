@@ -133,6 +133,8 @@ pub trait DriverSession: Send + Sync + 'static {
     fn prompt_epoch(&self) -> Option<tokio::sync::watch::Receiver<u64>> {
         None
     }
+    /// Synchronously invalidate any registered prompt dispatch that has not yet been sent.
+    fn cancel_pending_prompt(&self) {}
     async fn dispatch_registered(
         &self,
         prompt: &str,

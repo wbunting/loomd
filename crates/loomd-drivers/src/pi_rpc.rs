@@ -335,27 +335,11 @@ impl ProviderDriver for PiRpcDriver {
                                     from_settled: true,
                                 });
                             }
-                        } else if emit_unsolicited {
-                            if stop_reason == StopReason::Error
-                                && let Some(message) = error_message
-                            {
-                                let _ = reader_events.send(RuntimeEvent::Error {
-                                    message,
-                                    fatal: false,
-                                });
-                            }
-                            let _ = reader_events.send(RuntimeEvent::TurnCompleted {
-                                stop_reason: stop_reason.clone(),
-                                usage: usage.clone(),
-                            });
-                            *completed_before_response = Some(PreResponseCompletion {
-                                stop_reason,
-                                error_message: None,
-                                usage: None,
-                                already_emitted: true,
-                                from_settled,
-                            });
                         } else {
+                            // Keep a pending requested prompt's completion private until its
+                            // response resolves whether `agent_settled` is required (even for
+                            // interactive sessions), so provisional `agent_end` cannot mark the
+                            // turn idle before settlement.
                             *completed_before_response = Some(PreResponseCompletion {
                                 stop_reason,
                                 error_message,
@@ -447,24 +431,27 @@ impl ProviderDriver for PiRpcDriver {
                                             PromptPhase::Idle,
                                         );
                                         let (
+                                            saw_agent_start,
                                             queued_buffered,
                                             prior_settled,
                                             buffered,
                                             completed,
                                         ) = match prev {
                                             PromptPhase::Pending {
+                                                saw_agent_start,
                                                 queued_buffered_events,
                                                 prior_run_settled,
                                                 buffered_events,
                                                 completed_before_response,
                                                 ..
                                             } => (
+                                                saw_agent_start,
                                                 queued_buffered_events,
                                                 prior_run_settled,
                                                 buffered_events,
                                                 completed_before_response,
                                             ),
-                                            _ => (Vec::new(), None, Vec::new(), None),
+                                            _ => (false, Vec::new(), None, Vec::new(), None),
                                         };
                                         if disposition == Some("queued") {
                                             for evt in queued_buffered {
@@ -510,9 +497,11 @@ impl ProviderDriver for PiRpcDriver {
                                             *reader_prompt_phase.lock().unwrap() =
                                                 PromptPhase::Active;
                                             emitted_for_last_agent_end = false;
-                                            pending_stop_reason = None;
-                                            pending_error_message = None;
-                                            last_usage = None;
+                                            if !saw_agent_start && disposition != Some("queued") {
+                                                pending_stop_reason = None;
+                                                pending_error_message = None;
+                                                last_usage = None;
+                                            }
                                         }
                                     }
                                     PiRpcKind::Other => {}
@@ -522,7 +511,15 @@ impl ProviderDriver for PiRpcDriver {
                                 if pending.kind == PiRpcKind::Prompt {
                                     let mut phase = reader_prompt_phase.lock().unwrap();
                                     if matches!(*phase, PromptPhase::Pending { .. }) {
-                                        *phase = PromptPhase::Idle;
+                                        let prev = std::mem::replace(&mut *phase, PromptPhase::Idle);
+                                        if emit_unsolicited
+                                            && let PromptPhase::Pending {
+                                                completed_before_response: Some(done),
+                                                ..
+                                            } = prev
+                                        {
+                                            emit_completion(done);
+                                        }
                                     }
                                 }
                                 let err = msg
@@ -899,6 +896,11 @@ impl DriverSession for PiRpcSession {
         Some(self.prompt_epoch.subscribe())
     }
 
+    fn cancel_pending_prompt(&self) {
+        self.prompt_epoch
+            .send_modify(|epoch| *epoch = epoch.wrapping_add(1));
+    }
+
     async fn send_prompt(&self, prompt: &str) -> Result<()> {
         let _ = self.dispatch_registered(prompt, None).await?;
         Ok(())
@@ -920,14 +922,15 @@ impl DriverSession for PiRpcSession {
                 return Ok(PromptDispatch::CancelledBeforeSend);
             }
 
-            // Without confirmed `agent_settled` support, queueing `followUp` onto a
-            // currently running background turn cannot distinguish the background
-            // run's `agent_end` from our queued prompt's completion. Wait until Pi is
-            // idle first, then dispatch cleanly.
-            if self.run_active.load(Ordering::Acquire)
-                && !self.uses_agent_settled.load(Ordering::Acquire)
-            {
-                let wait_idle = run_state_rx.wait_for(|active| !*active);
+            // Take a single snapshot of busy state and settlement support so an
+            // unconfirmed/legacy session never queues `followUp` onto a background run
+            // that started between separate atomic loads.
+            let active = self.run_active.load(Ordering::Acquire);
+            let settled_supported = self.uses_agent_settled.load(Ordering::Acquire);
+
+            if active && !settled_supported {
+                force_follow_up = false;
+                let wait_idle = run_state_rx.wait_for(|is_active| !*is_active);
                 if let Some(cancel) = registration.as_mut() {
                     tokio::select! {
                         biased;
@@ -950,7 +953,14 @@ impl DriverSession for PiRpcSession {
                 continue;
             }
 
-            let had_active_run = self.run_active.load(Ordering::Acquire);
+            if registration
+                .as_ref()
+                .is_some_and(|rx| rx.has_changed().unwrap_or(true))
+            {
+                return Ok(PromptDispatch::CancelledBeforeSend);
+            }
+
+            let had_active_run = active && settled_supported;
             let mut cmd = json!({
                 "type": "prompt",
                 "message": prompt
@@ -986,7 +996,9 @@ impl DriverSession for PiRpcSession {
                     if self.query_provider_busy().await {
                         continue;
                     }
-                    force_follow_up = true;
+                    if self.uses_agent_settled.load(Ordering::Acquire) {
+                        force_follow_up = true;
+                    }
                 }
                 Err(err) => {
                     let mut phase = self.prompt_phase.lock().unwrap();
