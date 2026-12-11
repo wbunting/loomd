@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use async_trait::async_trait;
 use loomd_core::{
@@ -16,8 +16,17 @@ use tokio::sync::{Mutex, RwLock, mpsc, oneshot};
 
 use crate::process::{shutdown_child, spawn_line_process};
 
-type PiPendingMap =
-    Arc<Mutex<Option<HashMap<String, oneshot::Sender<std::result::Result<Value, String>>>>>>;
+struct PendingPiRpc {
+    is_prompt: bool,
+    reply: oneshot::Sender<std::result::Result<Value, String>>,
+}
+
+type PiPendingMap = Arc<Mutex<Option<HashMap<String, PendingPiRpc>>>>;
+
+fn is_pi_already_processing_error(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    lower.contains("already processing") && lower.contains("streamingbehavior")
+}
 
 /// Native Pi Coding Agent JSONL RPC driver (`pi --mode rpc`).
 #[derive(Debug, Default)]
@@ -30,6 +39,8 @@ pub struct PiRpcSession {
     current_model: RwLock<Option<String>>,
     thinking_level: RwLock<Option<ThinkingLevel>>,
     context_window: Arc<RwLock<Option<u64>>>,
+    run_active: Arc<AtomicBool>,
+    uses_agent_settled: Arc<AtomicBool>,
     next_id: AtomicU64,
     stdin_tx: mpsc::UnboundedSender<String>,
     pending_rpc: PiPendingMap,
@@ -38,6 +49,7 @@ pub struct PiRpcSession {
 
 impl PiRpcSession {
     async fn rpc_command(&self, mut cmd: Value) -> Result<Value> {
+        let is_prompt = cmd.get("type").and_then(Value::as_str) == Some("prompt");
         let id = format!("pi-{}", self.next_id.fetch_add(1, Ordering::Relaxed));
         if let Some(obj) = cmd.as_object_mut() {
             obj.insert("id".to_owned(), Value::String(id.clone()));
@@ -51,7 +63,13 @@ impl PiRpcSession {
                 provider: self.provider_name.clone(),
                 detail: "stdout closed".into(),
             })?
-            .insert(id, tx);
+            .insert(
+                id,
+                PendingPiRpc {
+                    is_prompt,
+                    reply: tx,
+                },
+            );
 
         self.stdin_tx
             .send(cmd.to_string())
@@ -138,10 +156,20 @@ impl ProviderDriver for PiRpcDriver {
         let reader_provider = opts.provider_name.clone();
         let approval_mode = Arc::new(std::sync::RwLock::new(opts.approval));
         let reader_approval = Arc::clone(&approval_mode);
+        let emit_unsolicited = opts.emit_unsolicited_events;
+        let run_active = Arc::new(AtomicBool::new(false));
+        let reader_run_active = Arc::clone(&run_active);
+        let uses_agent_settled_flag = Arc::new(AtomicBool::new(false));
+        let reader_uses_agent_settled = Arc::clone(&uses_agent_settled_flag);
 
         tokio::spawn(async move {
             let mut lines = spawned.stdout.lines();
             let mut last_usage: Option<UsageStats> = None;
+            let mut uses_agent_settled = false;
+            let mut active_prompt = false;
+            let mut emitted_for_last_agent_end = false;
+            let mut pending_stop_reason: Option<StopReason> = None;
+            let mut pending_error_message: Option<String> = None;
 
             while let Ok(Some(line)) = lines.next_line().await {
                 let trimmed = line.trim();
@@ -152,11 +180,12 @@ impl ProviderDriver for PiRpcDriver {
                     continue;
                 };
                 let msg_type = msg.get("type").and_then(Value::as_str).unwrap_or_default();
+                let forward_turn_events = emit_unsolicited || active_prompt;
 
                 match msg_type {
                     "response" => {
                         if let Some(id) = msg.get("id").and_then(Value::as_str)
-                            && let Some(tx) = reader_rpc
+                            && let Some(pending) = reader_rpc
                                 .lock()
                                 .await
                                 .as_mut()
@@ -165,28 +194,87 @@ impl ProviderDriver for PiRpcDriver {
                             let success =
                                 msg.get("success").and_then(Value::as_bool).unwrap_or(false);
                             if success {
-                                let _ =
-                                    tx.send(Ok(msg.get("data").cloned().unwrap_or(Value::Null)));
+                                let data = msg.get("data").cloned().unwrap_or(Value::Null);
+                                if pending.is_prompt {
+                                    match data.get("disposition").and_then(Value::as_str) {
+                                        Some("handled") => {
+                                            uses_agent_settled = true;
+                                            reader_uses_agent_settled
+                                                .store(true, Ordering::Release);
+                                            let _ = reader_events.send(
+                                                RuntimeEvent::TurnCompleted {
+                                                    stop_reason: StopReason::EndTurn,
+                                                    usage: None,
+                                                },
+                                            );
+                                        }
+                                        Some(_) => {
+                                            uses_agent_settled = true;
+                                            reader_uses_agent_settled
+                                                .store(true, Ordering::Release);
+                                            reader_run_active.store(true, Ordering::Release);
+                                            active_prompt = true;
+                                            emitted_for_last_agent_end = false;
+                                            pending_stop_reason = None;
+                                            pending_error_message = None;
+                                            last_usage = None;
+                                        }
+                                        None => {
+                                            reader_run_active.store(true, Ordering::Release);
+                                            active_prompt = true;
+                                            emitted_for_last_agent_end = false;
+                                            pending_stop_reason = None;
+                                            pending_error_message = None;
+                                            last_usage = None;
+                                        }
+                                    }
+                                }
+                                let _ = pending.reply.send(Ok(data));
                             } else {
                                 let err = msg
                                     .get("error")
                                     .and_then(Value::as_str)
                                     .unwrap_or("pi RPC command failed")
                                     .to_owned();
-                                let _ = tx.send(Err(err));
+                                let _ = pending.reply.send(Err(err));
                             }
                         }
                     }
+                    "agent_start" => {
+                        reader_run_active.store(true, Ordering::Release);
+                        emitted_for_last_agent_end = false;
+                        pending_stop_reason = None;
+                        pending_error_message = None;
+                    }
+                    "compaction_start" => {
+                        reader_run_active.store(true, Ordering::Release);
+                    }
+                    "auto_retry_end" => match msg.get("success").and_then(Value::as_bool) {
+                        Some(true) => {
+                            pending_stop_reason = None;
+                            pending_error_message = None;
+                        }
+                        Some(false) => {
+                            if let Some(err) = msg.get("finalError").and_then(Value::as_str) {
+                                pending_stop_reason = Some(StopReason::Error);
+                                pending_error_message = Some(err.to_owned());
+                            }
+                        }
+                        None => {}
+                    },
                     "extension_ui_request" => {
                         handle_pi_extension_ui(
                             *reader_approval.read().unwrap(),
+                            forward_turn_events,
                             &msg,
                             &reader_stdin,
                             &reader_events,
                         );
                     }
                     "message_update" => {
-                        if let Some(evt) = msg.get("assistantMessageEvent") {
+                        if forward_turn_events
+                            && let Some(evt) = msg.get("assistantMessageEvent")
+                        {
                             let evt_type =
                                 evt.get("type").and_then(Value::as_str).unwrap_or_default();
                             match evt_type {
@@ -213,53 +301,60 @@ impl ProviderDriver for PiRpcDriver {
                         }
                     }
                     "tool_execution_start" => {
-                        let id = msg
-                            .get("toolCallId")
-                            .and_then(Value::as_str)
-                            .unwrap_or("tool")
-                            .to_owned();
-                        let title = msg
-                            .get("toolName")
-                            .and_then(Value::as_str)
-                            .unwrap_or("tool")
-                            .to_owned();
-                        let _ = reader_events.send(RuntimeEvent::ToolCall {
-                            id,
-                            title: title.clone(),
-                            kind: Some(title),
-                            status: ToolCallStatus::InProgress,
-                            input: msg.get("args").cloned(),
-                            output: None,
-                        });
+                        if forward_turn_events {
+                            let id = msg
+                                .get("toolCallId")
+                                .and_then(Value::as_str)
+                                .unwrap_or("tool")
+                                .to_owned();
+                            let title = msg
+                                .get("toolName")
+                                .and_then(Value::as_str)
+                                .unwrap_or("tool")
+                                .to_owned();
+                            let _ = reader_events.send(RuntimeEvent::ToolCall {
+                                id,
+                                title: title.clone(),
+                                kind: Some(title),
+                                status: ToolCallStatus::InProgress,
+                                input: msg.get("args").cloned(),
+                                output: None,
+                            });
+                        }
                     }
                     "tool_execution_end" => {
-                        let id = msg
-                            .get("toolCallId")
-                            .and_then(Value::as_str)
-                            .unwrap_or("tool")
-                            .to_owned();
-                        let title = msg
-                            .get("toolName")
-                            .and_then(Value::as_str)
-                            .unwrap_or("tool")
-                            .to_owned();
-                        let is_error = msg.get("isError").and_then(Value::as_bool).unwrap_or(false);
-                        let output = msg.get("result").and_then(extract_pi_tool_output);
-                        let _ = reader_events.send(RuntimeEvent::ToolCall {
-                            id,
-                            title: title.clone(),
-                            kind: Some(title),
-                            status: if is_error {
-                                ToolCallStatus::Failed
-                            } else {
-                                ToolCallStatus::Completed
-                            },
-                            input: None,
-                            output,
-                        });
+                        if forward_turn_events {
+                            let id = msg
+                                .get("toolCallId")
+                                .and_then(Value::as_str)
+                                .unwrap_or("tool")
+                                .to_owned();
+                            let title = msg
+                                .get("toolName")
+                                .and_then(Value::as_str)
+                                .unwrap_or("tool")
+                                .to_owned();
+                            let is_error =
+                                msg.get("isError").and_then(Value::as_bool).unwrap_or(false);
+                            let output = msg.get("result").and_then(extract_pi_tool_output);
+                            let _ = reader_events.send(RuntimeEvent::ToolCall {
+                                id,
+                                title: title.clone(),
+                                kind: Some(title),
+                                status: if is_error {
+                                    ToolCallStatus::Failed
+                                } else {
+                                    ToolCallStatus::Completed
+                                },
+                                input: None,
+                                output,
+                            });
+                        }
                     }
                     "turn_end" => {
-                        if let Some(u) = msg.pointer("/message/usage") {
+                        if forward_turn_events
+                            && let Some(u) = msg.pointer("/message/usage")
+                        {
                             let input_t = u.get("input").and_then(Value::as_u64);
                             let output_t = u.get("output").and_then(Value::as_u64);
                             let cache_read = u.get("cacheRead").and_then(Value::as_u64);
@@ -294,7 +389,7 @@ impl ProviderDriver for PiRpcDriver {
                                     m.get("role").and_then(Value::as_str) == Some("assistant")
                                 })
                             });
-                        let stop_reason = match last
+                        let (stop_reason, error_message) = match last
                             .and_then(|m| m.get("stopReason"))
                             .and_then(Value::as_str)
                         {
@@ -302,20 +397,70 @@ impl ProviderDriver for PiRpcDriver {
                                 let message = last
                                     .and_then(|m| m.get("errorMessage"))
                                     .and_then(Value::as_str)
-                                    .unwrap_or("Pi returned an error");
+                                    .unwrap_or("Pi returned an error")
+                                    .to_owned();
+                                (StopReason::Error, Some(message))
+                            }
+                            Some("aborted") => (StopReason::Cancelled, None),
+                            _ => (StopReason::EndTurn, None),
+                        };
+                        let will_retry = msg
+                            .get("willRetry")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false);
+                        if will_retry || uses_agent_settled {
+                            pending_stop_reason = Some(stop_reason);
+                            pending_error_message = error_message;
+                        } else {
+                            reader_run_active.store(false, Ordering::Release);
+                            emitted_for_last_agent_end = true;
+                            let usage = last_usage.take();
+                            if forward_turn_events {
+                                if let Some(message) = error_message {
+                                    let _ = reader_events.send(RuntimeEvent::Error {
+                                        message,
+                                        fatal: false,
+                                    });
+                                }
+                                let _ = reader_events.send(RuntimeEvent::TurnCompleted {
+                                    stop_reason,
+                                    usage,
+                                });
+                            }
+                            active_prompt = false;
+                        }
+                    }
+                    "agent_settled" => {
+                        uses_agent_settled = true;
+                        reader_uses_agent_settled.store(true, Ordering::Release);
+                        reader_run_active.store(false, Ordering::Release);
+                        let aborted = msg
+                            .get("aborted")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false);
+                        let stop_reason = if aborted {
+                            StopReason::Cancelled
+                        } else {
+                            pending_stop_reason.take().unwrap_or(StopReason::EndTurn)
+                        };
+                        let error_message = pending_error_message.take();
+                        let usage = last_usage.take();
+                        if !emitted_for_last_agent_end && forward_turn_events {
+                            if stop_reason == StopReason::Error
+                                && let Some(message) = error_message
+                            {
                                 let _ = reader_events.send(RuntimeEvent::Error {
-                                    message: message.into(),
+                                    message,
                                     fatal: false,
                                 });
-                                StopReason::Error
                             }
-                            Some("aborted") => StopReason::Cancelled,
-                            _ => StopReason::EndTurn,
-                        };
-                        let _ = reader_events.send(RuntimeEvent::TurnCompleted {
-                            stop_reason,
-                            usage: last_usage.take(),
-                        });
+                            let _ = reader_events.send(RuntimeEvent::TurnCompleted {
+                                stop_reason,
+                                usage,
+                            });
+                        }
+                        emitted_for_last_agent_end = false;
+                        active_prompt = false;
                     }
                     _ => {
                         tracing::trace!(provider = %reader_provider, %msg_type, "pi event");
@@ -334,6 +479,8 @@ impl ProviderDriver for PiRpcDriver {
             current_model: RwLock::new(opts.model.clone()),
             thinking_level: RwLock::new(opts.thinking_level),
             context_window,
+            run_active,
+            uses_agent_settled: uses_agent_settled_flag,
             next_id: AtomicU64::new(1),
             stdin_tx: spawned.stdin_tx,
             pending_rpc,
@@ -393,6 +540,11 @@ impl ProviderDriver for PiRpcDriver {
             {
                 *session.session_id.write().await = Some(sid.to_owned());
             }
+            if state.get("isStreaming").and_then(Value::as_bool) == Some(true)
+                || state.get("isCompacting").and_then(Value::as_bool) == Some(true)
+            {
+                session.run_active.store(true, Ordering::Release);
+            }
         }
 
         let _ = events_tx.send(RuntimeEvent::SessionStarted {
@@ -431,16 +583,42 @@ impl DriverSession for PiRpcSession {
     }
 
     async fn send_prompt(&self, prompt: &str) -> Result<()> {
-        let _ = self
-            .rpc_command(json!({
-                "type": "prompt",
-                "message": prompt
-            }))
-            .await?;
-        Ok(())
+        let mut cmd = json!({
+            "type": "prompt",
+            "message": prompt
+        });
+        if self.run_active.load(Ordering::Acquire) {
+            cmd["streamingBehavior"] = Value::String("followUp".to_owned());
+        }
+        match self.rpc_command(cmd).await {
+            Ok(_) => Ok(()),
+            Err(CoreError::Protocol { ref message, .. })
+                if is_pi_already_processing_error(message) =>
+            {
+                let _ = self
+                    .rpc_command(json!({
+                        "type": "prompt",
+                        "message": prompt,
+                        "streamingBehavior": "followUp"
+                    }))
+                    .await?;
+                Ok(())
+            }
+            Err(err) => Err(err),
+        }
     }
 
     async fn interrupt(&self) -> Result<()> {
+        if self.uses_agent_settled.load(Ordering::Acquire) {
+            let clear_id = format!("pi-{}", self.next_id.fetch_add(1, Ordering::Relaxed));
+            let _ = self.stdin_tx.send(
+                json!({
+                    "id": clear_id,
+                    "type": "clear_queue"
+                })
+                .to_string(),
+            );
+        }
         let _ = self.rpc_command(json!({ "type": "abort" })).await;
         Ok(())
     }
@@ -798,6 +976,7 @@ fn extract_pi_tool_output(val: &Value) -> Option<String> {
 
 fn handle_pi_extension_ui(
     approval_mode: ApprovalMode,
+    forward_turn_events: bool,
     msg: &Value,
     stdin_tx: &mpsc::UnboundedSender<String>,
     events_tx: &mpsc::UnboundedSender<RuntimeEvent>,
@@ -833,6 +1012,17 @@ fn handle_pi_extension_ui(
                 );
             }
             ApprovalMode::Ask | ApprovalMode::AutoEdit => {
+                if !forward_turn_events {
+                    let _ = stdin_tx.send(
+                        json!({
+                            "type": "extension_ui_response",
+                            "id": id,
+                            "cancelled": true
+                        })
+                        .to_string(),
+                    );
+                    return;
+                }
                 let title = msg
                     .get("title")
                     .and_then(Value::as_str)
@@ -863,6 +1053,16 @@ fn handle_pi_extension_ui(
                 }));
             }
         },
+        "select" | "input" | "editor" if !forward_turn_events => {
+            let _ = stdin_tx.send(
+                json!({
+                    "type": "extension_ui_response",
+                    "id": id,
+                    "cancelled": true
+                })
+                .to_string(),
+            );
+        }
         "select" => {
             let title = msg
                 .get("title")
@@ -929,6 +1129,8 @@ fn handle_pi_extension_ui(
                 prefill,
             }));
         }
+        "notify" | "setStatus" | "setWidget" | "setTitle" | "set_editor_text"
+            if !forward_turn_events => {}
         "notify" => {
             let level = msg
                 .get("notifyType")

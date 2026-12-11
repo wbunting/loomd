@@ -131,6 +131,7 @@ impl Chain {
             opts.resume_native_id = None;
             opts.require_model = true;
             opts.pin_model = opts.model.is_some();
+            opts.emit_unsolicited_events = false;
             opts.effort.clone_from(&entry.effort);
             if let Some(level) = entry
                 .effort

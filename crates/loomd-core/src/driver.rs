@@ -62,6 +62,10 @@ pub struct SessionStartOptions {
     pub extra_pi_prompts: Vec<PathBuf>,
     /// Extra extension paths configured solely in `loomd` (forwarded to `pi --extension`).
     pub extra_pi_extensions: Vec<PathBuf>,
+    /// Whether the caller continuously drains `events_rx` while idle (e.g. interactive TUI).
+    /// Request/response callers (ACP server, `auto`, CLI) keep this `false` so unsolicited
+    /// background runs (such as Pi monitors) do not buffer stale `TurnCompleted` events.
+    pub emit_unsolicited_events: bool,
 }
 
 impl SessionStartOptions {
@@ -88,6 +92,7 @@ impl SessionStartOptions {
             extra_pi_skills: Vec::new(),
             extra_pi_prompts: Vec::new(),
             extra_pi_extensions: Vec::new(),
+            emit_unsolicited_events: false,
         }
     }
 }

@@ -522,6 +522,7 @@ pub async fn run_tui(
         resume_native_id,
     );
     start_opts.thinking_level = initial_thinking;
+    start_opts.emit_unsolicited_events = true;
 
     let StartedSession {
         driver,
@@ -2671,6 +2672,7 @@ async fn handle_slash_command(
                     rec.native_session_id.clone(),
                 );
                 start_opts.thinking_level = Some(state.thinking_level);
+                start_opts.emit_unsolicited_events = true;
                 let StartedSession {
                     driver: new_driver,
                     events: new_rx,
@@ -3054,6 +3056,7 @@ async fn switch_provider(
     );
     start_opts.thinking_level = requested_thinking.or(Some(state.thinking_level));
     start_opts.require_model = resolved.model.is_some();
+    start_opts.emit_unsolicited_events = true;
     let StartedSession {
         driver: new_driver,
         events: new_rx,
