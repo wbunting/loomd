@@ -2383,6 +2383,16 @@ async fn submit_prompt_text(
     sections.push(prompt_body);
     let effective = sections.join("\n\n");
 
+    let driver = Arc::clone(&runtime.driver);
+    let registration = driver.prompt_epoch();
+    // Synchronously register the pending dispatch before draining pre-existing events
+    // so any prior background completion is processed before `state.streaming = true`
+    // and no subsequent background completion can clear this requested turn's state.
+    let dispatch_fut = driver.start_registered_prompt(effective, registration);
+    while let Ok(evt) = runtime.events_rx.try_recv() {
+        handle_runtime_event(evt, DialogOrigin::Driver, state, runtime, store, session_id);
+    }
+
     state.items.push(TranscriptItem::User {
         text: display_text.to_owned(),
     });
@@ -2406,10 +2416,8 @@ async fn submit_prompt_text(
     }
 
     let (tx, mut rx) = oneshot::channel();
-    let driver = Arc::clone(&runtime.driver);
-    let registration = driver.prompt_epoch();
     tokio::spawn(async move {
-        let _ = tx.send(driver.dispatch_registered(&effective, registration).await);
+        let _ = tx.send(dispatch_fut.await);
     });
     tokio::task::yield_now().await;
     match rx.try_recv() {
@@ -5266,6 +5274,230 @@ for line in sys.stdin:
 
         // Give Pi a moment to verify the cancelled prompt was never written to stdin.
         tokio::time::sleep(Duration::from_millis(40)).await;
+        let _ = runtime.driver.close().await;
+    }
+
+    #[tokio::test]
+    async fn pi_tui_pending_prompt_stays_streaming_after_legacy_background_completes() {
+        let bg_started = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let release_bg = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let steer_seen = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let script = r#"
+import json, socket, sys, threading
+
+model = {'id': 'opus', 'provider': 'ai-router'}
+bg_port = BG_PORT
+release_port = RELEASE_PORT
+steer_port = STEER_PORT
+prompt_count = 0
+
+def emit(x):
+    print(json.dumps(x), flush=True)
+
+def run_bg():
+    emit({'type': 'agent_start'})
+    emit({'type': 'message_update', 'assistantMessageEvent': {'type': 'text_delta', 'delta': 'BG_OUTPUT'}})
+    s = socket.create_connection(('127.0.0.1', bg_port))
+    s.close()
+    # Block until test releases the background run.
+    s2 = socket.create_connection(('127.0.0.1', release_port))
+    s2.recv(1)
+    s2.close()
+    emit({'type': 'agent_end', 'messages': [{'role': 'assistant', 'stopReason': 'stop'}]})
+
+for line in sys.stdin:
+    m = json.loads(line)
+    cmd = m['type']
+    if cmd == 'get_state':
+        emit({'type': 'response', 'id': m['id'], 'command': cmd, 'success': True,
+              'data': {'model': model, 'sessionId': 'tui-bg-keep-streaming', 'thinkingLevel': 'medium'}})
+        threading.Thread(target=run_bg, daemon=True).start()
+    elif cmd == 'prompt':
+        prompt_count += 1
+        assert prompt_count == 1, f"unexpected second prompt while streaming: {m}"
+        assert 'streamingBehavior' not in m, f"legacy prompt must wait for idle: {m}"
+        emit({'type': 'response', 'id': m['id'], 'command': cmd, 'success': True, 'data': {}})
+        emit({'type': 'agent_start'})
+        emit({'type': 'message_update', 'assistantMessageEvent': {'type': 'text_delta', 'delta': 'REQ_OPEN'}})
+    elif cmd == 'steer':
+        assert m.get('message') == 'steer-now', f"unexpected steer payload: {m}"
+        emit({'type': 'response', 'id': m['id'], 'command': cmd, 'success': True, 'data': {}})
+        s = socket.create_connection(('127.0.0.1', steer_port))
+        s.close()
+    elif cmd == 'clear_queue':
+        emit({'type': 'response', 'id': m['id'], 'command': cmd, 'success': True, 'data': {'steering': [], 'followUp': []}})
+    elif cmd == 'abort':
+        emit({'type': 'response', 'id': m['id'], 'command': cmd, 'success': True, 'data': {}})
+        emit({'type': 'agent_end', 'messages': [{'role': 'assistant', 'stopReason': 'aborted'}]})
+    else:
+        emit({'type': 'response', 'id': m['id'], 'command': cmd, 'success': True, 'data': {}})
+"#
+        .replace("BG_PORT", &bg_started.local_addr().unwrap().port().to_string())
+        .replace(
+            "RELEASE_PORT",
+            &release_bg.local_addr().unwrap().port().to_string(),
+        )
+        .replace(
+            "STEER_PORT",
+            &steer_seen.local_addr().unwrap().port().to_string(),
+        );
+
+        let mut config = Config::default();
+        config.pi_compat.enabled = false;
+        config.providers.get_mut("pi").unwrap().command =
+            vec!["python3".into(), "-u".into(), "-c".into(), script];
+        let factory: Arc<dyn DriverFactory> =
+            Arc::new(loomd_drivers::DefaultDriverFactory::default());
+        let mut start_opts = SessionStartOptions::new(
+            "pi".to_owned(),
+            PathBuf::from("/tmp"),
+            ApprovalMode::Yolo,
+            None,
+            None,
+        );
+        start_opts.emit_unsolicited_events = true;
+        let pi_compat = PiCompatRegistry::load(&config.pi_compat, Path::new("/tmp"));
+        let StartedSession {
+            driver,
+            events: events_rx,
+            bridge,
+            bridge_events: bridge_rx,
+            kind,
+        } = start_selected(&config, &factory, &pi_compat, start_opts)
+            .await
+            .unwrap();
+        let store = SessionStore::open_in_memory().unwrap();
+        let rec = store
+            .create_session("test", "pi", Some("ai-router/opus"), "/tmp", None)
+            .unwrap();
+        let mut sid = rec.id.clone();
+        let mut state = AppState::with_cwd(
+            PathBuf::from("/tmp"),
+            "pi".to_owned(),
+            Some("ai-router/opus".to_owned()),
+            ApprovalMode::Yolo,
+            sid.clone(),
+        );
+        let mut runtime = ActiveRuntime {
+            driver,
+            driver_kind: kind,
+            events_rx,
+            models_rx: None,
+            thinking_levels_rx: None,
+            bash_rx: None,
+            assistant_buf: String::new(),
+            pending_handoff: None,
+            pi_compat,
+            bridge,
+            bridge_rx,
+            provider_commands: Vec::new(),
+            bash_abort_tx: None,
+            prompt_rx: None,
+            herdr: HerdrReporter::noop(),
+            turn_blocked_by_error: false,
+            catalog: CatalogDiscovery::default(),
+        };
+
+        // Wait for the legacy background run to start and hold it open.
+        let (_conn, _) = tokio::time::timeout(Duration::from_secs(5), bg_started.accept())
+            .await
+            .unwrap()
+            .unwrap();
+        let (release_conn, _) = tokio::time::timeout(Duration::from_secs(5), release_bg.accept())
+            .await
+            .unwrap()
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        // Submit the user prompt while the legacy background run is active.
+        submit_prompt_text(
+            "user-request",
+            "user-request",
+            Path::new("/tmp"),
+            &store,
+            &sid,
+            &mut state,
+            &mut runtime,
+        )
+        .await;
+        assert!(state.streaming);
+        assert!(runtime.prompt_rx.is_some());
+
+        // Let the legacy background run finish without pressing Escape.
+        drop(release_conn);
+
+        // Wait for the user prompt to be delivered once the background run finishes.
+        let dispatch = tokio::time::timeout(Duration::from_secs(5), runtime.prompt_rx.take().unwrap())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(dispatch, loomd_core::driver::PromptDispatch::Sent);
+
+        // Drain runtime events until the requested run's REQ_OPEN chunk arrives;
+        // the preceding background run's completion must NOT have cleared `state.streaming`.
+        let mut saw_req_open = false;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while !saw_req_open {
+            let evt = tokio::time::timeout_at(deadline, runtime.events_rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            if let RuntimeEvent::TextDelta { text: ref d } = evt
+                && d.contains("REQ_OPEN")
+            {
+                saw_req_open = true;
+            }
+            handle_runtime_event(evt, DialogOrigin::Driver, &mut state, &mut runtime, &store, &sid);
+            assert!(
+                state.streaming,
+                "preceding background completion must not clear streaming for the requested run"
+            );
+        }
+
+        // Pressing Enter must steer the open requested run rather than submitting a second prompt.
+        state.editor.set_text("steer-now".to_owned());
+        handle_key_event(
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            &config,
+            &factory,
+            &store,
+            Path::new("/tmp"),
+            &mut sid,
+            &mut state,
+            &mut runtime,
+        )
+        .await
+        .unwrap();
+        let (_steer_conn, _) = tokio::time::timeout(Duration::from_secs(5), steer_seen.accept())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(state.queued_steering, vec!["steer-now".to_owned()]);
+        assert!(state.streaming);
+
+        // Pressing Escape must abort the open requested run and transition to idle.
+        handle_key_event(
+            KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+            &config,
+            &factory,
+            &store,
+            Path::new("/tmp"),
+            &mut sid,
+            &mut state,
+            &mut runtime,
+        )
+        .await
+        .unwrap();
+        let abort_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while state.streaming {
+            let evt = tokio::time::timeout_at(abort_deadline, runtime.events_rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            handle_runtime_event(evt, DialogOrigin::Driver, &mut state, &mut runtime, &store, &sid);
+        }
+        assert!(!state.streaming);
         let _ = runtime.driver.close().await;
     }
 }

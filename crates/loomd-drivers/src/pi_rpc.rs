@@ -1,6 +1,8 @@
 use std::collections::HashMap;
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use async_trait::async_trait;
 use loomd_core::driver::PromptDispatch;
@@ -114,6 +116,23 @@ fn is_pi_already_processing_error(message: &str) -> bool {
 #[derive(Debug, Default)]
 pub struct PiRpcDriver;
 
+struct PendingDispatchGuard {
+    counter: Arc<AtomicUsize>,
+}
+
+impl PendingDispatchGuard {
+    fn new(counter: Arc<AtomicUsize>) -> Self {
+        counter.fetch_add(1, Ordering::AcqRel);
+        Self { counter }
+    }
+}
+
+impl Drop for PendingDispatchGuard {
+    fn drop(&mut self) {
+        self.counter.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 pub struct PiRpcSession {
     provider_name: String,
     approval_mode: Arc<std::sync::RwLock<ApprovalMode>>,
@@ -122,10 +141,12 @@ pub struct PiRpcSession {
     thinking_level: RwLock<Option<ThinkingLevel>>,
     context_window: Arc<RwLock<Option<u64>>>,
     emit_unsolicited_events: bool,
+    events_tx: Arc<std::sync::Mutex<Option<mpsc::UnboundedSender<RuntimeEvent>>>>,
     run_active: Arc<AtomicBool>,
     run_state_tx: watch::Sender<bool>,
     uses_agent_settled: Arc<AtomicBool>,
     prompt_phase: Arc<std::sync::Mutex<PromptPhase>>,
+    pending_dispatches: Arc<AtomicUsize>,
     prompt_epoch: watch::Sender<u64>,
     next_id: AtomicU64,
     stdin_tx: mpsc::UnboundedSender<String>,
@@ -178,6 +199,166 @@ impl PiRpcSession {
         };
         state.get("isStreaming").and_then(Value::as_bool) == Some(true)
             || state.get("isCompacting").and_then(Value::as_bool) == Some(true)
+    }
+
+    async fn dispatch_registered_with_guard(
+        &self,
+        prompt: &str,
+        registration: Option<watch::Receiver<u64>>,
+        _guard: PendingDispatchGuard,
+    ) -> Result<PromptDispatch> {
+        let mut cancelled = registration.unwrap_or_else(|| self.prompt_epoch.subscribe());
+        if cancelled.has_changed().unwrap_or(true) {
+            return Ok(PromptDispatch::CancelledBeforeSend);
+        }
+        let epoch = *cancelled.borrow();
+
+        let mut force_follow_up = false;
+        let mut run_state_rx = self.run_state_tx.subscribe();
+
+        for _ in 0..8 {
+            if *self.prompt_epoch.borrow() != epoch {
+                return Ok(PromptDispatch::CancelledBeforeSend);
+            }
+
+            // Take a single snapshot of busy state and settlement support so an
+            // unconfirmed/legacy session never queues `followUp` onto a background run
+            // that started between separate atomic loads.
+            let active = self.run_active.load(Ordering::Acquire);
+            let settled_supported = self.uses_agent_settled.load(Ordering::Acquire);
+
+            if active && !settled_supported {
+                force_follow_up = false;
+                let wait_idle = run_state_rx.wait_for(|is_active| !*is_active);
+                tokio::select! {
+                    biased;
+                    _ = cancelled.changed() => return Ok(PromptDispatch::CancelledBeforeSend),
+                    res = wait_idle => {
+                        if res.is_err() {
+                            return Err(CoreError::ProcessExited {
+                                provider: self.provider_name.clone(),
+                                detail: "pi process exited while waiting for idle".into(),
+                            });
+                        }
+                    }
+                }
+                continue;
+            }
+
+            let had_active_run = active && settled_supported;
+            let id = format!("pi-{}", self.next_id.fetch_add(1, Ordering::Relaxed));
+            let mut cmd = json!({
+                "id": id,
+                "type": "prompt",
+                "message": prompt
+            });
+            if force_follow_up || had_active_run {
+                cmd["streamingBehavior"] = Value::String("followUp".to_owned());
+            }
+
+            let (tx, rx) = oneshot::channel();
+            {
+                let mut table = tokio::select! {
+                    biased;
+                    _ = cancelled.changed() => return Ok(PromptDispatch::CancelledBeforeSend),
+                    guard = self.pending_rpc.lock() => guard,
+                };
+                // Hold the epoch read guard across final validation, phase/RPC
+                // registration, and stdin enqueue so cancellation/interrupt cannot
+                // interleave with sending the prompt.
+                let generation = self.prompt_epoch.borrow();
+                if *generation != epoch {
+                    return Ok(PromptDispatch::CancelledBeforeSend);
+                }
+                let pending = table.as_mut().ok_or_else(|| CoreError::ProcessExited {
+                    provider: self.provider_name.clone(),
+                    detail: "stdout closed".into(),
+                })?;
+                *self.prompt_phase.lock().unwrap() = PromptPhase::Pending {
+                    had_active_run,
+                    saw_agent_start: false,
+                    queued_buffered_events: Vec::new(),
+                    prior_run_settled: None,
+                    buffered_events: Vec::new(),
+                    completed_before_response: None,
+                };
+                pending.insert(
+                    id.clone(),
+                    PendingPiRpc {
+                        kind: PiRpcKind::Prompt,
+                        reply: tx,
+                    },
+                );
+                if self.stdin_tx.send(cmd.to_string()).is_err() {
+                    pending.remove(&id);
+                    let mut phase = self.prompt_phase.lock().unwrap();
+                    if matches!(*phase, PromptPhase::Pending { .. }) {
+                        *phase = PromptPhase::Idle;
+                    }
+                    return Err(CoreError::ProcessExited {
+                        provider: self.provider_name.clone(),
+                        detail: "stdin channel closed".to_owned(),
+                    });
+                }
+            }
+
+            let rpc_res = rx
+                .await
+                .map_err(|_| CoreError::ProcessExited {
+                    provider: self.provider_name.clone(),
+                    detail: "pi process exited before RPC response".to_owned(),
+                })
+                .and_then(|res| {
+                    res.map_err(|message| CoreError::Protocol {
+                        provider: self.provider_name.clone(),
+                        message,
+                    })
+                });
+
+            match rpc_res {
+                Ok(_) => return Ok(PromptDispatch::Sent),
+                Err(CoreError::Protocol { ref message, .. })
+                    if is_pi_already_processing_error(message) && !force_follow_up =>
+                {
+                    if *self.prompt_epoch.borrow() != epoch {
+                        return Ok(PromptDispatch::CancelledBeforeSend);
+                    }
+                    if self.uses_agent_settled.load(Ordering::Acquire) {
+                        force_follow_up = true;
+                        continue;
+                    }
+                    if self.run_active.load(Ordering::Acquire) {
+                        continue;
+                    }
+                    // `get_state` applies `isStreaming`/`isCompacting` inside the stdout
+                    // reader in exact stream order, so a newer `agent_end`/`agent_settled`
+                    // cannot be overwritten by a stale busy snapshot.
+                    let busy = tokio::select! {
+                        biased;
+                        _ = cancelled.changed() => return Ok(PromptDispatch::CancelledBeforeSend),
+                        busy = self.query_provider_busy() => busy,
+                    };
+                    if busy {
+                        continue;
+                    }
+                    if self.uses_agent_settled.load(Ordering::Acquire) {
+                        force_follow_up = true;
+                    }
+                }
+                Err(err) => {
+                    let mut phase = self.prompt_phase.lock().unwrap();
+                    if matches!(*phase, PromptPhase::Pending { .. }) {
+                        *phase = PromptPhase::Idle;
+                    }
+                    return Err(err);
+                }
+            }
+        }
+
+        Err(CoreError::Protocol {
+            provider: self.provider_name.clone(),
+            message: "pi remained busy across prompt dispatch retries".into(),
+        })
     }
 }
 
@@ -244,6 +425,8 @@ impl ProviderDriver for PiRpcDriver {
         let reader_rpc = Arc::clone(&pending_rpc);
         let reader_ctx_win = Arc::clone(&context_window);
         let reader_events = events_tx.clone();
+        let session_events_tx = Arc::new(std::sync::Mutex::new(Some(events_tx.clone())));
+        let reader_events_slot = Arc::clone(&session_events_tx);
         let reader_stdin = spawned.stdin_tx.clone();
         let reader_provider = opts.provider_name.clone();
         let approval_mode = Arc::new(std::sync::RwLock::new(opts.approval));
@@ -257,6 +440,8 @@ impl ProviderDriver for PiRpcDriver {
         let reader_uses_agent_settled = Arc::clone(&uses_agent_settled_flag);
         let prompt_phase = Arc::new(std::sync::Mutex::new(PromptPhase::Idle));
         let reader_prompt_phase = Arc::clone(&prompt_phase);
+        let pending_dispatches = Arc::new(AtomicUsize::new(0));
+        let reader_pending_dispatches = Arc::clone(&pending_dispatches);
         let (prompt_epoch, _) = watch::channel(0u64);
 
         tokio::spawn(async move {
@@ -301,32 +486,12 @@ impl ProviderDriver for PiRpcDriver {
                         ..
                     } => {
                         if *had_active_run && !*saw_agent_start {
-                            // Closes the prior active run; if our prompt is later accepted as
-                            // `disposition == "queued"`, this settlement spans our prompt too.
+                            // Closes the prior active run; keep it private while our requested
+                            // prompt is still pending so an unrelated background completion
+                            // cannot mark the user's turn idle. If our prompt is later accepted
+                            // as `disposition == "queued"`, this settlement spans our prompt too.
                             *had_active_run = false;
-                            if emit_unsolicited {
-                                if stop_reason == StopReason::Error
-                                    && let Some(message) = error_message
-                                {
-                                    let _ = reader_events.send(RuntimeEvent::Error {
-                                        message,
-                                        fatal: false,
-                                    });
-                                }
-                                let _ = reader_events.send(RuntimeEvent::TurnCompleted {
-                                    stop_reason: stop_reason.clone(),
-                                    usage: usage.clone(),
-                                });
-                                if from_settled {
-                                    *prior_run_settled = Some(PreResponseCompletion {
-                                        stop_reason,
-                                        error_message: None,
-                                        usage: None,
-                                        already_emitted: true,
-                                        from_settled: true,
-                                    });
-                                }
-                            } else if from_settled {
+                            if from_settled {
                                 *prior_run_settled = Some(PreResponseCompletion {
                                     stop_reason,
                                     error_message,
@@ -350,7 +515,9 @@ impl ProviderDriver for PiRpcDriver {
                         }
                     }
                     PromptPhase::Idle => {
-                        if emit_unsolicited {
+                        if emit_unsolicited
+                            && reader_pending_dispatches.load(Ordering::Acquire) == 0
+                        {
                             if stop_reason == StopReason::Error
                                 && let Some(message) = error_message
                             {
@@ -514,9 +681,12 @@ impl ProviderDriver for PiRpcDriver {
                                         let prev = std::mem::replace(&mut *phase, PromptPhase::Idle);
                                         if emit_unsolicited
                                             && let PromptPhase::Pending {
-                                                completed_before_response: Some(done),
+                                                completed_before_response,
+                                                prior_run_settled,
                                                 ..
                                             } = prev
+                                            && let Some(done) =
+                                                completed_before_response.or(prior_run_settled)
                                         {
                                             emit_completion(done);
                                         }
@@ -781,6 +951,7 @@ impl ProviderDriver for PiRpcDriver {
             set_run_active(false);
             *reader_prompt_phase.lock().unwrap() = PromptPhase::Idle;
             reader_rpc.lock().await.take();
+            reader_events_slot.lock().unwrap().take();
         });
 
         let session = Arc::new(PiRpcSession {
@@ -791,10 +962,12 @@ impl ProviderDriver for PiRpcDriver {
             thinking_level: RwLock::new(opts.thinking_level),
             context_window,
             emit_unsolicited_events: emit_unsolicited,
+            events_tx: session_events_tx,
             run_active,
             run_state_tx,
             uses_agent_settled: uses_agent_settled_flag,
             prompt_phase,
+            pending_dispatches,
             prompt_epoch,
             next_id: AtomicU64::new(1),
             stdin_tx: spawned.stdin_tx,
@@ -902,134 +1075,85 @@ impl DriverSession for PiRpcSession {
     }
 
     async fn send_prompt(&self, prompt: &str) -> Result<()> {
-        let _ = self.dispatch_registered(prompt, None).await?;
+        if self.dispatch_prompt(prompt).await? == PromptDispatch::CancelledBeforeSend
+            && let Some(tx) = self.events_tx.lock().unwrap().as_ref()
+        {
+            let _ = tx.send(RuntimeEvent::TurnCompleted {
+                stop_reason: StopReason::Cancelled,
+                usage: None,
+            });
+        }
         Ok(())
+    }
+
+    async fn dispatch_prompt(&self, prompt: &str) -> Result<PromptDispatch> {
+        self.dispatch_registered(prompt, self.prompt_epoch()).await
+    }
+
+    fn start_registered_prompt(
+        self: Arc<Self>,
+        prompt: String,
+        registration: Option<watch::Receiver<u64>>,
+    ) -> Pin<Box<dyn Future<Output = Result<PromptDispatch>> + Send + 'static>> {
+        let guard = PendingDispatchGuard::new(Arc::clone(&self.pending_dispatches));
+        Box::pin(async move {
+            self.dispatch_registered_with_guard(&prompt, registration, guard)
+                .await
+        })
     }
 
     async fn dispatch_registered(
         &self,
         prompt: &str,
-        mut registration: Option<watch::Receiver<u64>>,
+        registration: Option<watch::Receiver<u64>>,
     ) -> Result<PromptDispatch> {
-        let mut force_follow_up = false;
-        let mut run_state_rx = self.run_state_tx.subscribe();
-
-        for _ in 0..8 {
-            if registration
-                .as_ref()
-                .is_some_and(|rx| rx.has_changed().unwrap_or(true))
-            {
-                return Ok(PromptDispatch::CancelledBeforeSend);
-            }
-
-            // Take a single snapshot of busy state and settlement support so an
-            // unconfirmed/legacy session never queues `followUp` onto a background run
-            // that started between separate atomic loads.
-            let active = self.run_active.load(Ordering::Acquire);
-            let settled_supported = self.uses_agent_settled.load(Ordering::Acquire);
-
-            if active && !settled_supported {
-                force_follow_up = false;
-                let wait_idle = run_state_rx.wait_for(|is_active| !*is_active);
-                if let Some(cancel) = registration.as_mut() {
-                    tokio::select! {
-                        biased;
-                        _ = cancel.changed() => return Ok(PromptDispatch::CancelledBeforeSend),
-                        res = wait_idle => {
-                            if res.is_err() {
-                                return Err(CoreError::ProcessExited {
-                                    provider: self.provider_name.clone(),
-                                    detail: "pi process exited while waiting for idle".into(),
-                                });
-                            }
-                        }
-                    }
-                } else if wait_idle.await.is_err() {
-                    return Err(CoreError::ProcessExited {
-                        provider: self.provider_name.clone(),
-                        detail: "pi process exited while waiting for idle".into(),
-                    });
-                }
-                continue;
-            }
-
-            if registration
-                .as_ref()
-                .is_some_and(|rx| rx.has_changed().unwrap_or(true))
-            {
-                return Ok(PromptDispatch::CancelledBeforeSend);
-            }
-
-            let had_active_run = active && settled_supported;
-            let mut cmd = json!({
-                "type": "prompt",
-                "message": prompt
-            });
-            if force_follow_up || had_active_run {
-                cmd["streamingBehavior"] = Value::String("followUp".to_owned());
-            }
-
-            *self.prompt_phase.lock().unwrap() = PromptPhase::Pending {
-                had_active_run,
-                saw_agent_start: false,
-                queued_buffered_events: Vec::new(),
-                prior_run_settled: None,
-                buffered_events: Vec::new(),
-                completed_before_response: None,
-            };
-
-            match self.rpc_command(cmd).await {
-                Ok(_) => return Ok(PromptDispatch::Sent),
-                Err(CoreError::Protocol { ref message, .. })
-                    if is_pi_already_processing_error(message) && !force_follow_up =>
-                {
-                    if self.uses_agent_settled.load(Ordering::Acquire) {
-                        force_follow_up = true;
-                        continue;
-                    }
-                    if self.run_active.load(Ordering::Acquire) {
-                        continue;
-                    }
-                    // `get_state` applies `isStreaming`/`isCompacting` inside the stdout
-                    // reader in exact stream order, so a newer `agent_end`/`agent_settled`
-                    // cannot be overwritten by a stale busy snapshot.
-                    if self.query_provider_busy().await {
-                        continue;
-                    }
-                    if self.uses_agent_settled.load(Ordering::Acquire) {
-                        force_follow_up = true;
-                    }
-                }
-                Err(err) => {
-                    let mut phase = self.prompt_phase.lock().unwrap();
-                    if matches!(*phase, PromptPhase::Pending { .. }) {
-                        *phase = PromptPhase::Idle;
-                    }
-                    return Err(err);
-                }
-            }
-        }
-
-        Err(CoreError::Protocol {
-            provider: self.provider_name.clone(),
-            message: "pi remained busy across prompt dispatch retries".into(),
-        })
+        let guard = PendingDispatchGuard::new(Arc::clone(&self.pending_dispatches));
+        self.dispatch_registered_with_guard(prompt, registration, guard)
+            .await
     }
 
     async fn interrupt(&self) -> Result<()> {
-        self.prompt_epoch
-            .send_modify(|epoch| *epoch = epoch.wrapping_add(1));
-        if !self.emit_unsolicited_events && self.uses_agent_settled.load(Ordering::Acquire) {
-            let clear_id = format!("pi-{}", self.next_id.fetch_add(1, Ordering::Relaxed));
-            let _ = self.stdin_tx.send(
-                json!({
-                    "id": clear_id,
-                    "type": "clear_queue"
-                })
-                .to_string(),
-            );
+        let abort_id = format!("pi-{}", self.next_id.fetch_add(1, Ordering::Relaxed));
+        let (abort_tx, abort_rx) = oneshot::channel();
+        let mut abort_sent = false;
+        {
+            let mut table = self.pending_rpc.lock().await;
+            self.prompt_epoch.send_modify(|epoch| {
+                *epoch = epoch.wrapping_add(1);
+                if !self.emit_unsolicited_events && self.uses_agent_settled.load(Ordering::Acquire)
+                {
+                    let clear_id = format!("pi-{}", self.next_id.fetch_add(1, Ordering::Relaxed));
+                    let _ = self.stdin_tx.send(
+                        json!({
+                            "id": clear_id,
+                            "type": "clear_queue"
+                        })
+                        .to_string(),
+                    );
+                }
+                if let Some(pending) = table.as_mut() {
+                    let abort_cmd = json!({
+                        "id": abort_id,
+                        "type": "abort"
+                    });
+                    pending.insert(
+                        abort_id.clone(),
+                        PendingPiRpc {
+                            kind: PiRpcKind::Other,
+                            reply: abort_tx,
+                        },
+                    );
+                    if self.stdin_tx.send(abort_cmd.to_string()).is_ok() {
+                        abort_sent = true;
+                    } else {
+                        pending.remove(&abort_id);
+                    }
+                }
+            });
         }
-        let _ = self.rpc_command(json!({ "type": "abort" })).await;
+        if abort_sent {
+            let _ = abort_rx.await;
+        }
         Ok(())
     }
 
@@ -1621,5 +1745,138 @@ fn handle_pi_extension_ui(
             }
         }
         _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_session_with_stdin() -> (Arc<PiRpcSession>, mpsc::UnboundedReceiver<String>) {
+        let (events_tx, _events_rx) = mpsc::unbounded_channel();
+        let (stdin_tx, stdin_rx) = mpsc::unbounded_channel();
+        let (run_state_tx, _) = watch::channel(false);
+        let (prompt_epoch, _) = watch::channel(0u64);
+        let child = tokio::process::Command::new("sh")
+            .args(["-c", "exit 0"])
+            .spawn()
+            .expect("spawn dummy child");
+        let session = Arc::new(PiRpcSession {
+            provider_name: "pi".to_owned(),
+            approval_mode: Arc::new(std::sync::RwLock::new(ApprovalMode::Yolo)),
+            session_id: RwLock::new(Some("test-session".to_owned())),
+            current_model: RwLock::new(None),
+            thinking_level: RwLock::new(None),
+            context_window: Arc::new(RwLock::new(None)),
+            emit_unsolicited_events: true,
+            events_tx: Arc::new(std::sync::Mutex::new(Some(events_tx))),
+            run_active: Arc::new(AtomicBool::new(false)),
+            run_state_tx,
+            uses_agent_settled: Arc::new(AtomicBool::new(false)),
+            prompt_phase: Arc::new(std::sync::Mutex::new(PromptPhase::Idle)),
+            pending_dispatches: Arc::new(AtomicUsize::new(0)),
+            prompt_epoch,
+            next_id: AtomicU64::new(1),
+            stdin_tx,
+            pending_rpc: Arc::new(Mutex::new(Some(HashMap::new()))),
+            child: Arc::new(Mutex::new(child)),
+        });
+        (session, stdin_rx)
+    }
+
+    #[tokio::test]
+    async fn cancel_immediately_before_enqueue_never_sends_prompt_or_dirties_phase() {
+        let (session, mut stdin_rx) = test_session_with_stdin();
+
+        // Hold `pending_rpc` so an idle dispatch passes all pre-checks and pauses
+        // immediately before the atomic epoch-guarded enqueue critical section.
+        let hold_rpc = session.pending_rpc.lock().await;
+        let reg = session.prompt_epoch();
+        let dispatch_fut = Arc::clone(&session)
+            .start_registered_prompt("must-not-enqueue".to_owned(), reg);
+        assert_eq!(session.pending_dispatches.load(Ordering::Acquire), 1);
+        let handle = tokio::spawn(dispatch_fut);
+        tokio::task::yield_now().await;
+
+        // Cancel before enqueue while `pending_rpc` is still held, then release.
+        session.cancel_pending_prompt();
+        drop(hold_rpc);
+
+        let result = tokio::time::timeout(std::time::Duration::from_secs(2), handle)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(result, PromptDispatch::CancelledBeforeSend);
+        assert!(
+            stdin_rx.try_recv().is_err(),
+            "cancelled prompt must never be written to stdin"
+        );
+        assert!(matches!(
+            *session.prompt_phase.lock().unwrap(),
+            PromptPhase::Idle
+        ));
+        assert!(session.pending_rpc.lock().await.as_ref().unwrap().is_empty());
+        assert_eq!(session.pending_dispatches.load(Ordering::Acquire), 0);
+    }
+
+    #[tokio::test]
+    async fn concurrent_dispatch_and_interrupt_never_enqueues_prompt_after_abort() {
+        for _ in 0..64 {
+            let (session, mut stdin_rx) = test_session_with_stdin();
+            let pending_rpc = Arc::clone(&session.pending_rpc);
+            let recorded = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+            let recorded_reader = Arc::clone(&recorded);
+
+            // Responder drains stdin in exact enqueue order and replies immediately.
+            let responder = tokio::spawn(async move {
+                while let Some(line) = stdin_rx.recv().await {
+                    let msg: Value = serde_json::from_str(&line).unwrap();
+                    let kind = msg["type"].as_str().unwrap().to_owned();
+                    let id = msg["id"].as_str().unwrap().to_owned();
+                    recorded_reader.lock().unwrap().push(kind);
+                    if let Some(pending) = pending_rpc
+                        .lock()
+                        .await
+                        .as_mut()
+                        .and_then(|map| map.remove(&id))
+                    {
+                        let _ = pending.reply.send(Ok(json!({})));
+                    }
+                }
+            });
+
+            let reg = session.prompt_epoch();
+            let s_dispatch = Arc::clone(&session);
+            let s_interrupt = Arc::clone(&session);
+            let (dispatch_res, interrupt_res) = tokio::join!(
+                async move { s_dispatch.dispatch_registered("race", reg).await },
+                async move { s_interrupt.interrupt().await }
+            );
+            interrupt_res.unwrap();
+            let dispatch = dispatch_res.unwrap();
+
+            drop(session);
+            responder.await.unwrap();
+
+            let cmds = recorded.lock().unwrap();
+            let prompt_pos = cmds.iter().position(|c| c == "prompt");
+            let abort_pos = cmds.iter().position(|c| c == "abort");
+            assert!(abort_pos.is_some(), "interrupt must always enqueue abort");
+            match dispatch {
+                PromptDispatch::CancelledBeforeSend => {
+                    assert!(
+                        prompt_pos.is_none(),
+                        "CancelledBeforeSend must never enqueue prompt: {cmds:?}"
+                    );
+                }
+                PromptDispatch::Sent => {
+                    assert!(
+                        prompt_pos.unwrap() < abort_pos.unwrap(),
+                        "enqueued prompt must strictly precede abort: {cmds:?}"
+                    );
+                }
+            }
+        }
     }
 }

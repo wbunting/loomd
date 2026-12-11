@@ -135,6 +135,16 @@ pub trait DriverSession: Send + Sync + 'static {
     }
     /// Synchronously invalidate any registered prompt dispatch that has not yet been sent.
     fn cancel_pending_prompt(&self) {}
+    /// Register an asynchronous prompt dispatch synchronously before spawning it so
+    /// the driver knows a requested turn is pending even before the future is polled.
+    fn start_registered_prompt(
+        self: Arc<Self>,
+        prompt: String,
+        registration: Option<tokio::sync::watch::Receiver<u64>>,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<PromptDispatch>> + Send + 'static>>
+    {
+        Box::pin(async move { self.dispatch_registered(&prompt, registration).await })
+    }
     async fn dispatch_registered(
         &self,
         prompt: &str,
