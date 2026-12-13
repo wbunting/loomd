@@ -1396,6 +1396,7 @@ impl ServerState {
 
         let mut assistant_buf = String::new();
         let mut terminal = None;
+        let mut last_provider_error = None;
 
         while let Some(event) = match pre_events.pop_front() {
             Some(evt) => Some(evt),
@@ -1500,6 +1501,7 @@ impl ServerState {
                             "content": { "type": "text", "text": format!("\n[error] {message}\n") }
                         }),
                     );
+                    last_provider_error = Some(message);
                 }
                 RuntimeEvent::TurnCompleted {
                     stop_reason: sr, ..
@@ -1547,14 +1549,20 @@ impl ServerState {
                 );
                 return;
             }
-            StopReason::Error if provider_name == "auto" => {
-                self.send_error(id, -32000, "auto turn failed".to_owned());
+            // ACP has no error stop reason. Return a JSON-RPC error so clients
+            // don't record a rejected provider request as a successful turn.
+            StopReason::Error => {
+                self.send_error(
+                    id,
+                    -32000,
+                    last_provider_error.unwrap_or_else(|| format!("{provider_name} turn failed")),
+                );
                 return;
             }
             StopReason::Cancelled => "cancelled",
             StopReason::MaxTokens => "max_tokens",
             StopReason::Refusal => "refusal",
-            StopReason::EndTurn | StopReason::Error => "end_turn",
+            StopReason::EndTurn => "end_turn",
             StopReason::Other(ref s) => s.as_str(),
         };
         self.send_result(id, &json!({ "stopReason": stop_str }));

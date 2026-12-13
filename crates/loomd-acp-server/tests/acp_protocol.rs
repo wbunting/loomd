@@ -118,6 +118,19 @@ impl DriverSession for MockSession {
         if self.provider == "codex" && (prompt == "failover" || prompt == "hold discovery") {
             return Err(loomd_core::CoreError::Config("quota exhausted".into()));
         }
+        if prompt == "reject requested model" {
+            tx.send(RuntimeEvent::Error {
+                message: "400: model_not_found".into(),
+                fatal: false,
+            })
+            .unwrap();
+            tx.send(RuntimeEvent::TurnCompleted {
+                stop_reason: StopReason::Error,
+                usage: None,
+            })
+            .unwrap();
+            return Ok(());
+        }
         let probe = prompt_owned.contains("probe actual policy");
         if probe && self.child_yolo.load(Ordering::SeqCst) {
             return self
@@ -451,6 +464,61 @@ async fn read_json(r: &mut tokio::io::Lines<BufReader<tokio::io::DuplexStream>>)
         .unwrap()
         .expect("unexpected EOF");
     serde_json::from_str(&line).unwrap()
+}
+
+#[tokio::test]
+async fn acp_prompt_returns_rpc_error_when_named_provider_rejects_a_model() {
+    let (mut client_w, server_r) = tokio::io::duplex(64 * 1024);
+    let (server_w, client_r) = tokio::io::duplex(64 * 1024);
+    let server = tokio::spawn(serve_io(
+        server_r,
+        server_w,
+        Config::default(),
+        Arc::new(MockFactory::default()),
+        AcpServerOptions {
+            pinned_provider: Some("pi".into()),
+            default_model: None,
+            approval: ApprovalMode::Ask,
+            cwd: PathBuf::from("/tmp"),
+            ephemeral: true,
+        },
+    ));
+    let mut lines = BufReader::new(client_r).lines();
+    send_json(
+        &mut client_w,
+        &json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1,"clientCapabilities":{}}}),
+    )
+    .await;
+    assert!(read_json(&mut lines).await.get("result").is_some());
+    send_json(
+        &mut client_w,
+        &json!({"jsonrpc":"2.0","id":2,"method":"session/new","params":{"cwd":"/tmp","mcpServers":[]}}),
+    )
+    .await;
+    let created = read_json(&mut lines).await;
+    let sid = created["result"]["sessionId"].as_str().unwrap();
+    for (id, prompt) in [(3, "reject requested model"), (4, "retry after failure")] {
+        send_json(
+            &mut client_w,
+            &json!({"jsonrpc":"2.0","id":id,"method":"session/prompt","params":{"sessionId":sid,"prompt":prompt}}),
+        )
+        .await;
+        loop {
+            let msg = read_json(&mut lines).await;
+            if msg["id"] == id {
+                if id == 3 {
+                    assert_eq!(msg["error"]["code"], -32000);
+                    assert_eq!(msg["error"]["message"], "400: model_not_found");
+                    assert!(msg.get("result").is_none());
+                } else {
+                    assert_eq!(msg["result"]["stopReason"], "end_turn");
+                }
+                break;
+            }
+        }
+    }
+    drop(client_w);
+    server.await.unwrap().unwrap();
 }
 
 #[tokio::test]
