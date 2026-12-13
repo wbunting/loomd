@@ -1596,7 +1596,7 @@ impl ServerState {
             "toolCall": {
                 "toolCallId": req.request_id,
                 "title": req.title,
-                "kind": req.tool_name.clone().unwrap_or_else(|| "other".to_owned()),
+                "kind": normalize_acp_tool_kind(req.tool_name.as_deref()),
                 "rawInput": req.raw_input.clone().unwrap_or(Value::Null)
             },
             "options": options_json
@@ -1733,6 +1733,35 @@ impl ServerState {
     }
 }
 
+fn normalize_acp_tool_kind(tool_name: Option<&str>) -> &'static str {
+    let Some(raw) = tool_name else {
+        return "other";
+    };
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "read" | "read_file" | "view_file" => "read",
+        "edit"
+        | "write"
+        | "edit_file"
+        | "write_file"
+        | "multiedit"
+        | "notebookedit"
+        | "item/filechange/requestapproval" => "edit",
+        "delete" | "remove" => "delete",
+        "move" | "rename" => "move",
+        "search" | "grep" | "glob" | "find" | "ls" => "search",
+        "execute"
+        | "bash"
+        | "shell"
+        | "run_command"
+        | "command"
+        | "item/commandexecution/requestapproval" => "execute",
+        "think" => "think",
+        "fetch" | "webfetch" | "websearch" => "fetch",
+        "switch_mode" => "switch_mode",
+        _ => "other",
+    }
+}
+
 fn extract_prompt_text(prompt: Option<&Value>) -> String {
     let Some(val) = prompt else {
         return String::new();
@@ -1785,5 +1814,25 @@ mod tests {
         assert!(extracted.contains("Hello"));
         assert!(extracted.contains("file:///a.rs"));
         assert!(extracted.contains("fn main() {}"));
+    }
+
+    #[test]
+    fn normalizes_provider_tool_names_to_acp_tool_kinds() {
+        assert_eq!(normalize_acp_tool_kind(Some("Bash")), "execute");
+        assert_eq!(
+            normalize_acp_tool_kind(Some("item/commandExecution/requestApproval")),
+            "execute"
+        );
+        assert_eq!(
+            normalize_acp_tool_kind(Some("item/fileChange/requestApproval")),
+            "edit"
+        );
+        assert_eq!(normalize_acp_tool_kind(Some("Edit")), "edit");
+        assert_eq!(normalize_acp_tool_kind(Some("Write")), "edit");
+        assert_eq!(normalize_acp_tool_kind(Some("Read")), "read");
+        assert_eq!(normalize_acp_tool_kind(Some("Grep")), "search");
+        assert_eq!(normalize_acp_tool_kind(Some("think")), "think");
+        assert_eq!(normalize_acp_tool_kind(Some("pi_confirm")), "other");
+        assert_eq!(normalize_acp_tool_kind(None), "other");
     }
 }

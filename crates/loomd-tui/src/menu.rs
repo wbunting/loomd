@@ -1289,7 +1289,7 @@ pub fn settings_items(s: SettingsSnapshot<'_>) -> Vec<MenuItem> {
                 ApprovalMode::Yolo => "Auto-approve all (yolo)",
                 ApprovalMode::Plan => "Plan / read-only",
             }.to_owned()),
-            detail: Some("Space/Enter changes the running driver policy. Yolo allows all tools and disables the Codex sandbox. Set [defaults].approval in config.toml to persist.".to_owned()),
+            detail: Some("Space/Enter changes the running driver policy (defaults to yolo, matching Pi). Yolo allows all tools and disables the Codex sandbox. Set [defaults].approval in config.toml to persist.".to_owned()),
             is_active: false,
             extra_search: "approval auto approve permission policy yolo".to_owned(),
             accepts_arg: false,

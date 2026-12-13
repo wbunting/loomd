@@ -5,9 +5,9 @@
 provider = "pi" # set to "auto" to use the ranking below by default
 # First choice first. Use the exact model ID accepted by each provider's CLI.
 # ranking = [{ provider = "agy" }, { provider = "pi", model = "vendor/model-id" }, { provider = "claude" }]
-# Auto-approve all tools with "yolo" (trusted workspaces only; disables Codex sandbox).
-# Change live in /settings → Tool approval or /approval yolo; config sets the startup default.
-approval = "ask" # ask | auto-edit | yolo | plan
+# Tool approval policy (defaults to "yolo", matching Pi's ungated default; disables Codex sandbox).
+# Set "ask", "auto-edit", or "plan" to require approvals, or change live in /settings → Tool approval or /approval <mode>.
+approval = "yolo" # yolo | auto-edit | ask | plan
 # store = "~/.local/share/loomd/sessions.db"
 
 [tui]

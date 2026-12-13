@@ -64,25 +64,27 @@ loomd
 
 ## Tool approval / auto-approve
 
-Open `/settings` → **Tool approval** and press Space/Enter to cycle the running
-session’s policy, or type `/approval yolo` to auto-approve all tools. Changes are
-session-local; set the startup default in `~/.config/loomd/config.toml` (or the
-project’s `.loomd.toml`) to keep it across launches:
+By default, `loomd` uses `yolo` (matching Pi's ungated default) and forwards that
+policy to every wrapped provider. Open `/settings` → **Tool approval** and press
+Space/Enter to cycle the running session’s policy, or type `/approval ask` (or
+`auto-edit`, `yolo`, `plan`) to change it live. Changes are session-local; set
+the startup default in `~/.config/loomd/config.toml` (or the project’s `.loomd.toml`)
+to keep a stricter default across launches:
 
 ```toml
 [defaults]
-approval = "yolo" # ask | auto-edit | yolo | plan
+approval = "yolo" # yolo | auto-edit | ask | plan
 ```
 
-For one launch, use `loomd --approval yolo`; headless mode also accepts
-`loomd run --yolo -p "your task"`. The default remains `ask`.
+For one launch, use `loomd --approval ask` (or `yolo`, `auto-edit`, `plan`); headless
+mode also accepts `loomd run --yolo -p "your task"` or `loomd run --approval ask -p "..."`.
 
 | Policy | Behavior |
 | --- | --- |
-| `ask` | Show permission requests from the wrapped CLI. |
-| `auto-edit` | Auto-approve file edits where supported; still ask for shell execution. |
-| `yolo` | Auto-approve all tool permission requests. **Only use with trusted tasks and workspaces.** |
-| `plan` | Request native planning/read-only behavior where supported; deny tool permission requests. |
+| `yolo` | **Default.** Auto-approve all tool permission requests (matching Pi). **Only use with trusted tasks and workspaces.** |
+| `auto-edit` | Auto-approve reads and file edits where supported; still ask for shell execution. |
+| `ask` | Auto-allow read-only tools where classified; prompt for edits and shell execution from the wrapped CLI. |
+| `plan` | Request native planning/read-only behavior where supported; allow read-only tools and deny mutating/shell permission requests. |
 
 Loomd forwards the policy rather than just changing the UI:
 
@@ -92,9 +94,15 @@ Loomd forwards the policy rather than just changing the UI:
   workspace-write/read-only on the next turn. Permission-request handling updates immediately,
   but changing modes does not revoke operations already running.
 - **Claude:** `--permission-mode` at startup and `set_permission_mode` over the
-  live control channel (`default`, `acceptEdits`, `bypassPermissions`, `plan`).
-- **ACP:** forwards compatible advertised `approval` config options; otherwise
-  applies the policy when handling `session/request_permission`.
+  live control channel (`default`, `acceptEdits`, `bypassPermissions`, `plan`), plus
+  client-boundary handling on `can_use_tool`.
+- **ACP (`agy`, `gemini`, `opencode`, …):** forwards compatible `approval` config
+  options, maps native permission/plan mode selectors (such as Antigravity's
+  `default`/`accept-edits`/`auto`/`plan` and OpenCode's `build`/`plan`) via
+  `session/set_config_option` or `session/set_mode`, and enforces the policy at the
+  client boundary on `session/request_permission` (auto-allowing read-only
+  `read`/`search`/`think` calls in `ask` and `plan`, and normalizing `toolCall.kind`
+  when re-forwarding permissions over `loomd acp`).
 - **Pi:** Pi has no native permission-mode RPC; applies to extension confirmation
   requests only. This does not add a sandbox or tool gate to Pi’s built-in tools.
 

@@ -308,6 +308,8 @@ for line in sys.stdin:
             "run",
             "--provider",
             "pi",
+            "--approval",
+            "ask",
             "-p",
             "trigger-pre-ui",
         ])
@@ -320,6 +322,67 @@ for line in sys.stdin:
     );
     assert!(
         String::from_utf8_lossy(&out.stdout).contains("CLI_PRE_UI_OK"),
+        "stdout: {}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+}
+
+#[test]
+fn cli_headless_defaults_to_yolo_matching_pi() {
+    let project = Project::new();
+    let store_path = project.0.join("sessions.db");
+    let script = project.0.join("pi-default-yolo.py");
+    let conf = project.0.join("conf.toml");
+    fs::write(
+        &script,
+        r#"
+import json, sys
+
+def emit(v):
+    print(json.dumps(v), flush=True)
+
+pending_prompt = None
+for line in sys.stdin:
+    m = json.loads(line)
+    cmd = m['type']
+    if cmd == 'get_state':
+        emit({'type': 'response', 'id': m['id'], 'command': cmd, 'success': True,
+              'data': {'model': {'id': 'opus', 'provider': 'ai-router'}, 'sessionId': 'cli-yolo', 'thinkingLevel': 'medium'}})
+    elif cmd == 'prompt':
+        pending_prompt = m['id']
+        emit({'type': 'extension_ui_request', 'id': 'cli-confirm', 'method': 'confirm', 'title': 'Run hook?'})
+    elif cmd == 'extension_ui_response':
+        assert m['id'] == 'cli-confirm' and m.get('confirmed') is True, m
+        emit({'type': 'response', 'id': pending_prompt, 'command': 'prompt', 'success': True, 'data': {'disposition': 'started'}})
+        emit({'type': 'agent_start'})
+        emit({'type': 'message_update', 'assistantMessageEvent': {'type': 'text_delta', 'delta': 'DEFAULT_YOLO_OK'}})
+        emit({'type': 'agent_end', 'messages': [{'role': 'assistant', 'stopReason': 'stop'}], 'willRetry': False})
+        emit({'type': 'agent_settled', 'aborted': False})
+    else:
+        emit({'type': 'response', 'id': m['id'], 'command': cmd, 'success': True, 'data': {}})
+"#,
+    )
+    .unwrap();
+    let cfg_text = format!(
+        "[defaults]\nprovider = 'pi'\nstore = '{}'\n[pi_compat]\nenabled = false\n\
+         [providers.pi]\ndriver = 'pi-rpc'\ncommand = ['python3', '-u', '{}']\n",
+        store_path.display(),
+        script.display()
+    );
+    fs::write(&conf, cfg_text).unwrap();
+
+    let out = Command::new(env!("CARGO_BIN_EXE_loomd"))
+        .current_dir(&project.0)
+        .args(["--config", "conf.toml", "run", "--provider", "pi", "-p", "hi"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&out.stdout).contains("DEFAULT_YOLO_OK"),
         "stdout: {}",
         String::from_utf8_lossy(&out.stdout)
     );

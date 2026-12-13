@@ -708,6 +708,20 @@ fn claude_permission_mode(mode: ApprovalMode) -> &'static str {
     }
 }
 
+fn is_claude_read_only_tool(tool_name: &str) -> bool {
+    matches!(
+        tool_name.to_ascii_lowercase().as_str(),
+        "read" | "glob" | "grep" | "ls" | "read_file" | "view_file"
+    )
+}
+
+fn is_claude_edit_tool(tool_name: &str) -> bool {
+    matches!(
+        tool_name.to_ascii_lowercase().as_str(),
+        "edit" | "write" | "multiedit" | "notebookedit" | "edit_file" | "write_file"
+    )
+}
+
 async fn handle_claude_control_request(
     approval_mode: ApprovalMode,
     msg: &Value,
@@ -730,32 +744,46 @@ async fn handle_claude_control_request(
         .to_owned();
     let input = req.get("input").cloned().unwrap_or_else(|| json!({}));
 
+    let allow_response = || {
+        json!({
+            "type": "control_response",
+            "response": {
+                "subtype": "success",
+                "request_id": req_id,
+                "response": { "behavior": "allow", "updatedInput": input }
+            }
+        })
+        .to_string()
+    };
+
     match approval_mode {
         ApprovalMode::Yolo => {
-            let _ = stdin_tx.send(
-                json!({
-                    "type": "control_response",
-                    "response": {
-                        "subtype": "success",
-                        "request_id": req_id,
-                        "response": { "behavior": "allow", "updatedInput": input }
-                    }
-                })
-                .to_string(),
-            );
+            let _ = stdin_tx.send(allow_response());
         }
         ApprovalMode::Plan => {
-            let _ = stdin_tx.send(
-                json!({
-                    "type": "control_response",
-                    "response": {
-                        "subtype": "success",
-                        "request_id": req_id,
-                        "response": { "behavior": "deny", "message": "Denied by plan mode" }
-                    }
-                })
-                .to_string(),
-            );
+            if is_claude_read_only_tool(&tool_name) {
+                let _ = stdin_tx.send(allow_response());
+            } else {
+                let _ = stdin_tx.send(
+                    json!({
+                        "type": "control_response",
+                        "response": {
+                            "subtype": "success",
+                            "request_id": req_id,
+                            "response": { "behavior": "deny", "message": "Denied by plan mode" }
+                        }
+                    })
+                    .to_string(),
+                );
+            }
+        }
+        ApprovalMode::AutoEdit
+            if is_claude_read_only_tool(&tool_name) || is_claude_edit_tool(&tool_name) =>
+        {
+            let _ = stdin_tx.send(allow_response());
+        }
+        ApprovalMode::Ask if is_claude_read_only_tool(&tool_name) => {
+            let _ = stdin_tx.send(allow_response());
         }
         ApprovalMode::Ask | ApprovalMode::AutoEdit => {
             pending_tool_inputs

@@ -26,6 +26,9 @@ struct PendingRpc {
     reply: oneshot::Sender<std::result::Result<Value, String>>,
     requested_model: Option<String>,
     requested_approval: Option<ApprovalMode>,
+    /// Mapped native permission-mode write: `(Some(config_id), value)` for `session/set_config_option`,
+    /// or `(None, mode_id)` for `session/set_mode`.
+    requested_mode: Option<(Option<String>, String)>,
 }
 type RpcPendingMap = Arc<Mutex<Option<HashMap<u64, PendingRpc>>>>;
 
@@ -34,13 +37,36 @@ struct PendingApproval {
     options: Vec<ApprovalOption>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum NativeApprovalTarget {
+    /// Wrapped agent advertises exact loomd-compatible `configId = "approval"` with all 4 modes.
+    ExactConfig { value: &'static str },
+    /// Wrapped agent advertises a permission/plan `configOptions` select (e.g. `agy` / `opencode` `id = "mode"`).
+    ModeConfig { config_id: String, value: String },
+    /// Wrapped agent advertises permission/plan `modes.availableModes` (updated via `session/set_mode`).
+    SessionMode { mode_id: String },
+}
+
+impl NativeApprovalTarget {
+    fn value(&self) -> &str {
+        match self {
+            Self::ExactConfig { value } => value,
+            Self::ModeConfig { value, .. } => value,
+            Self::SessionMode { mode_id } => mode_id,
+        }
+    }
+}
+
 /// Config options are replacement snapshots. Legacy models are independent and
 /// survive an options-only update. Publish raw and typed views under one lock.
 #[derive(Default)]
 struct Catalog {
-    // Once a native policy write succeeds, keep checking explicit reports of drift.
+    // Once a native exact-approval policy write succeeds, keep checking explicit reports of drift.
     controlled_approval: bool,
     options: Vec<Value>,
+    modes: Value,
+    // Best-effort mapped mode values rejected by the child, keyed by `"config:<id>:<val>"` or `"mode:<val>"`.
+    rejected_mapped_modes: HashSet<String>,
     legacy_models: Value,
     // A catalog-less agent can still acknowledge a model switch.
     confirmed_model: Option<String>,
@@ -53,7 +79,7 @@ struct Catalog {
 }
 
 impl Catalog {
-    fn supports_native_approval(&self) -> bool {
+    fn supports_exact_native_approval(&self) -> bool {
         fn has_choice(entries: &[Value], mode: &str) -> bool {
             entries
                 .iter()
@@ -71,26 +97,157 @@ impl Catalog {
                 })
         })
     }
+
+    fn exact_approval_active(&self) -> bool {
+        self.supports_exact_native_approval()
+            || (self.controlled_approval && self.options.iter().any(|o| o["id"] == "approval"))
+    }
+
+    fn mode_config_option(&self) -> Option<(&Value, String, Vec<String>)> {
+        if self.exact_approval_active() {
+            return None;
+        }
+        for option in &self.options {
+            let Some(id) = option["id"].as_str() else {
+                continue;
+            };
+            if matches!(id, "provider" | "approval") {
+                continue;
+            }
+            let is_mode = id == "mode" || option["category"].as_str() == Some("mode");
+            if !is_mode {
+                continue;
+            }
+            let Some(entries) = option["options"].as_array() else {
+                continue;
+            };
+            let choices = collect_acp_option_values(entries);
+            if has_permission_mode_choices(&choices) {
+                return Some((option, id.to_owned(), choices));
+            }
+        }
+        None
+    }
+
+    fn session_mode_choices(&self) -> Option<(Option<&str>, Vec<String>)> {
+        if self.exact_approval_active() || self.options.iter().any(|o| o["id"] == "provider") {
+            return None;
+        }
+        let entries = self.modes.get("availableModes")?.as_array()?;
+        let ids: Vec<String> = entries
+            .iter()
+            .filter_map(|entry| entry.get("id").and_then(Value::as_str).map(str::to_owned))
+            .collect();
+        if !has_permission_mode_choices(&ids) {
+            return None;
+        }
+        let current = self.modes.get("currentModeId").and_then(Value::as_str);
+        Some((current, ids))
+    }
+
+    fn owned_mode_config_id(&self) -> Option<String> {
+        self.mode_config_option().map(|(_, id, _)| id)
+    }
+
+    fn exposed_options(&self) -> Vec<Value> {
+        let owned_mode_id = self.owned_mode_config_id();
+        match owned_mode_id {
+            Some(ref hidden) => self
+                .options
+                .iter()
+                .filter(|opt| opt["id"].as_str() != Some(hidden.as_str()))
+                .cloned()
+                .collect(),
+            None => self.options.clone(),
+        }
+    }
+
+    fn native_approval_target(&self, mode: ApprovalMode) -> Option<NativeApprovalTarget> {
+        if self.supports_exact_native_approval() {
+            return Some(NativeApprovalTarget::ExactConfig {
+                value: mode.as_str(),
+            });
+        }
+        if self.exact_approval_active() {
+            return None;
+        }
+        if let Some((_, config_id, choices)) = self.mode_config_option()
+            && let Some(value) = select_permission_mode_value(&choices, mode)
+            && !self
+                .rejected_mapped_modes
+                .contains(&format!("config:{config_id}:{value}"))
+        {
+            return Some(NativeApprovalTarget::ModeConfig { config_id, value });
+        }
+        if let Some((_, ids)) = self.session_mode_choices()
+            && let Some(mode_id) = select_permission_mode_value(&ids, mode)
+            && !self
+                .rejected_mapped_modes
+                .contains(&format!("mode:{mode_id}"))
+        {
+            return Some(NativeApprovalTarget::SessionMode { mode_id });
+        }
+        None
+    }
+
+    fn current_target_value(&self, target: &NativeApprovalTarget) -> Option<&str> {
+        match target {
+            NativeApprovalTarget::ExactConfig { .. } => self
+                .options
+                .iter()
+                .find(|o| o["id"] == "approval")
+                .and_then(|o| o["currentValue"].as_str()),
+            NativeApprovalTarget::ModeConfig { config_id, .. } => self
+                .options
+                .iter()
+                .find(|o| o["id"].as_str() == Some(config_id.as_str()))
+                .and_then(|o| o["currentValue"].as_str()),
+            NativeApprovalTarget::SessionMode { .. } => {
+                self.modes.get("currentModeId").and_then(Value::as_str)
+            }
+        }
+    }
+
     // A removed selector cannot enforce a native policy. Keep the history bit
     // so an incompatible selector reappearing later is still checked for drift.
     fn approval_is_local(&self) -> bool {
-        !self.supports_native_approval()
-            && !(self.controlled_approval && self.options.iter().any(|o| o["id"] == "approval"))
+        !self.exact_approval_active()
+            && self.mode_config_option().is_none()
+            && self.session_mode_choices().is_none()
     }
-    fn approval_conflicts(&self, mode: ApprovalMode) -> bool {
-        if self.approval_is_local() {
+
+    fn approval_is_local_for(&self, mode: ApprovalMode) -> bool {
+        if self.exact_approval_active() {
             return false;
         }
-        self.options.iter().any(|o| {
-            o["id"] == "approval"
-                && o["currentValue"]
-                    .as_str()
-                    .is_some_and(|v| v != mode.as_str())
-        })
+        match self.native_approval_target(mode) {
+            None => true,
+            Some(target) => self.current_target_value(&target) == Some(target.value()),
+        }
     }
+
+    fn approval_conflicts(&self, mode: ApprovalMode) -> bool {
+        if self.exact_approval_active() {
+            return self.options.iter().any(|o| {
+                o["id"] == "approval"
+                    && o["currentValue"]
+                        .as_str()
+                        .is_some_and(|v| v != mode.as_str())
+            });
+        }
+        if let Some(target) = self.native_approval_target(mode) {
+            return self
+                .current_target_value(&target)
+                .is_some_and(|v| v != target.value());
+        }
+        false
+    }
+
     /// Return whether an observer's catalog changed, not merely whether the
     /// provider sent a snapshot. Some children echo it on every policy write.
     fn apply(&mut self, payload: &Value) -> bool {
+        let prev_mode_choices = self.mode_config_option().map(|(_, id, c)| (id, c));
+        let prev_session_modes = self.modes.get("availableModes").cloned();
         let changed = payload["configOptions"]
             .as_array()
             .is_some_and(|opts| opts != &self.options)
@@ -106,6 +263,24 @@ impl Catalog {
         }
         if let Some(models) = payload.get("models") {
             self.legacy_models = models.clone();
+        }
+        if let Some(modes) = payload.get("modes")
+            && modes.is_object()
+        {
+            self.modes = modes.clone();
+        }
+        if payload.get("sessionUpdate").and_then(Value::as_str) == Some("current_mode_update")
+            && let Some(mode_id) = payload.get("currentModeId").and_then(Value::as_str)
+        {
+            if !self.modes.is_object() {
+                self.modes = json!({});
+            }
+            self.modes["currentModeId"] = json!(mode_id);
+        }
+        if self.mode_config_option().map(|(_, id, c)| (id, c)) != prev_mode_choices
+            || self.modes.get("availableModes") != prev_session_modes.as_ref()
+        {
+            self.rejected_mapped_modes.clear();
         }
         let had_selector = self.model_id.is_some();
         (self.current_model, self.model_id, self.models) = extract_acp_models(
@@ -227,6 +402,7 @@ impl AcpSession {
                 }),
                 Some(model),
                 None,
+                None,
             )
             .await;
 
@@ -240,6 +416,7 @@ impl AcpSession {
                 }),
                 Some(model),
                 None,
+                None,
             )
             .await?;
         }
@@ -250,7 +427,7 @@ impl AcpSession {
             .inspect_err(|_| self.notify_config_change())
     }
     async fn rpc_call(&self, method: &str, params: Value) -> Result<Value> {
-        self.rpc(method, params, None, None).await
+        self.rpc(method, params, None, None, None).await
     }
     async fn rpc(
         &self,
@@ -258,6 +435,7 @@ impl AcpSession {
         params: Value,
         model: Option<&str>,
         approval: Option<ApprovalMode>,
+        requested_mode: Option<(Option<String>, String)>,
     ) -> Result<Value> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = oneshot::channel();
@@ -275,6 +453,7 @@ impl AcpSession {
                     reply: tx,
                     requested_model: model.map(str::to_owned),
                     requested_approval: approval,
+                    requested_mode,
                 },
             );
 
@@ -303,21 +482,105 @@ impl AcpSession {
     }
 
     async fn enforce_approval(&self, mode: ApprovalMode, force: bool) -> Result<()> {
-        let (supported, conflict) = {
+        let (target, current, conflict) = {
             let c = self.catalog.read().unwrap();
-            (c.supports_native_approval(), c.approval_conflicts(mode))
+            let target = c.native_approval_target(mode);
+            let current = target
+                .as_ref()
+                .and_then(|t| c.current_target_value(t).map(str::to_owned));
+            (target, current, c.approval_conflicts(mode))
         };
-        if supported && (force || conflict) {
-            self.rpc("session/set_config_option", json!({"sessionId":self.session_id.read().await.clone(),"configId":"approval","value":mode.as_str()}), None, Some(mode)).await?;
-        }
-        if self.catalog.read().unwrap().approval_conflicts(mode) {
-            return Err(CoreError::Protocol {
-                provider: self.provider_name.clone(),
-                message: format!(
-                    "wrapped agent did not confirm approval policy {}",
-                    mode.as_str()
-                ),
-            });
+        let sid = self.session_id.read().await.clone();
+        match target {
+            Some(NativeApprovalTarget::ExactConfig { value }) => {
+                if force || conflict {
+                    self.rpc(
+                        "session/set_config_option",
+                        json!({"sessionId": sid, "configId": "approval", "value": value}),
+                        None,
+                        Some(mode),
+                        None,
+                    )
+                    .await?;
+                }
+                if self.catalog.read().unwrap().approval_conflicts(mode) {
+                    return Err(CoreError::Protocol {
+                        provider: self.provider_name.clone(),
+                        message: format!(
+                            "wrapped agent did not confirm approval policy {}",
+                            mode.as_str()
+                        ),
+                    });
+                }
+            }
+            Some(NativeApprovalTarget::ModeConfig { config_id, value }) => {
+                if current.as_deref() != Some(value.as_str()) {
+                    let res = self
+                        .rpc(
+                            "session/set_config_option",
+                            json!({"sessionId": sid, "configId": config_id, "value": value}),
+                            None,
+                            None,
+                            Some((Some(config_id.clone()), value.clone())),
+                        )
+                        .await;
+                    if let Err(CoreError::Protocol { message, .. }) = res {
+                        tracing::warn!(
+                            provider = %self.provider_name,
+                            config_id = %config_id,
+                            value = %value,
+                            %message,
+                            "wrapped ACP agent rejected mapped permission mode; falling back to client-boundary policy"
+                        );
+                        self.catalog
+                            .write()
+                            .unwrap()
+                            .rejected_mapped_modes
+                            .insert(format!("config:{config_id}:{value}"));
+                    } else {
+                        res?;
+                    }
+                }
+            }
+            Some(NativeApprovalTarget::SessionMode { mode_id }) => {
+                if current.as_deref() != Some(mode_id.as_str()) {
+                    let res = self
+                        .rpc(
+                            "session/set_mode",
+                            json!({"sessionId": sid, "modeId": mode_id}),
+                            None,
+                            None,
+                            Some((None, mode_id.clone())),
+                        )
+                        .await;
+                    if let Err(CoreError::Protocol { message, .. }) = res {
+                        tracing::warn!(
+                            provider = %self.provider_name,
+                            mode_id = %mode_id,
+                            %message,
+                            "wrapped ACP agent rejected mapped session mode; falling back to client-boundary policy"
+                        );
+                        self.catalog
+                            .write()
+                            .unwrap()
+                            .rejected_mapped_modes
+                            .insert(format!("mode:{mode_id}"));
+                    } else {
+                        res?;
+                    }
+                }
+            }
+            None => {
+                if self.catalog.read().unwrap().approval_conflicts(mode) {
+                    return Err(CoreError::Protocol {
+                        provider: self.provider_name.clone(),
+                        message: format!(
+                            "wrapped agent did not confirm approval policy {}",
+                            mode.as_str()
+                        ),
+                    });
+                }
+            }
         }
         Ok(())
     }
@@ -411,6 +674,7 @@ impl ProviderDriver for AcpDriver {
 
         tokio::spawn(async move {
             let mut lines = spawned.stdout.lines();
+            let mut tool_kinds: HashMap<String, String> = HashMap::new();
             while let Ok(Some(line)) = lines.next_line().await {
                 let trimmed = line.trim();
                 if trimmed.is_empty() || !trimmed.starts_with('{') {
@@ -423,7 +687,11 @@ impl ProviderDriver for AcpDriver {
 
                 let snapshot_changed = if let Some(snapshot) =
                     msg.get("result").or_else(|| msg.pointer("/params/update"))
-                    && (snapshot["configOptions"].is_array() || snapshot.get("models").is_some())
+                    && (snapshot["configOptions"].is_array()
+                        || snapshot.get("models").is_some()
+                        || snapshot.get("modes").is_some()
+                        || snapshot.get("sessionUpdate").and_then(Value::as_str)
+                            == Some("current_mode_update"))
                 {
                     reader_catalog.write().unwrap().apply(snapshot)
                 } else {
@@ -485,6 +753,24 @@ impl ProviderDriver for AcpDriver {
                                     reader_config_changes.send_modify(|n| *n = n.wrapping_add(1));
                                 }
                             }
+                            if let Some((cfg_id, val)) = pending.requested_mode {
+                                let mut catalog = reader_catalog.write().unwrap();
+                                if let Some(cfg_id) = cfg_id {
+                                    if !result["configOptions"].is_array()
+                                        && let Some(o) = catalog
+                                            .options
+                                            .iter_mut()
+                                            .find(|o| o["id"].as_str() == Some(cfg_id.as_str()))
+                                    {
+                                        o["currentValue"] = json!(val);
+                                    }
+                                } else {
+                                    if !catalog.modes.is_object() {
+                                        catalog.modes = json!({});
+                                    }
+                                    catalog.modes["currentModeId"] = json!(val);
+                                }
+                            }
                             let _ = pending.reply.send(Ok(result));
                         }
                     }
@@ -502,14 +788,21 @@ impl ProviderDriver for AcpDriver {
                             rpc_id,
                             method,
                             &params,
+                            &tool_kinds,
                             &reader_stdin,
                             &reader_approvals,
                             &reader_events,
                         )
                         .await;
                     } else {
-                        handle_acp_notification(&reader_provider, method, &params, &reader_events)
-                            .await;
+                        handle_acp_notification(
+                            &reader_provider,
+                            method,
+                            &params,
+                            &mut tool_kinds,
+                            &reader_events,
+                        )
+                        .await;
                     }
                 }
             }
@@ -834,6 +1127,7 @@ impl DriverSession for AcpSession {
                     reply: tx,
                     requested_model: None,
                     requested_approval: None,
+                    requested_mode: None,
                 },
             );
             context.take();
@@ -921,7 +1215,7 @@ impl DriverSession for AcpSession {
 
     fn set_local_approval(&self, mode: ApprovalMode) -> bool {
         let catalog = self.catalog.read().unwrap();
-        if !catalog.approval_is_local() {
+        if !catalog.approval_is_local_for(mode) {
             return false;
         }
         let mut policy = self.approval_mode.write().unwrap();
@@ -964,7 +1258,7 @@ impl DriverSession for AcpSession {
     }
 
     async fn config_options_for_write(&self) -> Result<Vec<Value>> {
-        Ok(self.catalog.read().unwrap().options.clone())
+        Ok(self.catalog.read().unwrap().exposed_options())
     }
 
     async fn config_options(&self) -> Result<Vec<Value>> {
@@ -973,12 +1267,12 @@ impl DriverSession for AcpSession {
         {
             let catalog = self.catalog.read().unwrap();
             if catalog.approval_is_local() {
-                return Ok(catalog.options.clone());
+                return Ok(catalog.exposed_options());
             }
         }
         let _gate = self.config_gate.lock().await;
         self.reconcile_approval().await?;
-        Ok(self.catalog.read().unwrap().options.clone())
+        Ok(self.catalog.read().unwrap().exposed_options())
     }
 
     async fn set_config_option(&self, id: &str, value: &Value) -> Result<()> {
@@ -1049,33 +1343,47 @@ async fn handle_acp_server_request(
     rpc_id: Value,
     method: &str,
     params: &Value,
+    tool_kinds: &HashMap<String, String>,
     stdin_tx: &mpsc::UnboundedSender<String>,
     pending_approvals: &Arc<Mutex<HashMap<String, PendingApproval>>>,
     events_tx: &mpsc::UnboundedSender<RuntimeEvent>,
 ) {
     if method == "session/request_permission" {
-        let title = params
-            .pointer("/toolCall/title")
-            .and_then(Value::as_str)
-            .or_else(|| params.pointer("/toolCall/kind").and_then(Value::as_str))
-            .unwrap_or("Tool permission")
-            .to_owned();
+        let tool_call_id = params.pointer("/toolCall/toolCallId").and_then(Value::as_str);
         let tool_kind = params
             .pointer("/toolCall/kind")
             .and_then(Value::as_str)
-            .map(str::to_owned);
+            .filter(|k| !k.trim().is_empty())
+            .map(str::to_owned)
+            .or_else(|| tool_call_id.and_then(|id| tool_kinds.get(id).cloned()));
+        let title = params
+            .pointer("/toolCall/title")
+            .and_then(Value::as_str)
+            .or(tool_kind.as_deref())
+            .unwrap_or("Tool permission")
+            .to_owned();
         let raw_input = params.pointer("/toolCall/rawInput").cloned();
 
         let options = parse_acp_options(params.get("options"));
 
-        // Auto-resolve when approval policy dictates.
+        // Auto-resolve when approval policy dictates (matching T3 Code's client-boundary rules:
+        // read-only tools auto-allow across all modes; edits auto-allow in auto-edit; all auto-allow in yolo).
         let auto_decision = match approval_mode {
             ApprovalMode::Yolo => Some(ApprovalDecision::AllowOnce { option_id: None }),
-            ApprovalMode::Plan => Some(ApprovalDecision::Deny {
-                option_id: None,
-                reason: Some("denied by plan mode".to_owned()),
-            }),
+            ApprovalMode::Plan => {
+                if is_read_only_kind(tool_kind.as_deref()) {
+                    Some(ApprovalDecision::AllowOnce { option_id: None })
+                } else {
+                    Some(ApprovalDecision::Deny {
+                        option_id: None,
+                        reason: Some("denied by plan mode".to_owned()),
+                    })
+                }
+            }
             ApprovalMode::AutoEdit if is_edit_or_read_kind(tool_kind.as_deref()) => {
+                Some(ApprovalDecision::AllowOnce { option_id: None })
+            }
+            ApprovalMode::Ask if is_read_only_kind(tool_kind.as_deref()) => {
                 Some(ApprovalDecision::AllowOnce { option_id: None })
             }
             ApprovalMode::Ask | ApprovalMode::AutoEdit => None,
@@ -1127,6 +1435,7 @@ async fn handle_acp_notification(
     provider: &str,
     method: &str,
     params: &Value,
+    tool_kinds: &mut HashMap<String, String>,
     events_tx: &mpsc::UnboundedSender<RuntimeEvent>,
 ) {
     if method != "session/update" {
@@ -1142,7 +1451,7 @@ async fn handle_acp_notification(
 
     match kind {
         // Already applied to the latest snapshot and delivered via the watch channel.
-        "config_option_update" => {}
+        "config_option_update" | "current_mode_update" => {}
         "agent_message_chunk" => {
             if let Some(text) = update.pointer("/content/text").and_then(Value::as_str)
                 && !text.is_empty()
@@ -1176,7 +1485,14 @@ async fn handle_acp_notification(
             let tool_kind = update
                 .get("kind")
                 .and_then(Value::as_str)
+                .filter(|k| !k.trim().is_empty())
                 .map(str::to_owned);
+            if let Some(ref tk) = tool_kind {
+                if tool_kinds.len() >= 1024 {
+                    tool_kinds.clear();
+                }
+                tool_kinds.insert(id.clone(), tk.clone());
+            }
             let status = match update.get("status").and_then(Value::as_str) {
                 Some("in_progress") => ToolCallStatus::InProgress,
                 Some("completed") => ToolCallStatus::Completed,
@@ -1318,11 +1634,113 @@ fn decision_to_acp_outcome(options: &[ApprovalOption], decision: &ApprovalDecisi
     }
 }
 
-fn is_edit_or_read_kind(kind: Option<&str>) -> bool {
+fn collect_acp_option_values(entries: &[Value]) -> Vec<String> {
+    let mut out = Vec::new();
+    for entry in entries {
+        if let Some(group) = entry["options"].as_array() {
+            out.extend(collect_acp_option_values(group));
+        } else if let Some(val) = entry["value"].as_str() {
+            out.push(val.to_owned());
+        }
+    }
+    out
+}
+
+fn normalize_mode_token(raw: &str) -> String {
+    let tail = raw.rsplit('#').next().unwrap_or(raw).trim();
+    let mut out = String::with_capacity(tail.len());
+    for ch in tail.chars() {
+        if ch == '_' || ch == ' ' {
+            out.push('-');
+        } else {
+            out.extend(ch.to_lowercase());
+        }
+    }
+    out
+}
+
+fn is_permission_mode_token(norm: &str) -> bool {
+    matches!(
+        norm,
+        "plan"
+            | "architect"
+            | "read-only"
+            | "readonly"
+            | "yolo"
+            | "bypass"
+            | "bypass-permissions"
+            | "bypasspermissions"
+            | "full-access"
+            | "fullaccess"
+            | "dont-ask"
+            | "dontask"
+            | "auto"
+            | "auto-edit"
+            | "autoedit"
+            | "accept-edits"
+            | "acceptedits"
+            | "ask"
+    )
+}
+
+fn has_permission_mode_choices(choices: &[String]) -> bool {
+    choices
+        .iter()
+        .any(|c| is_permission_mode_token(&normalize_mode_token(c)))
+}
+
+fn select_permission_mode_value(choices: &[String], mode: ApprovalMode) -> Option<String> {
+    if !has_permission_mode_choices(choices) {
+        return None;
+    }
+    let tiers: &[&[&str]] = match mode {
+        ApprovalMode::Yolo => &[
+            &[
+                "yolo",
+                "bypass-permissions",
+                "bypasspermissions",
+                "bypass",
+                "full-access",
+                "fullaccess",
+                "dont-ask",
+                "dontask",
+            ],
+            &["auto"],
+            // Restore out of plan mode when the agent only exposes build/default vs plan (e.g. OpenCode).
+            &["build", "agent", "code", "default", "ask"],
+        ],
+        ApprovalMode::AutoEdit => &[
+            &["auto-edit", "autoedit", "accept-edits", "acceptedits"],
+            // Restore out of plan mode without escalating to yolo/auto.
+            &["build", "agent", "code", "default", "ask"],
+        ],
+        ApprovalMode::Ask => &[&["ask", "default"], &["build", "agent", "code"]],
+        ApprovalMode::Plan => &[&["plan", "architect", "read-only", "readonly"]],
+    };
+    for tier in tiers {
+        if let Some(found) = choices
+            .iter()
+            .find(|c| tier.contains(&normalize_mode_token(c).as_str()))
+        {
+            return Some(found.clone());
+        }
+    }
+    None
+}
+
+fn is_read_only_kind(kind: Option<&str>) -> bool {
     matches!(
         kind.map(str::to_ascii_lowercase).as_deref(),
-        Some("read" | "edit" | "write" | "search" | "fetch" | "think")
+        Some("read" | "search" | "think")
     )
+}
+
+fn is_edit_or_read_kind(kind: Option<&str>) -> bool {
+    is_read_only_kind(kind)
+        || matches!(
+            kind.map(str::to_ascii_lowercase).as_deref(),
+            Some("edit" | "write" | "delete" | "move" | "fetch")
+        )
 }
 
 fn format_acp_mcp_servers(servers: &[McpServerSpec]) -> Vec<Value> {
