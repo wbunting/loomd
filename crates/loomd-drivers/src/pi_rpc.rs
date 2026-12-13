@@ -112,6 +112,13 @@ fn is_pi_already_processing_error(message: &str) -> bool {
     lower.contains("already processing") && lower.contains("streamingbehavior")
 }
 
+fn is_pi_compacting_error(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    lower.contains("compaction is in progress")
+        || lower.contains("while compaction")
+        || lower.contains("while compacting")
+}
+
 /// Native Pi Coding Agent JSONL RPC driver (`pi --mode rpc`).
 #[derive(Debug, Default)]
 pub struct PiRpcDriver;
@@ -145,6 +152,8 @@ pub struct PiRpcSession {
     events_tx: Arc<std::sync::Mutex<Option<mpsc::UnboundedSender<RuntimeEvent>>>>,
     run_active: Arc<AtomicBool>,
     run_state_tx: watch::Sender<bool>,
+    compacting: Arc<AtomicBool>,
+    compacting_state_tx: watch::Sender<bool>,
     uses_agent_settled: Arc<AtomicBool>,
     prompt_phase: Arc<std::sync::Mutex<PromptPhase>>,
     pending_dispatches: Arc<AtomicUsize>,
@@ -216,10 +225,29 @@ impl PiRpcSession {
 
         let mut force_follow_up = false;
         let mut run_state_rx = self.run_state_tx.subscribe();
+        let mut compacting_state_rx = self.compacting_state_tx.subscribe();
 
         for _ in 0..8 {
             if *self.prompt_epoch.borrow() != epoch {
                 return Ok(PromptDispatch::CancelledBeforeSend);
+            }
+
+            if self.compacting.load(Ordering::Acquire) {
+                let wait_compaction =
+                    compacting_state_rx.wait_for(|is_compacting| !*is_compacting);
+                tokio::select! {
+                    biased;
+                    _ = cancelled.changed() => return Ok(PromptDispatch::CancelledBeforeSend),
+                    res = wait_compaction => {
+                        if res.is_err() {
+                            return Err(CoreError::ProcessExited {
+                                provider: self.provider_name.clone(),
+                                detail: "pi process exited while waiting for compaction".into(),
+                            });
+                        }
+                    }
+                }
+                continue;
             }
 
             // Take a single snapshot of busy state and settlement support so an
@@ -264,9 +292,10 @@ impl PiRpcSession {
                     return Ok(PromptDispatch::CancelledBeforeSend);
                 }
                 let mut phase = self.prompt_phase.lock().unwrap();
+                let currently_compacting = self.compacting.load(Ordering::Acquire);
                 let currently_active = self.run_active.load(Ordering::Acquire);
                 let currently_settled = self.uses_agent_settled.load(Ordering::Acquire);
-                if currently_active && !currently_settled {
+                if currently_compacting || (currently_active && !currently_settled) {
                     need_idle_wait = true;
                 } else {
                     let pending = table.as_mut().ok_or_else(|| CoreError::ProcessExited {
@@ -328,6 +357,22 @@ impl PiRpcSession {
 
             match rpc_res {
                 Ok(_) => return Ok(PromptDispatch::Sent),
+                Err(CoreError::Protocol { ref message, .. })
+                    if is_pi_compacting_error(message) =>
+                {
+                    if *self.prompt_epoch.borrow() != epoch {
+                        return Ok(PromptDispatch::CancelledBeforeSend);
+                    }
+                    if self.compacting.load(Ordering::Acquire) {
+                        continue;
+                    }
+                    let _busy = tokio::select! {
+                        biased;
+                        _ = cancelled.changed() => return Ok(PromptDispatch::CancelledBeforeSend),
+                        busy = self.query_provider_busy() => busy,
+                    };
+                    continue;
+                }
                 Err(CoreError::Protocol { ref message, .. })
                     if is_pi_already_processing_error(message) && !force_follow_up =>
                 {
@@ -447,6 +492,10 @@ impl ProviderDriver for PiRpcDriver {
         let reader_run_active = Arc::clone(&run_active);
         let (run_state_tx, _) = watch::channel(false);
         let reader_run_state_tx = run_state_tx.clone();
+        let compacting = Arc::new(AtomicBool::new(false));
+        let reader_compacting = Arc::clone(&compacting);
+        let (compacting_state_tx, _) = watch::channel(false);
+        let reader_compacting_state_tx = compacting_state_tx.clone();
         let uses_agent_settled_flag = Arc::new(AtomicBool::new(false));
         let reader_uses_agent_settled = Arc::clone(&uses_agent_settled_flag);
         let prompt_phase = Arc::new(std::sync::Mutex::new(PromptPhase::Idle));
@@ -466,6 +515,10 @@ impl ProviderDriver for PiRpcDriver {
             let set_run_active = |active: bool| {
                 reader_run_active.store(active, Ordering::Release);
                 let _ = reader_run_state_tx.send_replace(active);
+            };
+            let set_compacting = |active: bool| {
+                reader_compacting.store(active, Ordering::Release);
+                let _ = reader_compacting_state_tx.send_replace(active);
             };
 
             let record_completion_locked = |phase: &mut PromptPhase,
@@ -590,13 +643,20 @@ impl ProviderDriver for PiRpcDriver {
                                 let data = msg.get("data").cloned().unwrap_or(Value::Null);
                                 match pending.kind {
                                     PiRpcKind::GetState => {
-                                        if data.get("isStreaming").and_then(Value::as_bool)
-                                            == Some(true)
-                                            || data.get("isCompacting").and_then(Value::as_bool)
-                                                == Some(true)
-                                        {
+                                        let streaming =
+                                            data.get("isStreaming").and_then(Value::as_bool)
+                                                == Some(true);
+                                        let is_compacting =
+                                            data.get("isCompacting").and_then(Value::as_bool)
+                                                == Some(true);
+                                        if streaming || is_compacting {
                                             let _phase = reader_prompt_phase.lock().unwrap();
-                                            set_run_active(true);
+                                            if streaming {
+                                                set_run_active(true);
+                                            }
+                                            if is_compacting {
+                                                set_compacting(true);
+                                            }
                                         }
                                     }
                                     PiRpcKind::Prompt => {
@@ -735,7 +795,11 @@ impl ProviderDriver for PiRpcDriver {
                     }
                     "compaction_start" => {
                         let _phase = reader_prompt_phase.lock().unwrap();
-                        set_run_active(true);
+                        set_compacting(true);
+                    }
+                    "compaction_end" => {
+                        let _phase = reader_prompt_phase.lock().unwrap();
+                        set_compacting(false);
                     }
                     "auto_retry_end" => match msg.get("success").and_then(Value::as_bool) {
                         Some(true) => {
@@ -972,6 +1036,7 @@ impl ProviderDriver for PiRpcDriver {
                         }
                         emitted_for_last_agent_end = false;
                         set_run_active(false);
+                        set_compacting(false);
                     }
                     _ => {
                         tracing::trace!(provider = %reader_provider, %msg_type, "pi event");
@@ -984,6 +1049,7 @@ impl ProviderDriver for PiRpcDriver {
                 let mut phase = reader_prompt_phase.lock().unwrap();
                 *phase = PromptPhase::Idle;
                 set_run_active(false);
+                set_compacting(false);
             }
             reader_rpc.lock().await.take();
             reader_events_slot.lock().unwrap().take();
@@ -1000,6 +1066,8 @@ impl ProviderDriver for PiRpcDriver {
             events_tx: session_events_tx,
             run_active,
             run_state_tx,
+            compacting,
+            compacting_state_tx,
             uses_agent_settled: uses_agent_settled_flag,
             prompt_phase,
             pending_dispatches,
@@ -1828,6 +1896,7 @@ mod tests {
         let (events_tx, _events_rx) = mpsc::unbounded_channel();
         let (stdin_tx, stdin_rx) = mpsc::unbounded_channel();
         let (run_state_tx, _) = watch::channel(false);
+        let (compacting_state_tx, _) = watch::channel(false);
         let (prompt_epoch, _) = watch::channel(0u64);
         let child = tokio::process::Command::new("sh")
             .args(["-c", "exit 0"])
@@ -1844,6 +1913,8 @@ mod tests {
             events_tx: Arc::new(std::sync::Mutex::new(Some(events_tx))),
             run_active: Arc::new(AtomicBool::new(false)),
             run_state_tx,
+            compacting: Arc::new(AtomicBool::new(false)),
+            compacting_state_tx,
             uses_agent_settled: Arc::new(AtomicBool::new(false)),
             prompt_phase: Arc::new(std::sync::Mutex::new(PromptPhase::Idle)),
             pending_dispatches: Arc::new(AtomicUsize::new(0)),
@@ -2335,6 +2406,261 @@ for line in sys.stdin:
         .unwrap();
         assert_eq!(done, StopReason::EndTurn);
 
+        let _ = session.close().await;
+    }
+
+    #[tokio::test]
+    async fn standalone_compaction_waits_for_compaction_end_without_latching_run_active() {
+        let compact_started = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let release_compact = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let script = r#"
+import json, socket, sys, threading
+
+model = {'id': 'gpt-6.2-sol', 'provider': 'ai-router'}
+compacting = False
+
+def emit(x):
+    print(json.dumps(x), flush=True)
+
+def run_standalone_compaction():
+    global compacting
+    compacting = True
+    emit({'type': 'compaction_start', 'reason': 'manual'})
+    s = socket.create_connection(('127.0.0.1', COMPACT_START_PORT))
+    s.close()
+    s2 = socket.create_connection(('127.0.0.1', RELEASE_COMPACT_PORT))
+    s2.recv(1)
+    s2.close()
+    compacting = False
+    emit({'type': 'compaction_end', 'reason': 'manual', 'aborted': False, 'willRetry': False})
+
+for line in sys.stdin:
+    m = json.loads(line)
+    cmd = m['type']
+    if cmd == 'get_state':
+        emit({'type': 'response', 'id': m['id'], 'command': cmd, 'success': True,
+              'data': {'model': model, 'sessionId': 'compact-standalone', 'thinkingLevel': 'medium',
+                       'isStreaming': False, 'isCompacting': compacting}})
+        threading.Thread(target=run_standalone_compaction, daemon=True).start()
+    elif cmd == 'prompt':
+        if compacting:
+            emit({'type': 'response', 'id': m['id'], 'command': cmd, 'success': False,
+                  'error': 'Cannot submit a prompt while compaction is in progress. Wait for compaction to finish and retry.'})
+            continue
+        assert 'streamingBehavior' not in m, f"idle prompt after compaction must not send streamingBehavior: {m}"
+        emit({'type': 'response', 'id': m['id'], 'command': cmd, 'success': True, 'data': {'disposition': 'started'}})
+        emit({'type': 'agent_start'})
+        emit({'type': 'message_update', 'assistantMessageEvent': {'type': 'text_delta', 'delta': 'AFTER_COMPACT'}})
+        emit({'type': 'agent_end', 'messages': [{'role': 'assistant', 'stopReason': 'stop'}], 'willRetry': False})
+        emit({'type': 'agent_settled', 'aborted': False})
+    else:
+        emit({'type': 'response', 'id': m['id'], 'command': cmd, 'success': True, 'data': {}})
+"#
+        .replace(
+            "COMPACT_START_PORT",
+            &compact_started.local_addr().unwrap().port().to_string(),
+        )
+        .replace(
+            "RELEASE_COMPACT_PORT",
+            &release_compact.local_addr().unwrap().port().to_string(),
+        );
+
+        let cfg = ProviderConfig {
+            enabled: Some(true),
+            driver: loomd_core::DriverKind::PiRpc,
+            command: vec!["python3".into(), "-u".into(), "-c".into(), script],
+            env: Default::default(),
+            model: None,
+            description: None,
+        };
+        let opts = SessionStartOptions::new(
+            "pi".to_owned(),
+            PathBuf::from("/tmp"),
+            ApprovalMode::Yolo,
+            None,
+            None,
+        );
+        let (session, mut events_rx) = PiRpcDriver::default()
+            .start_session(&cfg, opts)
+            .await
+            .unwrap();
+
+        let (_start_conn, _) =
+            tokio::time::timeout(std::time::Duration::from_secs(5), compact_started.accept())
+                .await
+                .unwrap()
+                .unwrap();
+        let (release_conn, _) =
+            tokio::time::timeout(std::time::Duration::from_secs(5), release_compact.accept())
+                .await
+                .unwrap()
+                .unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+
+        let dispatch_session = Arc::clone(&session);
+        let dispatch_task =
+            tokio::spawn(async move { dispatch_session.dispatch_prompt("go").await });
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        assert!(
+            !dispatch_task.is_finished(),
+            "prompt must wait until compaction_end"
+        );
+
+        // Release compaction_end and confirm prompt dispatches cleanly as idle.
+        drop(release_conn);
+        let dispatch = tokio::time::timeout(std::time::Duration::from_secs(5), dispatch_task)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(dispatch, PromptDispatch::Sent);
+
+        let mut text = String::new();
+        let done = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                match events_rx.recv().await {
+                    Some(RuntimeEvent::TextDelta { text: delta }) => text.push_str(&delta),
+                    Some(RuntimeEvent::TurnCompleted { stop_reason, .. }) => break stop_reason,
+                    Some(_) => {}
+                    None => panic!("event stream closed before TurnCompleted"),
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(done, StopReason::EndTurn);
+        assert_eq!(text, "AFTER_COMPACT");
+        let _ = session.close().await;
+    }
+
+    #[tokio::test]
+    async fn prompt_compaction_race_waits_for_compaction_end_and_retries() {
+        let release_compact = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let script = r#"
+import json, socket, sys, threading
+
+model = {'id': 'gpt-6.2-sol', 'provider': 'ai-router'}
+compacting = False
+rejected_once = False
+
+def emit(x):
+    print(json.dumps(x), flush=True)
+
+def finish_compaction():
+    global compacting
+    s = socket.create_connection(('127.0.0.1', RELEASE_COMPACT_PORT))
+    s.recv(1)
+    s.close()
+    compacting = False
+    emit({'type': 'compaction_end', 'reason': 'manual', 'aborted': False, 'willRetry': False})
+
+for line in sys.stdin:
+    m = json.loads(line)
+    cmd = m['type']
+    if cmd == 'get_state':
+        emit({'type': 'response', 'id': m['id'], 'command': cmd, 'success': True,
+              'data': {'model': model, 'sessionId': 'compact-race', 'thinkingLevel': 'medium',
+                       'isStreaming': False, 'isCompacting': compacting}})
+    elif cmd == 'prompt':
+        if m['message'] == 'turn-1':
+            emit({'type': 'response', 'id': m['id'], 'command': cmd, 'success': True, 'data': {'disposition': 'started'}})
+            emit({'type': 'agent_start'})
+            emit({'type': 'agent_end', 'messages': [{'role': 'assistant', 'stopReason': 'stop'}], 'willRetry': False})
+            emit({'type': 'agent_settled', 'aborted': False})
+        elif m['message'] == 'turn-2' and not rejected_once:
+            rejected_once = True
+            compacting = True
+            threading.Thread(target=finish_compaction, daemon=True).start()
+            emit({'type': 'response', 'id': m['id'], 'command': cmd, 'success': False,
+                  'error': 'Cannot submit a prompt while compaction is in progress. Wait for compaction to finish and retry.'})
+        else:
+            assert not compacting, "retry must wait until compaction completes"
+            assert 'streamingBehavior' not in m, f"idle post-compaction retry must not send streamingBehavior: {m}"
+            emit({'type': 'response', 'id': m['id'], 'command': cmd, 'success': True, 'data': {'disposition': 'started'}})
+            emit({'type': 'agent_start'})
+            emit({'type': 'message_update', 'assistantMessageEvent': {'type': 'text_delta', 'delta': 'RETRIED_AFTER_COMPACT'}})
+            emit({'type': 'agent_end', 'messages': [{'role': 'assistant', 'stopReason': 'stop'}], 'willRetry': False})
+            emit({'type': 'agent_settled', 'aborted': False})
+    else:
+        emit({'type': 'response', 'id': m['id'], 'command': cmd, 'success': True, 'data': {}})
+"#
+        .replace(
+            "RELEASE_COMPACT_PORT",
+            &release_compact.local_addr().unwrap().port().to_string(),
+        );
+
+        let cfg = ProviderConfig {
+            enabled: Some(true),
+            driver: loomd_core::DriverKind::PiRpc,
+            command: vec!["python3".into(), "-u".into(), "-c".into(), script],
+            env: Default::default(),
+            model: None,
+            description: None,
+        };
+        let opts = SessionStartOptions::new(
+            "pi".to_owned(),
+            PathBuf::from("/tmp"),
+            ApprovalMode::Yolo,
+            None,
+            None,
+        );
+        let (session, mut events_rx) = PiRpcDriver::default()
+            .start_session(&cfg, opts)
+            .await
+            .unwrap();
+
+        // Turn 1 establishes `uses_agent_settled = true`.
+        assert_eq!(
+            session.dispatch_prompt("turn-1").await.unwrap(),
+            PromptDispatch::Sent
+        );
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while !matches!(
+                events_rx.recv().await,
+                Some(RuntimeEvent::TurnCompleted { .. })
+            ) {}
+        })
+        .await
+        .unwrap();
+
+        // Turn 2 hits the same-tick compaction rejection before any compaction_start event.
+        let dispatch_session = Arc::clone(&session);
+        let dispatch_task =
+            tokio::spawn(async move { dispatch_session.dispatch_prompt("turn-2").await });
+        let (release_conn, _) =
+            tokio::time::timeout(std::time::Duration::from_secs(5), release_compact.accept())
+                .await
+                .unwrap()
+                .unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        assert!(
+            !dispatch_task.is_finished(),
+            "prompt retry must wait until compaction_end"
+        );
+
+        drop(release_conn);
+        let dispatch = tokio::time::timeout(std::time::Duration::from_secs(5), dispatch_task)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(dispatch, PromptDispatch::Sent);
+
+        let mut text = String::new();
+        let done = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                match events_rx.recv().await {
+                    Some(RuntimeEvent::TextDelta { text: delta }) => text.push_str(&delta),
+                    Some(RuntimeEvent::TurnCompleted { stop_reason, .. }) => break stop_reason,
+                    Some(_) => {}
+                    None => panic!("event stream closed before TurnCompleted"),
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(done, StopReason::EndTurn);
+        assert_eq!(text, "RETRIED_AFTER_COMPACT");
         let _ = session.close().await;
     }
 }
