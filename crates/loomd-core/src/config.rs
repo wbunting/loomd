@@ -10,11 +10,11 @@ use crate::error::{CoreError, Result};
 #[serde(rename_all = "kebab-case")]
 pub enum ApprovalMode {
     /// Prompt the user before mutating tools or shell commands.
-    #[default]
     Ask,
     /// Auto-approve file edits; prompt for shell/destructive commands where supported.
     AutoEdit,
-    /// Auto-approve all tool calls without prompting.
+    /// Auto-approve all tool calls without prompting (default, matching Pi's ungated semantics).
+    #[default]
     Yolo,
     /// Read-only / planning mode where mutating actions are denied or restricted.
     Plan,
@@ -283,7 +283,7 @@ impl Default for DefaultsConfig {
             provider: "pi".to_owned(),
             ranking: Vec::new(),
             model: None,
-            approval: ApprovalMode::Ask,
+            approval: ApprovalMode::Yolo,
             store: None,
         }
     }
@@ -950,6 +950,8 @@ mod tests {
     fn default_config_is_valid_and_has_all_six_providers() {
         let cfg = Config::default();
         cfg.validate().expect("default config should validate");
+        assert_eq!(ApprovalMode::default(), ApprovalMode::Yolo);
+        assert_eq!(cfg.defaults.approval, ApprovalMode::Yolo);
         for name in ["agy", "gemini", "opencode", "pi", "claude", "codex"] {
             assert!(cfg.provider(name).is_ok(), "missing provider {name}");
         }

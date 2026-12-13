@@ -556,3 +556,455 @@ async fn acp_live_approval_updates_advertised_config_and_reader() {
     .await
     .unwrap();
 }
+
+#[tokio::test]
+async fn acp_mapped_permission_mode_config_forwarding_and_client_boundary_policy() {
+    // Mirrors Antigravity (`default`/`accept-edits`/`auto`/`plan`) and OpenCode (`build`/`plan`).
+    let script = r#"
+import json, sys
+flavor = sys.argv[1]
+if flavor == "agy":
+    choices = ["default", "accept-edits", "auto", "plan"]
+    current = "default"
+else:
+    choices = ["build", "plan"]
+    current = "build"
+set_calls = []
+
+def emit(v):
+    print(json.dumps(v), flush=True)
+
+def opts():
+    return [
+        {"id": "thought_level", "category": "thought_level", "type": "select", "currentValue": "high",
+         "options": [{"value": "low"}, {"value": "high"}]},
+        {"id": "mode", "category": "mode", "type": "select", "currentValue": current,
+         "options": [{"value": c, "name": c} for c in choices]},
+    ]
+
+perm_seq = 0
+pending_prompt = None
+pending_checks = []
+
+def ask_next():
+    global perm_seq
+    if not pending_checks:
+        emit({"id": pending_prompt, "result": {"stopReason": "end_turn"}})
+        return
+    perm_seq += 1
+    tc_id, kind, omit_perm_kind, expected_decision = pending_checks[0]
+    if omit_perm_kind:
+        emit({"method": "session/update", "params": {
+            "sessionId": "mapped-1",
+            "update": {"sessionUpdate": "tool_call", "toolCallId": tc_id, "title": tc_id, "kind": kind, "status": "pending"}
+        }})
+        tc = {"toolCallId": tc_id, "title": tc_id}
+    else:
+        tc = {"toolCallId": tc_id, "title": tc_id, "kind": kind}
+    emit({
+        "id": f"perm-{perm_seq}",
+        "method": "session/request_permission",
+        "params": {
+            "toolCall": tc,
+            "options": [
+                {"optionId": "yes", "name": "Allow", "kind": "allow_once"},
+                {"optionId": "no", "name": "Deny", "kind": "reject_once"},
+            ],
+        },
+    })
+
+for line in sys.stdin:
+    m = json.loads(line)
+    mid, method, params = m.get("id"), m.get("method"), m.get("params") or {}
+    if method == "initialize":
+        emit({"id": mid, "result": {"protocolVersion": 1}})
+    elif method == "session/new":
+        emit({"id": mid, "result": {"sessionId": "mapped-1", "configOptions": opts()}})
+    elif method == "session/set_config_option":
+        assert params["configId"] == "mode", params
+        current = params["value"]
+        set_calls.append(current)
+        emit({"id": mid, "result": {"configOptions": opts()}})
+    elif method == "session/prompt":
+        pending_prompt = mid
+        tag = params["prompt"][0]["text"]
+        emit({"method": "session/update", "params": {
+            "sessionId": "mapped-1",
+            "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": f"{current}:{','.join(set_calls)}"}}
+        }})
+        if tag == "ask-matrix":
+            # read + inferred search auto-allow; edit + execute prompt the caller (which allows once in test)
+            pending_checks = [
+                ("c1", "read", False, "yes"),
+                ("c2", "search", True, "yes"),
+                ("c3", "edit", False, "yes"),
+                ("c4", "execute", False, "yes"),
+            ]
+            ask_next()
+        elif tag == "auto-edit-matrix":
+            pending_checks = [
+                ("c5", "read", False, "yes"),
+                ("c6", "edit", True, "yes"),
+                ("c7", "execute", False, "yes"),
+            ]
+            ask_next()
+        elif tag == "plan-matrix":
+            # read-only auto-allows in plan mode; edit + execute auto-deny
+            pending_checks = [
+                ("c8", "read", False, "yes"),
+                ("c9", "think", True, "yes"),
+                ("c10", "edit", False, "no"),
+                ("c11", "execute", False, "no"),
+            ]
+            ask_next()
+        elif tag == "yolo-matrix":
+            pending_checks = [
+                ("c12", "execute", False, "yes"),
+            ]
+            ask_next()
+        else:
+            emit({"id": mid, "result": {"stopReason": "end_turn"}})
+    elif isinstance(mid, str) and mid.startswith("perm-"):
+        _, _, _, expected = pending_checks.pop(0)
+        assert m["result"]["outcome"]["optionId"] == expected, (m, expected)
+        ask_next()
+"#;
+
+    tokio::time::timeout(Duration::from_secs(15), async {
+        async fn run_matrix(
+            session: &Arc<dyn DriverSession>,
+            events: &mut mpsc::UnboundedReceiver<RuntimeEvent>,
+            prompt: &str,
+            expected_prompts: usize,
+        ) -> String {
+            session.send_prompt(prompt).await.unwrap();
+            let mut text = String::new();
+            let mut prompted = 0usize;
+            loop {
+                match events.recv().await.unwrap() {
+                    RuntimeEvent::TextDelta { text: delta } => text.push_str(&delta),
+                    RuntimeEvent::ApprovalRequested(req) => {
+                        prompted += 1;
+                        session
+                            .respond_approval(
+                                &req.request_id,
+                                ApprovalDecision::AllowOnce { option_id: None },
+                            )
+                            .await
+                            .unwrap();
+                    }
+                    RuntimeEvent::TurnCompleted { stop_reason, .. } => {
+                        assert_eq!(stop_reason, loomd_core::StopReason::EndTurn);
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            assert_eq!(prompted, expected_prompts, "prompt {prompt}");
+            text
+        }
+
+        // 1. Antigravity-like flavor: starts in Yolo -> forwards "auto", hides owned `mode` option.
+        let agy_cfg = ProviderConfig {
+            driver: DriverKind::Acp,
+            command: vec![
+                "python3".into(),
+                "-u".into(),
+                "-c".into(),
+                script.into(),
+                "agy".into(),
+            ],
+            env: BTreeMap::new(),
+            model: None,
+            description: None,
+            enabled: Some(true),
+        };
+        let (session, mut events) = AcpDriver
+            .start_session(
+                &agy_cfg,
+                SessionStartOptions::new(
+                    "agy".into(),
+                    std::env::temp_dir(),
+                    ApprovalMode::Yolo,
+                    None,
+                    None,
+                ),
+            )
+            .await
+            .unwrap();
+
+        let exposed = session.config_options().await.unwrap();
+        assert!(exposed.iter().any(|o| o["id"] == "thought_level"));
+        assert!(
+            !exposed.iter().any(|o| o["id"] == "mode"),
+            "owned permission mode option should not be duplicated externally: {exposed:?}"
+        );
+
+        assert_eq!(run_matrix(&session, &mut events, "yolo-matrix", 0).await, "auto:auto");
+
+        session.set_approval_mode(ApprovalMode::AutoEdit).await.unwrap();
+        // Only `execute` prompts; `read` and inferred `edit` auto-allow.
+        assert_eq!(
+            run_matrix(&session, &mut events, "auto-edit-matrix", 1).await,
+            "accept-edits:auto,accept-edits"
+        );
+
+        session.set_approval_mode(ApprovalMode::Ask).await.unwrap();
+        // `read` and inferred `search` auto-allow; `edit` and `execute` prompt.
+        assert_eq!(
+            run_matrix(&session, &mut events, "ask-matrix", 2).await,
+            "default:auto,accept-edits,default"
+        );
+
+        session.set_approval_mode(ApprovalMode::Plan).await.unwrap();
+        // `read` and inferred `think` auto-allow; `edit` and `execute` auto-deny with 0 prompts.
+        assert_eq!(
+            run_matrix(&session, &mut events, "plan-matrix", 0).await,
+            "plan:auto,accept-edits,default,plan"
+        );
+
+        session.close().await.unwrap();
+
+        // 2. OpenCode-like flavor (`build`/`plan`): starts in Yolo already on `build` (no redundant RPC),
+        // switches to `plan`, then restores `build` on Yolo.
+        let oc_cfg = ProviderConfig {
+            driver: DriverKind::Acp,
+            command: vec![
+                "python3".into(),
+                "-u".into(),
+                "-c".into(),
+                script.into(),
+                "opencode".into(),
+            ],
+            env: BTreeMap::new(),
+            model: None,
+            description: None,
+            enabled: Some(true),
+        };
+        let (oc_session, mut oc_events) = AcpDriver
+            .start_session(
+                &oc_cfg,
+                SessionStartOptions::new(
+                    "opencode".into(),
+                    std::env::temp_dir(),
+                    ApprovalMode::Yolo,
+                    None,
+                    None,
+                ),
+            )
+            .await
+            .unwrap();
+        assert_eq!(run_matrix(&oc_session, &mut oc_events, "yolo-matrix", 0).await, "build:");
+        // Ask <-> Yolo stays on `build` via local fast path (no redundant RPC).
+        assert!(oc_session.set_local_approval(ApprovalMode::Ask));
+        assert_eq!(run_matrix(&oc_session, &mut oc_events, "ask-matrix", 2).await, "build:");
+        // Plan requires native mode switch.
+        assert!(!oc_session.set_local_approval(ApprovalMode::Plan));
+        oc_session.set_approval_mode(ApprovalMode::Plan).await.unwrap();
+        assert_eq!(run_matrix(&oc_session, &mut oc_events, "plan-matrix", 0).await, "plan:plan");
+        oc_session.set_approval_mode(ApprovalMode::Yolo).await.unwrap();
+        assert_eq!(run_matrix(&oc_session, &mut oc_events, "yolo-matrix", 0).await, "build:plan,build");
+        oc_session.close().await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn acp_session_mode_forwarding_and_rejection_fallback() {
+    // Agent exposes only `modes` (no `mode` configOption) and rejects `yolo` via JSON-RPC error
+    // (mirroring older CLI builds that reject `yolo` while supporting `plan` / `default`).
+    let script = r#"
+import json, sys
+current = "default"
+set_mode_calls = []
+
+def emit(v):
+    print(json.dumps(v), flush=True)
+
+for line in sys.stdin:
+    m = json.loads(line)
+    mid, method, params = m.get("id"), m.get("method"), m.get("params") or {}
+    if method == "initialize":
+        emit({"id": mid, "result": {"protocolVersion": 1}})
+    elif method == "session/new":
+        emit({"id": mid, "result": {
+            "sessionId": "modes-only-1",
+            "modes": {
+                "currentModeId": current,
+                "availableModes": [
+                    {"id": "default", "name": "Default"},
+                    {"id": "auto_edit", "name": "Auto Edit"},
+                    {"id": "yolo", "name": "Yolo"},
+                    {"id": "plan", "name": "Plan"},
+                ]
+            }
+        }})
+    elif method == "session/set_mode":
+        target = params["modeId"]
+        set_mode_calls.append(target)
+        if target == "yolo":
+            emit({"id": mid, "error": {"code": -32602, "message": "yolo mode disabled by CLI"}})
+        else:
+            current = target
+            emit({"id": mid, "result": {}})
+    elif method == "session/prompt":
+        prompt_id = mid
+        emit({"method": "session/update", "params": {
+            "sessionId": "modes-only-1",
+            "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": f"{current}:{','.join(set_mode_calls)}"}}
+        }})
+        emit({
+            "id": "perm-1",
+            "method": "session/request_permission",
+            "params": {
+                "toolCall": {"kind": "execute", "title": "Run shell"},
+                "options": [
+                    {"optionId": "yes", "name": "Allow", "kind": "allow_once"},
+                    {"optionId": "no", "name": "Deny", "kind": "reject_once"},
+                ],
+            },
+        })
+    elif mid == "perm-1":
+        expected = "no" if current == "plan" else "yes"
+        assert m["result"]["outcome"]["optionId"] == expected, (m, expected, current)
+        emit({"id": prompt_id, "result": {"stopReason": "end_turn"}})
+"#;
+
+    let cfg = ProviderConfig {
+        driver: DriverKind::Acp,
+        command: vec!["python3".into(), "-u".into(), "-c".into(), script.into()],
+        env: BTreeMap::new(),
+        model: None,
+        description: None,
+        enabled: Some(true),
+    };
+
+    tokio::time::timeout(Duration::from_secs(15), async {
+        // Startup in Yolo tries `session/set_mode("yolo")`, handles rejection cleanly, and still auto-allows via client policy.
+        let (session, mut events) = AcpDriver
+            .start_session(
+                &cfg,
+                SessionStartOptions::new(
+                    "modes-only".into(),
+                    std::env::temp_dir(),
+                    ApprovalMode::Yolo,
+                    None,
+                    None,
+                ),
+            )
+            .await
+            .unwrap();
+
+        // Calling config_options must NOT retry the rejected `yolo` mode write.
+        let _ = session.config_options().await.unwrap();
+        assert_eq!(prompt_report(&*session, &mut events).await, "default:yolo");
+
+        // Switching to AutoEdit and Plan succeeds via `session/set_mode`.
+        session.set_approval_mode(ApprovalMode::AutoEdit).await.unwrap();
+        session.set_approval_mode(ApprovalMode::Plan).await.unwrap();
+        assert_eq!(
+            prompt_report(&*session, &mut events).await,
+            "plan:yolo,auto_edit,plan"
+        );
+        session.close().await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn claude_client_boundary_allows_read_only_in_ask_and_plan_and_edits_in_auto_edit() {
+    let script = r#"
+import json, sys
+
+def emit(v):
+    print(json.dumps(v), flush=True)
+
+pending = []
+def ask_next():
+    if not pending:
+        emit({"type": "result", "is_error": False})
+        return
+    req_id, tool_name, expected = pending[0]
+    emit({
+        "type": "control_request",
+        "request_id": req_id,
+        "request": {"subtype": "can_use_tool", "tool_name": tool_name, "input": {"x": 1}},
+    })
+
+for line in sys.stdin:
+    m = json.loads(line)
+    if m.get("type") == "control_request":
+        emit({"type": "control_response", "response": {"subtype": "success", "request_id": m["request_id"], "response": {}}})
+    elif m.get("type") == "user":
+        tag = m["message"]["content"]
+        if tag == "ask":
+            pending = [("r1", "Read", "allow"), ("r2", "Bash", "allow")]
+        elif tag == "auto-edit":
+            pending = [("r3", "Edit", "allow"), ("r4", "Bash", "allow")]
+        elif tag == "plan":
+            pending = [("r5", "Grep", "allow"), ("r6", "Edit", "deny"), ("r7", "Bash", "deny")]
+        ask_next()
+    elif m.get("type") == "control_response":
+        req_id, _, expected = pending.pop(0)
+        assert m["response"]["request_id"] == req_id
+        assert m["response"]["response"]["behavior"] == expected, (req_id, m, expected)
+        ask_next()
+"#;
+
+    let cfg = ProviderConfig {
+        driver: DriverKind::ClaudeStreamJson,
+        command: vec!["python3".into(), "-u".into(), "-c".into(), script.into()],
+        env: BTreeMap::new(),
+        model: None,
+        description: None,
+        enabled: Some(true),
+    };
+
+    tokio::time::timeout(Duration::from_secs(15), async {
+        let (session, mut events) = ClaudeDriver
+            .start_session(
+                &cfg,
+                SessionStartOptions::new(
+                    "claude".into(),
+                    std::env::temp_dir(),
+                    ApprovalMode::Ask,
+                    None,
+                    None,
+                ),
+            )
+            .await
+            .unwrap();
+
+        for (mode, tag, expected_prompts) in [
+            (ApprovalMode::Ask, "ask", 1usize),
+            (ApprovalMode::AutoEdit, "auto-edit", 1usize),
+            (ApprovalMode::Plan, "plan", 0usize),
+        ] {
+            session.set_approval_mode(mode).await.unwrap();
+            session.send_prompt(tag).await.unwrap();
+            let mut prompted = 0usize;
+            loop {
+                match events.recv().await.unwrap() {
+                    RuntimeEvent::ApprovalRequested(req) => {
+                        prompted += 1;
+                        session
+                            .respond_approval(
+                                &req.request_id,
+                                ApprovalDecision::AllowOnce { option_id: None },
+                            )
+                            .await
+                            .unwrap();
+                    }
+                    RuntimeEvent::TurnCompleted { .. } => break,
+                    _ => {}
+                }
+            }
+            assert_eq!(prompted, expected_prompts, "mode {mode}");
+        }
+        session.close().await.unwrap();
+    })
+    .await
+    .unwrap();
+}
